@@ -6,34 +6,28 @@
 const DEFAULT_CONFIG = {
   SPREADSHEET_ID: '1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8',
   PRIMARY_USER_EMAIL: 'wryenmeek@gmail.com',
-  GEMINI_MODEL: 'gemini-2.5-flash',
+  GEMINI_MODEL: 'gemini-3.8-flash',
   MODEL_LADDER: (typeof SparkCore !== "undefined" && SparkCore.DEFAULT_MODEL_LADDER && SparkCore.DEFAULT_MODEL_LADDER.length > 0)
     ? SparkCore.DEFAULT_MODEL_LADDER
     : [
-        "gemini-2.5-flash",              // Tier 1: Primary workhorse (optimal extraction & reasoning)
-        "gemini-2.5-flash-lite",         // Tier 2: Separate high-speed rate-limit quota bucket
-        "gemini-flash-latest",          // Tier 3: Rolling latest production flash release
-        "gemini-flash-lite-latest",     // Tier 4: Rolling latest lite flash release
-        "gemini-3.5-flash",             // Tier 5: Next-gen 3.5 flash cluster
-        "gemini-3.5-flash-lite",        // Tier 6: Next-gen 3.5 lite cluster
-        "gemini-3.1-flash-lite",        // Tier 7: Gen 3.1 lite cluster
-        "gemini-3.1-flash-lite-preview",// Tier 8: Gen 3.1 preview cluster
-        "gemini-3-flash-preview",       // Tier 9: Gen 3 preview cluster
-        "gemini-3.6-flash",             // Tier 10: Gen 3.6 flash cluster
-        "gemini-3.7-flash",             // Tier 11: Gen 3.7 flash cluster
-        "gemini-3.8-flash",             // Tier 12: Gen 3.8 flash cluster
-        "gemini-omni-flash-preview",    // Tier 13: Omni multimodal preview cluster
-        "gemini-omni-1.1-flash",        // Tier 14: Omni 1.1 flash cluster
-        "gemini-2.5-pro",               // Tier 15: Deep reasoning pro cluster
-        "gemini-pro-latest",            // Tier 16: Rolling latest production pro release
-        "gemini-3.1-pro-preview",       // Tier 17: Gen 3.1 pro preview cluster
-        "gemini-4-argon"                // Tier 18: Advanced flagship frontier cluster
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-2.5-pro",
+        "gemini-pro-latest"
       ],
   CONFIDENCE_THRESHOLD: 0.90,
   MIN_WORD_COUNT: 150,
   MAX_TEXT_LENGTH: 8000,
-  BATCH_SIZE: 25,
+  BATCH_SIZE: 10,
+  MAX_RUN_TIME_MS: 240000,
   SCAN_WINDOW_DAYS: 7,
+  RATE_LIMIT_DELAY_MS: 12500,
   EXCLUDED_FOLDER_IDS: [
     '1XQyRsEx8gQl8idUv_UhfRMYxS9dIx0tk', // gemini-spark (system automation docs)
     '1pkvyPz6_VGhLS2HS7mcpeAyg3Plz3rvF', // Taxes/2025/Receipts
@@ -141,6 +135,8 @@ function loadSystemConfig(ss) {
         config.MODEL_LADDER = val ? val.split(',').map(s => s.trim()).filter(Boolean) : DEFAULT_CONFIG.MODEL_LADDER;
       } else if (key === 'SCAN_WINDOW_DAYS') {
         config.SCAN_WINDOW_DAYS = parseInt(val, 10) || DEFAULT_CONFIG.SCAN_WINDOW_DAYS;
+      } else if (key === 'RATE_LIMIT_DELAY_MS') {
+        config.RATE_LIMIT_DELAY_MS = parseInt(val, 10) || DEFAULT_CONFIG.RATE_LIMIT_DELAY_MS;
       }
     }
   }
@@ -175,6 +171,13 @@ function ensureAuxiliaryTabsExist(ss, config) {
     queueSheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
     queueSheet.setFrozenRows(1);
   }
+  try {
+    const statusRule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(['PENDING_REVIEW', 'APPROVED', 'REJECTED', 'INDEXED', 'REJECTED_ARCHIVED'], true)
+      .setAllowInvalid(false)
+      .build();
+    queueSheet.getRange(2, 12, 999, 1).setDataValidation(statusRule);
+  } catch (_e) {}
 
   let proposalsSheet = ss.getSheetByName(config.SHEETS.TAXONOMY_PROPOSALS);
   if (!proposalsSheet) {
@@ -183,6 +186,13 @@ function ensureAuxiliaryTabsExist(ss, config) {
     proposalsSheet.getRange(1, 1, 1, 4).setFontWeight('bold');
     proposalsSheet.setFrozenRows(1);
   }
+  try {
+    const proposalRule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(['PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'CONSOLIDATED'], true)
+      .setAllowInvalid(false)
+      .build();
+    proposalsSheet.getRange(2, 4, 999, 1).setDataValidation(proposalRule);
+  } catch (_e) {}
 
   let evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
   if (!evalSheet) {
@@ -228,14 +238,16 @@ function scanAndIndexWritingSamples() {
   const rejectedRows = [];
   const queueRows = [];
   const todayStr = Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyy-MM-dd');
-  let processedInThisRun = 0;
+  let geminiEvaluatedCount = 0;
+  let scannedCount = 0;
+  const zeroTokenScanLimit = Math.max(50, config.BATCH_SIZE * 5);
 
   const budget = typeof SparkCore !== "undefined" && SparkCore.createExecutionBudget
     ? SparkCore.createExecutionBudget(config.MAX_RUN_TIME_MS || 240000)
     : null;
 
   function processFileIterator(files) {
-    while (files.hasNext() && processedInThisRun < config.BATCH_SIZE) {
+    while (files.hasNext() && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       if (budget && budget.isTimeExpiring()) {
         Logger.log('[BUDGET_EXPIRED] Execution runtime budget limit reached (' + (budget.getElapsedMs() / 1000).toFixed(1) + 's). Halting scan safely.');
         break;
@@ -245,7 +257,7 @@ function scanAndIndexWritingSamples() {
       if (existingFileIds.has(fileId)) continue;
 
       existingFileIds.add(fileId);
-      processedInThisRun++;
+      scannedCount++;
 
       const fileName = file.getName();
       const fileUrl = file.getUrl();
@@ -288,6 +300,24 @@ function scanAndIndexWritingSamples() {
         continue;
       }
 
+      // Zero-Token AI-Generated JSONL Description Gatekeeper (Rule 1)
+      if (isAiTaggedInDescription(file)) {
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Gemini / GenAI Agent',
+          'AI-Generated / GenAI Artifact',
+          'Self & Operations',
+          'AI-Generated Document',
+          'Automated / GenAI Output',
+          'Functional & Objective',
+          'Excluded by zero-token AI-generated JSONL description tag (Rule 1).',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        continue;
+      }
+
       const textContent = extractFileText(file, config.MAX_TEXT_LENGTH);
       const wordCount = countWords(textContent);
 
@@ -310,12 +340,16 @@ function scanAndIndexWritingSamples() {
         continue;
       }
 
-      // Evaluate with Gemini 2.5 Flash (including Rule 1 GenAI artifact screening)
+      // Evaluate with Gemini 3.8 Flash (including Rule 1 GenAI artifact screening)
       try {
-        const classification = classifySampleWithGemini(textContent, fileName, config);
+        geminiEvaluatedCount++;
+        const classification = classifySampleWithGemini(textContent, fileName, config, budget);
 
         // RULE 1: GenAI & Automated Output Disambiguation
         if (classification.isAiGenerated) {
+          try {
+            tagAsAiGenerated(fileId, 'gemini_classifier', [classification.topic]);
+          } catch (_tagErr) {}
           rejectedRows.push([
             fileName,
             todayStr,
@@ -338,6 +372,9 @@ function scanAndIndexWritingSamples() {
         const docYear = Utilities.formatDate(file.getDateCreated(), Session.getScriptTimeZone(), 'yyyy');
 
         if (isHighConfidence && isSoleAuthor) {
+          try {
+            tagAsHumanAuthored(file, classification);
+          } catch (_tagErr) {}
           masterRows.push([
             fileName,
             docYear,
@@ -368,15 +405,32 @@ function scanAndIndexWritingSamples() {
           ]);
           logEvalRecord(ss, config, file, classification, 'QUEUED_FOR_REVIEW');
         }
+        if (!budget || !budget.isTimeExpiring()) {
+          Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
+        }
       } catch (classifyErr) {
-        handleScriptError(ss, config, 'Classification failure: ' + fileName, classifyErr);
+        const errStr = classifyErr.toString();
+        const isQuotaFailure =
+          errStr.includes('exhausted quota') ||
+          errStr.includes('daily quota') ||
+          errStr.includes('quota/throttle exhausted') ||
+          errStr.includes('QUOTA') ||
+          errStr.includes('quota') ||
+          errStr.includes('429');
+        if (isQuotaFailure) {
+          handleScriptError(ss, config, 'Gemini API Quota Exhausted (Pipeline Paused)', classifyErr);
+          Logger.log('Breaking out of file processing loop due to Gemini API quota exhaustion.');
+          break;
+        } else {
+          handleScriptError(ss, config, 'Classification failure: ' + fileName, classifyErr);
+        }
       }
     }
   }
 
   try {
     processFileIterator(DriveApp.searchFiles(deltaQuery));
-    if (processedInThisRun < config.BATCH_SIZE) {
+    if (geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       processFileIterator(DriveApp.searchFiles(historicalQuery));
     }
 
@@ -392,7 +446,7 @@ function scanAndIndexWritingSamples() {
 
     scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
     Logger.log(
-      `Completed scanAndIndexWritingSamples. Processed: ${processedInThisRun}, Master: ${masterRows.length}, Queued: ${queueRows.length}, Rejected: ${rejectedRows.length}`
+      `Completed scanAndIndexWritingSamples. Scanned: ${scannedCount}, GeminiEvaluated: ${geminiEvaluatedCount}, Master: ${masterRows.length}, Queued: ${queueRows.length}, Rejected: ${rejectedRows.length}`
     );
   } catch (err) {
     handleScriptError(ss, config, 'Drive search pipeline failed', err);
@@ -439,6 +493,15 @@ function syncApprovedReviewsFromQueue() {
           classification.strategicNotes
         ]);
 
+        try {
+          const approvedFile = DriveApp.getFileById(fileId);
+          tagAsHumanAuthored(approvedFile, {
+            topic: classification.topic,
+            style: classification.style,
+            confidenceScore: Number(row[10] || 1)
+          });
+        } catch (_tagErr) {}
+
         syncTaxonomy(ss, config, classification, title, year);
         reviewSheet.getRange(i + 1, 12).setValue('INDEXED');
 
@@ -448,6 +511,10 @@ function syncApprovedReviewsFromQueue() {
         }
       } else if (status === 'REJECTED') {
         reviewSheet.getRange(i + 1, 12).setValue('REJECTED_ARCHIVED');
+        const evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
+        if (evalSheet) {
+          evalSheet.appendRow([new Date(), row[0], row[2], '', JSON.stringify({ status: 'REJECTED' }), 'HUMAN_REJECTED']);
+        }
       }
     }
   }
@@ -822,7 +889,7 @@ function autoDiscoverExclusion(ss, parentId, pendingRejectedRows) {
 /**
  * Structural classification via Gemini API with Structured JSON Schema output (including Rule 1 GenAI check)
  */
-function classifySampleWithGemini(textContent, documentTitle, config) {
+function classifySampleWithGemini(textContent, documentTitle, config, budget) {
   const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   if (!apiKey) throw new Error('GEMINI_API_KEY script property missing');
 
@@ -863,7 +930,11 @@ function classifySampleWithGemini(textContent, documentTitle, config) {
   };
 
   const ladder = (config && config.MODEL_LADDER) ? config.MODEL_LADDER : (config && config.GEMINI_MODEL ? [config.GEMINI_MODEL] : DEFAULT_CONFIG.MODEL_LADDER);
-  const result = callGeminiAPI(payload, apiKey, ladder);
+  Logger.log('[CLASSIFY] Calling Gemini for "' + documentTitle + '" (' + (textContent ? textContent.length : 0) + ' chars)');
+  const result = callGeminiAPI(payload, apiKey, ladder, {
+    throwOnFailure: true,
+    isTimeExpiring: function() { return !!(budget && budget.isTimeExpiring()); }
+  });
   if (!result) {
     throw new Error('All Gemini models in dynamic ladder failed or exhausted quota');
   }
@@ -1017,19 +1088,45 @@ function logEvalRecord(ss, config, file, classification, actionType) {
  */
 function handleScriptError(ss, config, contextMessage, error) {
   Logger.log('CRITICAL: ' + contextMessage + ' | ' + error.toString());
-  if (typeof SparkCore !== "undefined" && SparkCore.createTaskAlert) {
-    SparkCore.createTaskAlert('URGENT System Alert: ' + contextMessage, 'System error occurred during Writing Style Index pipeline execution:\n\n' + error.toString(), {
-      dueIsoString: new Date().toISOString(),
-      fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
-    });
-    return;
-  }
   try {
+    const scriptProps = PropertiesService.getScriptProperties();
+    const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+    const alertCategory = contextMessage.includes('Quota') ? 'QUOTA_EXHAUSTED' : contextMessage.split(':')[0].trim().replace(/\s+/g, '_');
+    const alertMarker = '[Spark-Alert: ' + alertCategory + ']';
+    const alertKey = 'LAST_ALERT_' + alertCategory;
+    const lastAlertDate = scriptProps.getProperty(alertKey);
+
+    if (lastAlertDate === today) {
+      Logger.log('Suppressed duplicate alert Google Task for today (' + alertCategory + '): ' + contextMessage);
+      return;
+    }
+
+    try {
+      const openTasks = Tasks.Tasks.list('@default', { showCompleted: false });
+      const items = (openTasks && openTasks.items) ? openTasks.items : [];
+      if (items.some(t => String(t.notes || '').includes(alertMarker))) {
+        Logger.log('Suppressed duplicate open alert Google Task (' + alertCategory + '): ' + contextMessage);
+        return;
+      }
+    } catch (_listErr) {}
+
+    const alertNotes = alertMarker + '\nSystem error occurred during Writing Style Index pipeline execution:\n\n' + error.toString();
+
+    if (typeof SparkCore !== "undefined" && SparkCore.createTaskAlert) {
+      SparkCore.createTaskAlert('URGENT System Alert: ' + contextMessage, alertNotes, {
+        dueIsoString: new Date().toISOString(),
+        fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
+      });
+      scriptProps.setProperty(alertKey, today);
+      return;
+    }
+
     const task = Tasks.newTask();
     task.title = 'URGENT System Alert: ' + contextMessage;
-    task.notes = 'System error occurred during Writing Style Index pipeline execution:\n\n' + error.toString();
+    task.notes = alertNotes;
     task.due = new Date().toISOString();
     Tasks.Tasks.insert(task, '@default');
+    scriptProps.setProperty(alertKey, today);
   } catch (e) {
     Logger.log('Failed to dispatch alert Google Task: ' + e.toString());
   }
@@ -1091,16 +1188,43 @@ function isDailyQuotaError(statusCode, responseText) {
 }
 
 /**
- * Calculates remaining seconds until the next UTC midnight (when Google AI Studio daily quotas reset).
- * Delegates to SparkCore.GeminiFleet.getSecondsUntilUtcMidnight.
+ * Calculates remaining seconds until the next Pacific midnight (America/Los_Angeles),
+ * when Google AI Studio daily quotas reset.
+ * Delegates to SparkCore.GeminiFleet.getSecondsUntilPacificMidnight.
+ */
+function getSecondsUntilPacificMidnight() {
+  if (typeof SparkCore !== "undefined" && SparkCore.GeminiFleet) {
+    return SparkCore.GeminiFleet.getSecondsUntilPacificMidnight
+      ? SparkCore.GeminiFleet.getSecondsUntilPacificMidnight()
+      : SparkCore.GeminiFleet.getSecondsUntilUtcMidnight();
+  }
+  try {
+    const now = new Date();
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    }).formatToParts(now);
+    const map = {};
+    parts.forEach(function(p) { map[p.type] = parseInt(p.value, 10); });
+    const hour = (map.hour === 24 ? 0 : map.hour) || 0;
+    const minute = map.minute || 0;
+    const second = map.second || 0;
+    return Math.max(60, 86400 - (hour * 3600 + minute * 60 + second));
+  } catch (_e) {
+    const now = new Date();
+    const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 8, 0, 0));
+    return Math.max(60, Math.floor((tomorrow.getTime() - now.getTime()) / 1000));
+  }
+}
+
+/**
+ * Backwards-compatible alias for getSecondsUntilPacificMidnight.
  */
 function getSecondsUntilUtcMidnight() {
-  if (typeof SparkCore !== "undefined" && SparkCore.GeminiFleet) {
-    return SparkCore.GeminiFleet.getSecondsUntilUtcMidnight();
-  }
-  const now = new Date();
-  const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0));
-  return Math.max(60, Math.floor((tomorrow.getTime() - now.getTime()) / 1000));
+  return getSecondsUntilPacificMidnight();
 }
 
 /**
@@ -1159,4 +1283,90 @@ function callGeminiAPI(payload, apiKey, modelOrLadder, options) {
     return res;
   }
   return null;
+}
+
+/**
+ * Stamps a Drive file as AI-generated in its Schema v1 JSONL description (preserving existing metadata).
+ * Delegates to SparkCore.tagAsAiGenerated if available.
+ */
+function tagAsAiGenerated(fileId, generatorName, extraTags) {
+  if (typeof SparkCore !== "undefined" && SparkCore.tagAsAiGenerated) {
+    return SparkCore.tagAsAiGenerated(fileId, generatorName, extraTags);
+  }
+  const file = DriveApp.getFileById(fileId);
+  let meta = {};
+  try {
+    const raw = (file.getDescription() || '').trim();
+    if (raw.startsWith('{')) meta = JSON.parse(raw);
+  } catch (_e) {}
+
+  const tags = Array.isArray(meta.tags) ? meta.tags : [];
+  ['AI-Generated'].concat(extraTags || []).forEach(function(t) {
+    if (t && tags.indexOf(t) === -1) tags.push(t);
+  });
+
+  meta.schema_v = meta.schema_v || 1;
+  meta.author_type = 'ai_generated';
+  meta.generator = generatorName || meta.generator || 'gemini_auto';
+  meta.tags = tags;
+  meta.tagged_at = new Date().toISOString();
+
+  file.setDescription(JSON.stringify(meta));
+}
+
+/**
+ * Stamps an auto-indexed human-authored Drive file with Schema v1 JSONL metadata (preserving existing fields).
+ * Delegates to SparkCore.updateFileMetadata if available.
+ */
+function tagAsHumanAuthored(file, classification) {
+  const extraTags = [classification && classification.topic, classification && classification.style].filter(Boolean);
+  const updates = {
+    schema_v: 1,
+    author_type: 'human',
+    tagged_by: 'writing_style_index',
+    confidence: classification ? classification.confidenceScore : undefined,
+    tagged_at: new Date().toISOString()
+  };
+  if (typeof SparkCore !== "undefined" && SparkCore.updateFileMetadata) {
+    return SparkCore.updateFileMetadata(file.getId(), updates, extraTags);
+  }
+  let meta = {};
+  try {
+    const raw = (file.getDescription() || '').trim();
+    if (raw.startsWith('{')) meta = JSON.parse(raw);
+  } catch (_e) {}
+  const tags = Array.isArray(meta.tags) ? meta.tags : [];
+  extraTags.forEach(function(t) {
+    if (t && tags.indexOf(t) === -1) tags.push(t);
+  });
+  Object.assign(meta, updates, { tags: tags });
+  const serialized = JSON.stringify(meta);
+  if (serialized.length <= 1024) {
+    file.setDescription(serialized);
+  } else {
+    meta.tags = tags.slice(0, 5);
+    file.setDescription(JSON.stringify(meta).substring(0, 1024));
+  }
+}
+
+/**
+ * Zero-token check for AI-generated JSONL description metadata (Rule 1).
+ * Delegates to SparkCore.isAiTaggedInDescription if available.
+ */
+function isAiTaggedInDescription(file) {
+  if (typeof SparkCore !== "undefined" && SparkCore.isAiTaggedInDescription) {
+    return SparkCore.isAiTaggedInDescription(file);
+  }
+  try {
+    const raw = (file.getDescription() || '').trim();
+    if (!raw.startsWith('{')) return false;
+    const meta = JSON.parse(raw);
+    return (
+      meta.author_type === 'ai_generated' ||
+      meta.ai_generated === true ||
+      (Array.isArray(meta.tags) && meta.tags.indexOf('AI-Generated') !== -1)
+    );
+  } catch (_e) {
+    return false;
+  }
 }

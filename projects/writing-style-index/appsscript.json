@@ -4,15 +4,15 @@
     "enabledAdvancedServices": [
       {
         "userSymbol": "Tasks",
-        "serviceId": "tasks",
-        "version": "v1"
+        "version": "v1",
+        "serviceId": "tasks"
       }
     ],
     "libraries": [
       {
         "userSymbol": "SparkCore",
+        "version": "0",
         "libraryId": "1ivaQzWjBEYWT0bfohNiZR9acwhrIGJSF9TXSsDmM_wvxeqN2f3RgmWVh",
-        "version": "1",
         "developmentMode": true
       }
     ]
@@ -20,12 +20,13 @@
   "exceptionLogging": "STACKDRIVER",
   "runtimeVersion": "V8",
   "oauthScopes": [
-    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/documents.readonly",
     "https://www.googleapis.com/auth/presentations.readonly",
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/tasks",
     "https://www.googleapis.com/auth/script.external_request",
-    "https://www.googleapis.com/auth/script.scriptapp"
+    "https://www.googleapis.com/auth/script.scriptapp",
+    "https://www.googleapis.com/auth/script.send_mail"
   ]
 }
