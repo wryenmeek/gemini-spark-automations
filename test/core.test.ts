@@ -125,7 +125,7 @@ describe("SparkCore — Shared Library Test Suite", () => {
           { name: "models/embedding-001", supportedGenerationMethods: ["embedContent"] },
           { name: "models/imagen-3.0-generate", supportedGenerationMethods: ["generateContent"] },
           { name: "models/gemini-deep-research", supportedGenerationMethods: ["generateContent"] },
-          { name: "models/gemini-3.5-flash", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
         ],
       };
 
@@ -147,9 +147,9 @@ describe("SparkCore — Shared Library Test Suite", () => {
 
       const discovered = context.GeminiFleet.discoverAvailableModels("test_key_123", { bypassCache: true });
       expect(discovered).toEqual([
+        "gemini-3.8-flash",
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
-        "gemini-3.5-flash",
         "gemini-2.5-pro",
       ]);
       expect(capturedUrl).not.toContain("?key=");
@@ -983,8 +983,8 @@ describe("SparkCore — Shared Library Test Suite", () => {
 
       // Check model ladder property getter
       expect(Array.isArray(sc.DEFAULT_MODEL_LADDER)).toBe(true);
-      expect(sc.DEFAULT_MODEL_LADDER.length).toBe(18);
-      expect(sc.DEFAULT_MODEL_LADDER[0]).toBe("gemini-2.5-flash");
+      expect(sc.DEFAULT_MODEL_LADDER.length).toBe(10);
+      expect(sc.DEFAULT_MODEL_LADDER[0]).toBe("gemini-3.8-flash");
 
       // Check direct convenience methods
       expect(typeof sc.callGeminiAPI).toBe("function");
@@ -1297,6 +1297,498 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(formatted.length).toBeLessThanOrEqual(1024);
       const parsed = JSON.parse(formatted);
       expect(parsed.tags.length).toBe(0); // Successfully trimmed down to 0 tags
+    });
+  });
+
+  // -------------------------------------------------------------
+  // 8. Pre-Update Behavior Regression Tests
+  // -------------------------------------------------------------
+  describe("8. Pre-Update Behavior Regression Tests", () => {
+    test("getDynamicModelLadder filters banned models and falls back to primary model when all are banned", () => {
+      const { context } = loadCoreContext();
+      const fleet = context.GeminiFleet;
+      const customLadder = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"];
+
+      fleet.markModelDailyExhausted("gemini-2.5-flash");
+      expect(fleet.getDynamicModelLadder("test-key", customLadder)).toEqual([
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-pro",
+      ]);
+
+      // Ban remaining models -> falls back to first candidate as last resort
+      fleet.markModelDailyExhausted("gemini-2.5-flash-lite");
+      fleet.markModelDailyExhausted("gemini-2.5-pro");
+      expect(fleet.getDynamicModelLadder("test-key", customLadder)).toEqual(["gemini-2.5-flash"]);
+    });
+
+    test("callGeminiAPI retries transient 429/503 on same model without banning and handles plain-text fallback", () => {
+      let attempt = 0;
+      let sleptMs = 0;
+      const { context } = loadCoreContext({
+        Utilities: {
+          formatDate: (d: Date) => d.toISOString().slice(0, 10),
+          sleep: (ms: number) => {
+            sleptMs += ms;
+          },
+          base64Encode: (b: number[]) => Buffer.from(b).toString("base64"),
+        },
+        UrlFetchApp: {
+          fetch: (_url: string) => {
+            attempt++;
+            if (attempt === 1) {
+              return {
+                getResponseCode: () => 503,
+                getContentText: () => "Service temporarily overloaded",
+              };
+            }
+            return {
+              getResponseCode: () => 200,
+              getContentText: () =>
+                JSON.stringify({
+                  candidates: [
+                    { content: { parts: [{ text: "Plain unstructured summary text" }] } },
+                  ],
+                }),
+            };
+          },
+        },
+      });
+
+      const res = context.GeminiFleet.callGeminiAPI(
+        { contents: [] },
+        "test-key",
+        ["gemini-2.5-flash", "gemini-2.5-pro"],
+        { retryDelayMs: 250 }
+      );
+
+      expect(attempt).toBe(2);
+      expect(sleptMs).toBe(250);
+      expect(res).toEqual({ text: "Plain unstructured summary text", _modelUsed: "gemini-2.5-flash" });
+      expect(context.GeminiFleet.isModelDailyExhausted("gemini-2.5-flash")).toBe(false);
+    });
+
+    test("discoverAvailableModels serves cached list without network fetch and falls back when apiKey is empty", () => {
+      let fetchCalls = 0;
+      const { context, scriptCacheStore } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: () => {
+            fetchCalls++;
+            return { getResponseCode: () => 500, getContentText: () => "Server Error" };
+          },
+        },
+      });
+
+      // Cache hit skips UrlFetchApp completely
+      scriptCacheStore["DISCOVERED_GEMINI_MODELS"] = JSON.stringify(["gemini-2.5-flash", "gemini-2.5-pro"]);
+      const cached = context.GeminiFleet.discoverAvailableModels("test-key");
+      expect(cached).toEqual(["gemini-2.5-flash", "gemini-2.5-pro"]);
+      expect(fetchCalls).toBe(0);
+
+      // Missing apiKey falls back to DEFAULT_MODEL_LADDER
+      const fallback = context.GeminiFleet.discoverAvailableModels("", { bypassCache: true });
+      expect(fallback).toEqual(context.GeminiFleet.DEFAULT_MODEL_LADDER);
+    });
+
+    test("DriveMetadata.updateFileMetadata prefers Drive.Files.patch and falls back to DriveApp on error", () => {
+      let patchedPayload: any = null;
+      let fallbackDesc = "";
+
+      const { context: patchCtx } = loadCoreContext({
+        Drive: {
+          Files: {
+            patch: (resource: any, fileId: string) => {
+              patchedPayload = { resource, fileId };
+            },
+          },
+        },
+        DriveApp: {
+          getFileById: () => ({
+            getId: () => "file_patch_1",
+            getDescription: () => "",
+            setDescription: (d: string) => {
+              fallbackDesc = d;
+            },
+          }),
+        },
+      });
+
+      const out1 = patchCtx.DriveMetadata.updateFileMetadata("file_patch_1", { doc_type: "Contract" });
+      expect(patchedPayload.fileId).toBe("file_patch_1");
+      expect(patchedPayload.resource.description).toBe(out1);
+      expect(fallbackDesc).toBe("");
+
+      // Now simulate Drive.Files.patch throwing -> must fall back to DriveApp.setDescription
+      const { context: fbCtx } = loadCoreContext({
+        Drive: {
+          Files: {
+            patch: () => {
+              throw new Error("Drive v2 API disabled");
+            },
+          },
+        },
+        DriveApp: {
+          getFileById: () => ({
+            getId: () => "file_fb_1",
+            getDescription: () => "",
+            setDescription: (d: string) => {
+              fallbackDesc = d;
+            },
+          }),
+        },
+      });
+
+      const out2 = fbCtx.DriveMetadata.updateFileMetadata("file_fb_1", { doc_type: "Memo" });
+      expect(fallbackDesc).toBe(out2);
+      expect(fallbackDesc).toContain('"doc_type":"Memo"');
+    });
+
+    test("SheetKit.getIndexedFileIds aggregates unique 25+ char file IDs across multiple tabs", () => {
+      const sheets: Record<string, any> = {
+        "Master Index": {
+          getLastRow: () => 3,
+          getRange: () => ({
+            getValues: () => [
+              ["https://docs.google.com/document/d/1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8/edit"],
+              [""],
+            ],
+          }),
+        },
+        "Review_Queue": {
+          getLastRow: () => 3,
+          getRange: () => ({
+            getValues: () => [
+              ["1XE78-Gae0a5DfkuC0lJcy62XjreqPIPovy8LuoAT3gA"],
+              ["1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8"], // duplicate across tabs
+            ],
+          }),
+        },
+      };
+
+      const mockSs = {
+        getSheetByName: (name: string) => sheets[name] || null,
+      };
+
+      const { context } = loadCoreContext();
+      const ids = context.SheetKit.getIndexedFileIds(mockSs, [
+        { name: "Master Index", col: 2 },
+        { name: "Review_Queue", col: 1 },
+        { name: "NonExistentTab", col: 1 },
+      ]);
+
+      expect(Array.from(ids)).toEqual([
+        "1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8",
+        "1XE78-Gae0a5DfkuC0lJcy62XjreqPIPovy8LuoAT3gA",
+      ]);
+    });
+
+    test("Harness.createTaskAlert honors dueIsoString and falls back to email when Tasks service is unavailable", () => {
+      let insertedTask: any = null;
+      const { context: taskCtx } = loadCoreContext({
+        Tasks: {
+          newTask: () => ({}),
+          Tasks: {
+            insert: (t: any, listId: string) => {
+              insertedTask = { t, listId };
+              return t;
+            },
+          },
+        },
+      });
+
+      taskCtx.Harness.createTaskAlert("Quota Check", "Verify key", {
+        dueIsoString: "2026-12-20T00:00:00.000Z",
+        taskListId: "custom_list",
+      });
+      expect(insertedTask.t.due).toBe("2026-12-20T00:00:00.000Z");
+      expect(insertedTask.listId).toBe("custom_list");
+
+      // Without Tasks global, must fall back to GmailApp.sendEmail
+      let fallbackMail: any = null;
+      const { context: fbCtx } = loadCoreContext({
+        GmailApp: {
+          sendEmail: (to: string, subj: string, body: string) => {
+            fallbackMail = { to, subj, body };
+          },
+        },
+      });
+
+      const res = fbCtx.Harness.createTaskAlert("Quota Alert", "All models down", {
+        fallbackEmail: "ops@example.com",
+      });
+      expect(res).toBeNull();
+      expect(fallbackMail).toEqual({
+        to: "ops@example.com",
+        subj: "[ALERT] Quota Alert",
+        body: "All models down",
+      });
+    });
+
+    test("SparkCore facade methods delegate end-to-end to underlying subsystems", () => {
+      const { context } = loadCoreContext();
+      const sc = context.SparkCore;
+
+      expect(sc.extractFileId("https://drive.google.com/file/d/1a3FMHki_nWCJarJPmrovlxvMfEEI89KL/view")).toBe(
+        "1a3FMHki_nWCJarJPmrovlxvMfEEI89KL"
+      );
+      expect(sc.sanitizeCellValue("=IMPORTXML()")).toBe("'=IMPORTXML()");
+      expect(sc.parseMetadata('{"schema_v":1,"doc_type":"Brief"}')).toEqual({ schema_v: 1, doc_type: "Brief" });
+      expect(sc.isDailyQuotaError(429, "requests per day exceeded")).toBe(true);
+      const budget = sc.createExecutionBudget(5000);
+      expect(budget.maxRunTimeMs).toBe(5000);
+      expect(budget.isTimeExpiring()).toBe(false);
+    });
+  });
+
+  // -------------------------------------------------------------
+  // 9. TDD — SparkCore Updates (GAS Exports, Merge-Safe Metadata, 3.x Fleet, Tasks)
+  // -------------------------------------------------------------
+  describe("9. TDD — SparkCore Updates", () => {
+    test("GAS Library Top-Level Exports: top-level wrapper functions and DEFAULT_MODEL_LADDER exist on global scope", () => {
+      const { context } = loadCoreContext();
+
+      // In Google Apps Script, library consumers access top-level functions and vars directly
+      // (e.g. SparkCore.callGeminiAPI calls the library's top-level function callGeminiAPI).
+      expect(typeof context.callGeminiAPI).toBe("function");
+      expect(typeof context.discoverAvailableModels).toBe("function");
+      expect(typeof context.getDynamicModelLadder).toBe("function");
+      expect(typeof context.isDailyQuotaError).toBe("function");
+      expect(typeof context.isModelDailyExhausted).toBe("function");
+      expect(typeof context.markModelDailyExhausted).toBe("function");
+      expect(typeof context.clearModelBans).toBe("function");
+      expect(typeof context.getSecondsUntilPacificMidnight).toBe("function");
+      expect(typeof context.getSecondsUntilUtcMidnight).toBe("function");
+      expect(typeof context.parseMetadata).toBe("function");
+      expect(typeof context.formatMetadata).toBe("function");
+      expect(typeof context.isAlreadyClassified).toBe("function");
+      expect(typeof context.updateFileMetadata).toBe("function");
+      expect(typeof context.tagAsAiGenerated).toBe("function");
+      expect(typeof context.isAiTaggedInDescription).toBe("function");
+      expect(typeof context.createDocInFolder).toBe("function");
+      expect(typeof context.extractFileId).toBe("function");
+      expect(typeof context.crawlFolderTree).toBe("function");
+      expect(typeof context.extractFileTextSnippet).toBe("function");
+      expect(typeof context.getPrimaryParentId).toBe("function");
+      expect(typeof context.isFolderExcluded).toBe("function");
+      expect(typeof context.isTitleExcluded).toBe("function");
+      expect(typeof context.sanitizeCellValue).toBe("function");
+      expect(typeof context.getQueuedFileIds).toBe("function");
+      expect(typeof context.getIndexedFileIds).toBe("function");
+      expect(typeof context.normalizeYearOrDateCell).toBe("function");
+      expect(typeof context.normalizeYear).toBe("function");
+      expect(typeof context.normalizeDate).toBe("function");
+      expect(typeof context.applyApprovedTaxonomyMerges).toBe("function");
+      expect(typeof context.batchAppendRows).toBe("function");
+      expect(typeof context.deduplicateRowsByColumn).toBe("function");
+      expect(typeof context.normalizeDateColumn).toBe("function");
+      expect(typeof context.backfillEmptyCells).toBe("function");
+      expect(typeof context.createExecutionBudget).toBe("function");
+      expect(typeof context.dispatchError).toBe("function");
+      expect(typeof context.safeExecute).toBe("function");
+      expect(typeof context.clearTriggers).toBe("function");
+      expect(typeof context.installDailyTrigger).toBe("function");
+      expect(typeof context.installIntervalTrigger).toBe("function");
+      expect(typeof context.installWeeklyTrigger).toBe("function");
+      expect(typeof context.createTaskAlert).toBe("function");
+      expect(typeof context.sendEmailDigest).toBe("function");
+      expect(Array.isArray(context.DEFAULT_MODEL_LADDER)).toBe(true);
+
+      // End-to-end call through top-level functions
+      expect(context.extractFileId("https://drive.google.com/file/d/1a3FMHki_nWCJarJPmrovlxvMfEEI89KL/view")).toBe(
+        "1a3FMHki_nWCJarJPmrovlxvMfEEI89KL"
+      );
+      expect(context.sanitizeCellValue("=1+1")).toBe("'=1+1");
+    });
+
+    test("DriveMetadata.updateFileMetadata merges existing Schema v1 metadata and extraTags without wiping prior fields", () => {
+      let currentDesc = JSON.stringify({
+        schema_v: 1,
+        doc_type: "Strategic Memo",
+        author_type: "human",
+        tags: ["Leadership", "2026"],
+      });
+
+      const mockFile = {
+        getId: () => "merge_file_1",
+        getDescription: () => currentDesc,
+        setDescription: (d: string) => {
+          currentDesc = d;
+        },
+      };
+
+      const { context } = loadCoreContext({
+        DriveApp: {
+          getFileById: () => mockFile,
+        },
+      });
+
+      const updated = context.DriveMetadata.updateFileMetadata(
+        mockFile,
+        { reviewed: true, tags: ["Writing-Sample", "Leadership"] },
+        ["Executive", "2026"]
+      );
+
+      const parsed = JSON.parse(updated);
+      expect(parsed.schema_v).toBe(1);
+      expect(parsed.doc_type).toBe("Strategic Memo"); // preserved!
+      expect(parsed.author_type).toBe("human"); // preserved!
+      expect(parsed.reviewed).toBe(true); // added!
+      expect(parsed.tags).toEqual(["Leadership", "2026", "Writing-Sample", "Executive"]); // merged & deduplicated!
+    });
+
+    test("DriveMetadata.tagAsAiGenerated and isAiTaggedInDescription stamp and detect AI-generated files while preserving existing metadata", () => {
+      let currentDesc = JSON.stringify({
+        schema_v: 1,
+        doc_type: "Research Report",
+        tags: ["Architecture"],
+      });
+
+      const mockFile = {
+        getId: () => "ai_file_1",
+        getDescription: () => currentDesc,
+        setDescription: (d: string) => {
+          currentDesc = d;
+        },
+      };
+
+      const { context } = loadCoreContext({
+        DriveApp: {
+          getFileById: () => mockFile,
+        },
+      });
+
+      expect(context.DriveMetadata.isAiTaggedInDescription(mockFile)).toBe(false);
+
+      const stamped = context.DriveMetadata.tagAsAiGenerated(mockFile, "gemini_deep_research", ["Automated"]);
+      const parsed = JSON.parse(stamped);
+      expect(parsed.schema_v).toBe(1);
+      expect(parsed.doc_type).toBe("Research Report");
+      expect(parsed.author_type).toBe("ai_generated");
+      expect(parsed.generator).toBe("gemini_deep_research");
+      expect(parsed.tags).toContain("Architecture");
+      expect(parsed.tags).toContain("AI-Generated");
+      expect(parsed.tags).toContain("Automated");
+      expect(parsed.tagged_at).toBeDefined();
+
+      expect(context.DriveMetadata.isAiTaggedInDescription(mockFile)).toBe(true);
+      expect(context.DriveMetadata.isAiTaggedInDescription('{"ai_generated": true}')).toBe(true);
+      expect(context.DriveMetadata.isAiTaggedInDescription('{"tags": ["AI-Generated"]}')).toBe(true);
+      expect(context.DriveMetadata.isAiTaggedInDescription("Plain human text")).toBe(false);
+    });
+
+    test("GeminiFleet 3.x-first ladder excludes deprecated gemini-2.0-* models and excludes gemma in discovery", () => {
+      const { context } = loadCoreContext();
+      const ladder: string[] = context.GeminiFleet.DEFAULT_MODEL_LADDER;
+
+      expect(ladder[0]).toBe("gemini-3.8-flash");
+      expect(ladder.some((m) => m.startsWith("gemini-2.0"))).toBe(false);
+      expect(context.GeminiFleet.EXCLUDED_KEYWORDS).toContain("gemma");
+
+      // Pacific midnight helper returns valid seconds range
+      const sec = context.GeminiFleet.getSecondsUntilPacificMidnight();
+      expect(sec).toBeGreaterThanOrEqual(60);
+      expect(sec).toBeLessThanOrEqual(86400);
+      expect(Math.abs(context.GeminiFleet.getSecondsUntilUtcMidnight() - sec)).toBeLessThanOrEqual(2);
+    });
+
+    test("GeminiFleet.discoverAvailableModels paginates with pageSize=100 & nextPageToken and excludes gemma", () => {
+      const fetchedUrls: string[] = [];
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: (url: string) => {
+            fetchedUrls.push(url);
+            if (!url.includes("pageToken=")) {
+              return {
+                getResponseCode: () => 200,
+                getContentText: () =>
+                  JSON.stringify({
+                    models: [
+                      { name: "models/gemma-3-27b-it", supportedGenerationMethods: ["generateContent"] },
+                      { name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
+                    ],
+                    nextPageToken: "page_2_token",
+                  }),
+              };
+            }
+            return {
+              getResponseCode: () => 200,
+              getContentText: () =>
+                JSON.stringify({
+                  models: [
+                    { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+                  ],
+                }),
+            };
+          },
+        },
+      });
+
+      const discovered = context.GeminiFleet.discoverAvailableModels("test_key", { bypassCache: true });
+      expect(fetchedUrls.length).toBe(2);
+      expect(fetchedUrls[0]).toContain("pageSize=100");
+      expect(fetchedUrls[1]).toContain("pageToken=page_2_token");
+      expect(discovered).toEqual(["gemini-3.8-flash", "gemini-2.5-pro"]);
+    });
+
+    test("GeminiFleet.getDynamicModelLadder invokes live discovery even when passed a copied DEFAULT_MODEL_LADDER", () => {
+      let discoveryCalled = false;
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: (url: string) => {
+            if (url.includes("/v1beta/models")) {
+              discoveryCalled = true;
+              return {
+                getResponseCode: () => 200,
+                getContentText: () =>
+                  JSON.stringify({
+                    models: [
+                      { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+                      { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
+                    ],
+                  }),
+              };
+            }
+            return { getResponseCode: () => 404, getContentText: () => "Not Found" };
+          },
+        },
+      });
+
+      // Consumers pass SparkCore.DEFAULT_MODEL_LADDER (a .slice() copy) -> must NOT bypass live discovery!
+      const copiedDefaultLadder = context.SparkCore.DEFAULT_MODEL_LADDER;
+      const active = context.GeminiFleet.getDynamicModelLadder("live_api_key", copiedDefaultLadder);
+
+      expect(discoveryCalled).toBe(true);
+      expect(active).toEqual(["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+    });
+
+    test("GeminiFleet.callGeminiAPI throws descriptive Error when options.throwOnFailure is true", () => {
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: () => ({
+            getResponseCode: () => 403,
+            getContentText: () => "API key invalid or restricted",
+          }),
+        },
+      });
+
+      expect(() =>
+        context.GeminiFleet.callGeminiAPI(
+          { contents: [] },
+          "bad_key",
+          ["gemini-3.8-flash"],
+          { throwOnFailure: true }
+        )
+      ).toThrow(/HTTP 403/);
+    });
+
+    test("core/src/appsscript.json enables Tasks v1 Advanced Service and tasks OAuth scope", async () => {
+      const manifest = JSON.parse(
+        await Bun.file(path.join(coreDir, "appsscript.json")).text()
+      );
+      const services = manifest.dependencies?.enabledAdvancedServices || [];
+      const tasksService = services.find((s: any) => s.userSymbol === "Tasks" && s.serviceId === "tasks");
+      expect(tasksService).toBeDefined();
+      expect(tasksService.version).toBe("v1");
+      expect(manifest.oauthScopes).toContain("https://www.googleapis.com/auth/tasks");
     });
   });
 });

@@ -37,6 +37,14 @@ repos:
         files: \.(ts|js)$
         stages: [pre-commit]
 
+      - id: sparkcore-architecture-tests
+        name: SparkCore GAS Library Architecture Guardrails
+        entry: bun test test/architecture.test.ts
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+
       - id: bun-test
         name: Apps Script & SparkCore Unit Tests (Bun)
         entry: bun test

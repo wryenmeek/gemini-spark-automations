@@ -5,30 +5,25 @@
 
 var GeminiFleet = (function() {
   const DEFAULT_MODEL_LADDER = [
-    "gemini-2.5-flash",              // Tier 1: Primary workhorse (optimal extraction & reasoning)
-    "gemini-2.5-flash-lite",         // Tier 2: Separate high-speed rate-limit quota bucket
-    "gemini-flash-latest",          // Tier 3: Rolling latest production flash release
-    "gemini-flash-lite-latest",     // Tier 4: Rolling latest lite flash release
-    "gemini-3.5-flash",             // Tier 5: Next-gen 3.5 flash cluster
-    "gemini-3.5-flash-lite",        // Tier 6: Next-gen 3.5 lite cluster
-    "gemini-3.1-flash-lite",        // Tier 7: Gen 3.1 lite cluster
-    "gemini-3.1-flash-lite-preview",// Tier 8: Gen 3.1 preview cluster
-    "gemini-3-flash-preview",       // Tier 9: Gen 3 preview cluster
-    "gemini-3.6-flash",             // Tier 10: Gen 3.6 flash cluster
-    "gemini-3.7-flash",             // Tier 11: Gen 3.7 flash cluster
-    "gemini-3.8-flash",             // Tier 12: Gen 3.8 flash cluster
-    "gemini-omni-flash-preview",    // Tier 13: Omni multimodal preview cluster
-    "gemini-omni-1.1-flash",        // Tier 14: Omni 1.1 flash cluster
-    "gemini-2.5-pro",               // Tier 15: Deep reasoning pro cluster
-    "gemini-pro-latest",            // Tier 16: Rolling latest production pro release
-    "gemini-3.1-pro-preview",       // Tier 17: Gen 3.1 pro preview cluster
-    "gemini-4-argon"                // Tier 18: Advanced flagship frontier cluster
+    "gemini-3.8-flash",              // Tier 1: Primary 3.x workhorse (optimal extraction & reasoning)
+    "gemini-3.5-flash-lite",         // Tier 2: Separate high-speed 3.x lite quota bucket
+    "gemini-3.1-flash-lite",         // Tier 3: Secondary 3.x lite quota bucket
+    "gemini-3.1-pro-preview",        // Tier 4: Deep reasoning 3.x pro cluster
+    "gemini-2.5-flash",              // Tier 5: Stable 2.5 flash fallback
+    "gemini-2.5-flash-lite",         // Tier 6: Stable 2.5 flash-lite fallback
+    "gemini-flash-latest",           // Tier 7: Rolling latest production flash release
+    "gemini-flash-lite-latest",      // Tier 8: Rolling latest lite flash release
+    "gemini-2.5-pro",                // Tier 9: Deep reasoning 2.5 pro cluster
+    "gemini-pro-latest"              // Tier 10: Rolling latest production pro release
   ];
 
   function getModelPriority(modelName) {
     const clean = String(modelName || "").replace(/^models\//, "");
     const idx = DEFAULT_MODEL_LADDER.indexOf(clean);
-    return idx !== -1 ? (idx + 1) * 10 : 999;
+    if (idx !== -1) return (idx + 1) * 10;
+    // Dynamically discovered Flash models not hardcoded in the ladder still rank ahead of Pro fallbacks
+    if (clean.toLowerCase().indexOf("flash") !== -1) return 85;
+    return 999;
   }
 
   const PRIORITY_MAP = {};
@@ -38,7 +33,7 @@ var GeminiFleet = (function() {
 
   const EXCLUDED_KEYWORDS = [
     "tts", "image", "lyria", "transcribe", "robotics",
-    "computer-use", "deep-research", "banana", "embed", "aqa"
+    "computer-use", "deep-research", "banana", "embed", "aqa", "gemma"
   ];
 
   /**
@@ -60,19 +55,45 @@ var GeminiFleet = (function() {
   }
 
   /**
-   * Calculates remaining seconds until the next UTC midnight.
+   * Calculates remaining seconds until the next Pacific midnight (America/Los_Angeles),
+   * when Google AI Studio daily RPD quotas reset.
+   */
+  function getSecondsUntilPacificMidnight() {
+    try {
+      const now = new Date();
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Los_Angeles",
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit"
+      }).formatToParts(now);
+      const map = {};
+      parts.forEach(function(p) { map[p.type] = parseInt(p.value, 10); });
+      const hour = (map.hour === 24 ? 0 : map.hour) || 0;
+      const minute = map.minute || 0;
+      const second = map.second || 0;
+      const elapsedToday = hour * 3600 + minute * 60 + second;
+      return Math.max(60, 86400 - elapsedToday);
+    } catch (_e) {
+      const now = new Date();
+      const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 8, 0, 0));
+      return Math.max(60, Math.floor((tomorrow.getTime() - now.getTime()) / 1000));
+    }
+  }
+
+  /**
+   * Backwards-compatible alias for getSecondsUntilPacificMidnight.
    */
   function getSecondsUntilUtcMidnight() {
-    const now = new Date();
-    const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0));
-    return Math.max(60, Math.floor((tomorrow.getTime() - now.getTime()) / 1000));
+    return getSecondsUntilPacificMidnight();
   }
 
   /**
    * Marks a model as daily-exhausted across CacheService (memory) and ScriptProperties (durable).
    */
   function markModelDailyExhausted(model) {
-    const secondsLeft = getSecondsUntilUtcMidnight();
+    const secondsLeft = getSecondsUntilPacificMidnight();
     const resetTimestamp = Date.now() + secondsLeft * 1000;
 
     try {
@@ -99,7 +120,7 @@ var GeminiFleet = (function() {
 
     const hoursLeft = (secondsLeft / 3600).toFixed(1);
     if (typeof Logger !== "undefined") {
-      Logger.log('[DAILY_LIMIT_EXCEEDED] Model "' + model + '" hit daily quota limit. Banned until UTC midnight (~' + hoursLeft + 'h remaining).');
+      Logger.log('[DAILY_LIMIT_EXCEEDED] Model "' + model + '" hit daily quota limit. Banned until Pacific midnight (~' + hoursLeft + 'h remaining).');
     }
   }
 
@@ -173,7 +194,7 @@ var GeminiFleet = (function() {
 
   /**
    * Dynamically queries the Gemini API to discover all available models supporting generateContent,
-   * filtering out specialized/image endpoints and prioritizing Flash tiers.
+   * paginating across all pages, filtering out specialized/image/gemma endpoints, and prioritizing Flash tiers.
    */
   function discoverAvailableModels(apiKey, options) {
     options = options || {};
@@ -199,20 +220,30 @@ var GeminiFleet = (function() {
       return DEFAULT_MODEL_LADDER;
     }
 
-    const url = "https://generativelanguage.googleapis.com/v1beta/models";
+    const baseUrl = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
     try {
       if (typeof UrlFetchApp !== "undefined") {
-        const response = UrlFetchApp.fetch(url, {
-          method: "get",
-          headers: {
-            "x-goog-api-key": apiKey
-          },
-          muteHttpExceptions: true
-        });
-        if (response.getResponseCode() === 200) {
-          const json = JSON.parse(response.getContentText());
-          const rawModels = json.models || [];
+        const rawModels = [];
+        let pageToken = null;
+        let pageCount = 0;
 
+        do {
+          const url = pageToken ? (baseUrl + "&pageToken=" + encodeURIComponent(pageToken)) : baseUrl;
+          const response = UrlFetchApp.fetch(url, {
+            method: "get",
+            headers: {
+              "x-goog-api-key": apiKey
+            },
+            muteHttpExceptions: true
+          });
+          if (response.getResponseCode() !== 200) break;
+          const json = JSON.parse(response.getContentText());
+          if (Array.isArray(json.models)) { rawModels.push.apply(rawModels, json.models); }
+          pageToken = json.nextPageToken || null;
+          pageCount++;
+        } while (pageToken && pageCount < 10);
+
+        if (rawModels.length > 0) {
           const discovered = rawModels
             .filter(function(m) {
               return Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent");
@@ -254,13 +285,28 @@ var GeminiFleet = (function() {
   }
 
   /**
+   * Returns true if a provided array matches DEFAULT_MODEL_LADDER by value
+   * (so callers passing SparkCore.DEFAULT_MODEL_LADDER, which returns a .slice() copy,
+   * still get live model discovery rather than silently bypassing it).
+   */
+  function _isDefaultLadder(arr) {
+    if (!Array.isArray(arr) || arr.length !== DEFAULT_MODEL_LADDER.length) return false;
+    for (let i = 0; i < arr.length; i++) {
+      if (String(arr[i] || "").trim().replace(/^models\//, "") !== DEFAULT_MODEL_LADDER[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * Assembles the active dynamic model ladder filtering out daily-banned models.
    */
   function getDynamicModelLadder(apiKey, configLadder) {
     let candidates = [];
     if (typeof configLadder === "string" && configLadder.trim()) {
       candidates = [configLadder.trim().replace(/^models\//, "")];
-    } else if (Array.isArray(configLadder) && configLadder.length > 0 && configLadder !== DEFAULT_MODEL_LADDER) {
+    } else if (Array.isArray(configLadder) && configLadder.length > 0 && !_isDefaultLadder(configLadder)) {
       candidates = configLadder.map(function(m) {
         return String(m || "").trim().replace(/^models\//, "");
       }).filter(Boolean);
@@ -292,6 +338,8 @@ var GeminiFleet = (function() {
       Logger.log("[MODEL_LADDER_ACTIVE] Running with active ladder (" + ladder.length + " models): [" + ladder.join(" -> ") + "]");
     }
 
+    let lastErrorDetail = "All models in ladder failed without returning a valid response.";
+
     for (let i = 0; i < ladder.length; i++) {
       if (typeof options.isTimeExpiring === "function" && options.isTimeExpiring()) {
         if (typeof Logger !== "undefined") {
@@ -320,6 +368,7 @@ var GeminiFleet = (function() {
 
         // 1. Check for Daily Limit Quota Exhaustion (RPD)
         if (isDailyQuotaError(code, responseText)) {
+          lastErrorDetail = 'Model "' + model + '" hit daily quota limit (HTTP 429): ' + responseText.substring(0, 300);
           markModelDailyExhausted(model);
           const nextModel = ladder[i + 1];
           if (nextModel) {
@@ -331,6 +380,7 @@ var GeminiFleet = (function() {
             if (typeof Logger !== "undefined") {
               Logger.log("[MODEL_LADDER_EXHAUSTED] All models in dynamic ladder have exhausted their daily quotas.");
             }
+            if (options.throwOnFailure) throw new Error(lastErrorDetail);
             return null;
           }
         }
@@ -341,7 +391,7 @@ var GeminiFleet = (function() {
           if (typeof Logger !== "undefined") {
             Logger.log('[QUOTA_TRANSIENT] Model "' + model + '" throttled (HTTP ' + code + '). Pausing ' + delay + 'ms...');
           }
-          if (typeof Utilities !== "undefined" && Utilities.sleep) {
+          if (typeof Utilities !== "undefined" && Utilities.sleep && !(typeof options.isTimeExpiring === "function" && options.isTimeExpiring())) {
             Utilities.sleep(delay);
           }
           response = UrlFetchApp.fetch(url, fetchOptions);
@@ -353,16 +403,19 @@ var GeminiFleet = (function() {
           }
         }
 
-        // 2. Fast-exit on deterministic client errors (bad request, invalid API key, permission denied)
+        // 3. Fast-exit on deterministic client errors (bad request, invalid API key, permission denied)
         if (code === 400 || code === 401 || code === 403) {
+          lastErrorDetail = 'Gemini API client error on "' + model + '" (HTTP ' + code + '): ' + responseText.substring(0, 400);
           if (typeof Logger !== "undefined") {
-            Logger.log('[FATAL] Gemini API client error (HTTP ' + code + '): ' + responseText);
+            Logger.log('[FATAL] ' + lastErrorDetail);
           }
+          if (options.throwOnFailure) throw new Error(lastErrorDetail);
           return null;
         }
 
-        // 3. Persistent error on current model: Rotate
+        // 4. Persistent error on current model: Rotate
         if (code === 429 || code === 503) {
+          lastErrorDetail = 'Model "' + model + '" quota/throttle exhausted (HTTP ' + code + '): ' + responseText.substring(0, 300);
           const nextModel = ladder[i + 1];
           if (nextModel) {
             if (typeof Logger !== "undefined") {
@@ -373,13 +426,15 @@ var GeminiFleet = (function() {
             if (typeof Logger !== "undefined") {
               Logger.log("[MODEL_LADDER_EXHAUSTED] All models in ladder exhausted.");
             }
+            if (options.throwOnFailure) throw new Error(lastErrorDetail);
             return null;
           }
         }
 
         if (code !== 200) {
+          lastErrorDetail = 'Model "' + model + '" returned HTTP ' + code + ': ' + responseText.substring(0, 300);
           if (typeof Logger !== "undefined") {
-            Logger.log('[ERROR] Model "' + model + '" returned HTTP ' + code + ': ' + responseText);
+            Logger.log('[ERROR] ' + lastErrorDetail);
           }
           continue;
         }
@@ -402,8 +457,9 @@ var GeminiFleet = (function() {
 
         const candidateText = candidate && candidate.content && candidate.content.parts && candidate.content.parts[0] ? candidate.content.parts[0].text : null;
         if (!candidateText) {
+          lastErrorDetail = 'Model "' + model + '" returned no candidate text.';
           if (typeof Logger !== "undefined") {
-            Logger.log('[WARN] Model "' + model + '" returned no candidate text.');
+            Logger.log('[WARN] ' + lastErrorDetail);
           }
           continue;
         }
@@ -428,12 +484,17 @@ var GeminiFleet = (function() {
 
         return parsedData;
       } catch (e) {
+        if (options.throwOnFailure && e && e.message && e.message.indexOf("HTTP ") !== -1) {
+          throw e;
+        }
+        lastErrorDetail = 'Exception calling model "' + model + '": ' + e.toString();
         if (typeof Logger !== "undefined") {
-          Logger.log('[ERROR] Exception calling model "' + model + '": ' + e.toString());
+          Logger.log('[ERROR] ' + lastErrorDetail);
         }
       }
     }
 
+    if (options.throwOnFailure) throw new Error(lastErrorDetail);
     return null;
   }
 
@@ -442,6 +503,7 @@ var GeminiFleet = (function() {
     PRIORITY_MAP: PRIORITY_MAP,
     EXCLUDED_KEYWORDS: EXCLUDED_KEYWORDS,
     isDailyQuotaError: isDailyQuotaError,
+    getSecondsUntilPacificMidnight: getSecondsUntilPacificMidnight,
     getSecondsUntilUtcMidnight: getSecondsUntilUtcMidnight,
     markModelDailyExhausted: markModelDailyExhausted,
     isModelDailyExhausted: isModelDailyExhausted,

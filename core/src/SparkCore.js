@@ -7,6 +7,11 @@
  * - DriveUtils: Safe doc creation, BFS recursive crawler, 25+ char ID extraction
  * - SheetKit: Queue deduplication, float year & Excel date normalizers, chunked appends
  * - Harness: 4-minute execution timer budget supervisor & error dispatching
+ *
+ * Google Apps Script Library Contract:
+ * GAS exposes top-level `function` declarations (not ending with `_`) and top-level `var`
+ * bindings directly on the consumer's library identifier (`SparkCore.<member>`).
+ * Every facade method and constant below MUST have a matching top-level export.
  */
 
 var _GeminiFleet = typeof GeminiFleet !== "undefined" ? GeminiFleet : null;
@@ -50,9 +55,244 @@ function _getHarness() {
   return _Harness;
 }
 
+// =========================================================================
+// TOP-LEVEL GAS LIBRARY EXPORTS
+// Exposed directly as SparkCore.<fn>(...) and SparkCore.DEFAULT_MODEL_LADDER
+// =========================================================================
+
+var version = "1.0.0";
+var DEFAULT_MODEL_LADDER = (function() {
+  var fleet = _getFleet();
+  return fleet && fleet.DEFAULT_MODEL_LADDER ? fleet.DEFAULT_MODEL_LADDER.slice() : [];
+})();
+
+// --- GeminiFleet ---
+function callGeminiAPI(payload, apiKey, modelOrLadder, options) {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.callGeminiAPI(payload, apiKey, modelOrLadder, options);
+}
+function discoverAvailableModels(apiKey, options) {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.discoverAvailableModels(apiKey, options);
+}
+function getDynamicModelLadder(apiKey, configLadder) {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.getDynamicModelLadder(apiKey, configLadder);
+}
+function isDailyQuotaError(statusCode, responseText) {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.isDailyQuotaError(statusCode, responseText);
+}
+function isModelDailyExhausted(model) {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.isModelDailyExhausted(model);
+}
+function markModelDailyExhausted(model) {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.markModelDailyExhausted(model);
+}
+function clearModelBans() {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.clearModelBans();
+}
+function getSecondsUntilPacificMidnight() {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.getSecondsUntilPacificMidnight();
+}
+function getSecondsUntilUtcMidnight() {
+  var fleet = _getFleet();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.getSecondsUntilUtcMidnight();
+}
+
+// --- DriveMetadata ---
+function parseMetadata(description) {
+  var dm = _getDriveMetadata();
+  if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
+  return dm.parseMetadata(description);
+}
+function formatMetadata(data) {
+  var dm = _getDriveMetadata();
+  if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
+  return dm.formatMetadata(data);
+}
+function isAlreadyClassified(fileOrDescription) {
+  var dm = _getDriveMetadata();
+  if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
+  return dm.isAlreadyClassified(fileOrDescription);
+}
+function updateFileMetadata(fileOrId, metadata, extraTags) {
+  var dm = _getDriveMetadata();
+  if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
+  return dm.updateFileMetadata(fileOrId, metadata, extraTags);
+}
+function tagAsAiGenerated(fileOrId, generatorName, extraTags) {
+  var dm = _getDriveMetadata();
+  if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
+  return dm.tagAsAiGenerated(fileOrId, generatorName, extraTags);
+}
+function isAiTaggedInDescription(fileOrDescription) {
+  var dm = _getDriveMetadata();
+  if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
+  return dm.isAiTaggedInDescription(fileOrDescription);
+}
+
+// --- DriveUtils ---
+function createDocInFolder(name, content, targetFolder) {
+  var du = _getDriveUtils();
+  if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
+  return du.createDocInFolder(name, content, targetFolder);
+}
+function extractFileId(urlOrId) {
+  var du = _getDriveUtils();
+  if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
+  return du.extractFileId(urlOrId);
+}
+function crawlFolderTree(rootFolder, options) {
+  var du = _getDriveUtils();
+  if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
+  return du.crawlFolderTree(rootFolder, options);
+}
+function extractFileTextSnippet(file, wordLimit) {
+  var du = _getDriveUtils();
+  if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
+  return du.extractFileTextSnippet(file, wordLimit);
+}
+function getPrimaryParentId(file) {
+  var du = _getDriveUtils();
+  if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
+  return du.getPrimaryParentId(file);
+}
+function isFolderExcluded(file, excludedFolderIds) {
+  var du = _getDriveUtils();
+  if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
+  return du.isFolderExcluded(file, excludedFolderIds);
+}
+function isTitleExcluded(title, keywords) {
+  var du = _getDriveUtils();
+  if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
+  return du.isTitleExcluded(title, keywords);
+}
+
+// --- SheetKit ---
+function sanitizeCellValue(val) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.sanitizeCellValue(val);
+}
+function getQueuedFileIds(sheet, colIndex) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.getQueuedFileIds(sheet, colIndex);
+}
+function getIndexedFileIds(ss, sheetMap) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.getIndexedFileIds(ss, sheetMap);
+}
+function normalizeYearOrDateCell(val, fullDate) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.normalizeYearOrDateCell(val, fullDate);
+}
+function normalizeYear(val) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.normalizeYear(val);
+}
+function normalizeDate(val) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.normalizeDate(val);
+}
+function applyApprovedTaxonomyMerges(tags, mergeMap) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.applyApprovedTaxonomyMerges(tags, mergeMap);
+}
+function batchAppendRows(sheet, rows, chunkSize) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.batchAppendRows(sheet, rows, chunkSize);
+}
+function deduplicateRowsByColumn(sheet, colIndex, options) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.deduplicateRowsByColumn(sheet, colIndex, options);
+}
+function normalizeDateColumn(sheet, colIndex, options) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.normalizeDateColumn(sheet, colIndex, options);
+}
+function backfillEmptyCells(sheet, targetColIndex, options) {
+  var sk = _getSheetKit();
+  if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
+  return sk.backfillEmptyCells(sheet, targetColIndex, options);
+}
+
+// --- Harness ---
+function createExecutionBudget(maxRunTimeMs) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.createExecutionBudget(maxRunTimeMs);
+}
+function dispatchError(contextName, error, options) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.dispatchError(contextName, error, options);
+}
+function safeExecute(contextName, fn, fallbackValue, options) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.safeExecute(contextName, fn, fallbackValue, options);
+}
+function clearTriggers(handlerNames) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.clearTriggers(handlerNames);
+}
+function installDailyTrigger(handlerName, hour, minute) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.installDailyTrigger(handlerName, hour, minute);
+}
+function installIntervalTrigger(handlerName, intervalMinutes) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.installIntervalTrigger(handlerName, intervalMinutes);
+}
+function installWeeklyTrigger(handlerName, dayOfWeek, hour) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.installWeeklyTrigger(handlerName, dayOfWeek, hour);
+}
+function createTaskAlert(title, notes, options) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.createTaskAlert(title, notes, options);
+}
+function sendEmailDigest(options) {
+  var harness = _getHarness();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.sendEmailDigest(options);
+}
+
+// =========================================================================
+// UNIFIED FACADE OBJECT (Node / Bun / CommonJS / Legacy GAS Compatibility)
+// =========================================================================
+
 var SparkCore = (function() {
   var core = {
-    version: "1.0.0",
+    version: version,
 
     // Modular Subsystems
     GeminiFleet: null,
@@ -62,204 +302,56 @@ var SparkCore = (function() {
     Harness: null,
 
     // Direct Convenience Facades: Gemini
-    callGeminiAPI: function(payload, apiKey, modelOrLadder, options) {
-      var fleet = _getFleet();
-      if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
-      return fleet.callGeminiAPI(payload, apiKey, modelOrLadder, options);
-    },
-    discoverAvailableModels: function(apiKey, options) {
-      var fleet = _getFleet();
-      if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
-      return fleet.discoverAvailableModels(apiKey, options);
-    },
-    getDynamicModelLadder: function(apiKey, configLadder) {
-      var fleet = _getFleet();
-      if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
-      return fleet.getDynamicModelLadder(apiKey, configLadder);
-    },
-    isDailyQuotaError: function(statusCode, responseText) {
-      var fleet = _getFleet();
-      if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
-      return fleet.isDailyQuotaError(statusCode, responseText);
-    },
-    isModelDailyExhausted: function(model) {
-      var fleet = _getFleet();
-      if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
-      return fleet.isModelDailyExhausted(model);
-    },
-    markModelDailyExhausted: function(model) {
-      var fleet = _getFleet();
-      if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
-      return fleet.markModelDailyExhausted(model);
-    },
-    getSecondsUntilUtcMidnight: function() {
-      var fleet = _getFleet();
-      if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
-      return fleet.getSecondsUntilUtcMidnight();
-    },
+    callGeminiAPI: callGeminiAPI,
+    discoverAvailableModels: discoverAvailableModels,
+    getDynamicModelLadder: getDynamicModelLadder,
+    isDailyQuotaError: isDailyQuotaError,
+    isModelDailyExhausted: isModelDailyExhausted,
+    markModelDailyExhausted: markModelDailyExhausted,
+    clearModelBans: clearModelBans,
+    getSecondsUntilPacificMidnight: getSecondsUntilPacificMidnight,
+    getSecondsUntilUtcMidnight: getSecondsUntilUtcMidnight,
 
     // Direct Convenience Facades: Drive Metadata
-    parseMetadata: function(description) {
-      var dm = _getDriveMetadata();
-      if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
-      return dm.parseMetadata(description);
-    },
-    formatMetadata: function(data) {
-      var dm = _getDriveMetadata();
-      if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
-      return dm.formatMetadata(data);
-    },
-    isAlreadyClassified: function(fileOrDescription) {
-      var dm = _getDriveMetadata();
-      if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
-      return dm.isAlreadyClassified(fileOrDescription);
-    },
-    updateFileMetadata: function(fileOrId, metadata) {
-      var dm = _getDriveMetadata();
-      if (!dm) throw new ReferenceError("DriveMetadata subsystem is unavailable");
-      return dm.updateFileMetadata(fileOrId, metadata);
-    },
+    parseMetadata: parseMetadata,
+    formatMetadata: formatMetadata,
+    isAlreadyClassified: isAlreadyClassified,
+    updateFileMetadata: updateFileMetadata,
+    tagAsAiGenerated: tagAsAiGenerated,
+    isAiTaggedInDescription: isAiTaggedInDescription,
 
     // Direct Convenience Facades: Drive Utils
-    createDocInFolder: function(name, content, targetFolder) {
-      var du = _getDriveUtils();
-      if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
-      return du.createDocInFolder(name, content, targetFolder);
-    },
-    extractFileId: function(urlOrId) {
-      var du = _getDriveUtils();
-      if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
-      return du.extractFileId(urlOrId);
-    },
-    crawlFolderTree: function(rootFolder, options) {
-      var du = _getDriveUtils();
-      if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
-      return du.crawlFolderTree(rootFolder, options);
-    },
-    extractFileTextSnippet: function(file, wordLimit) {
-      var du = _getDriveUtils();
-      if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
-      return du.extractFileTextSnippet(file, wordLimit);
-    },
-    getPrimaryParentId: function(file) {
-      var du = _getDriveUtils();
-      if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
-      return du.getPrimaryParentId(file);
-    },
-    isFolderExcluded: function(file, excludedFolderIds) {
-      var du = _getDriveUtils();
-      if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
-      return du.isFolderExcluded(file, excludedFolderIds);
-    },
-    isTitleExcluded: function(title, keywords) {
-      var du = _getDriveUtils();
-      if (!du) throw new ReferenceError("DriveUtils subsystem is unavailable");
-      return du.isTitleExcluded(title, keywords);
-    },
+    createDocInFolder: createDocInFolder,
+    extractFileId: extractFileId,
+    crawlFolderTree: crawlFolderTree,
+    extractFileTextSnippet: extractFileTextSnippet,
+    getPrimaryParentId: getPrimaryParentId,
+    isFolderExcluded: isFolderExcluded,
+    isTitleExcluded: isTitleExcluded,
 
     // Direct Convenience Facades: Sheet Kit
-    sanitizeCellValue: function(val) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.sanitizeCellValue(val);
-    },
-    getQueuedFileIds: function(sheet, colIndex) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.getQueuedFileIds(sheet, colIndex);
-    },
-    getIndexedFileIds: function(ss, sheetMap) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.getIndexedFileIds(ss, sheetMap);
-    },
-    normalizeYearOrDateCell: function(val, fullDate) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.normalizeYearOrDateCell(val, fullDate);
-    },
-    normalizeYear: function(val) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.normalizeYear(val);
-    },
-    normalizeDate: function(val) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.normalizeDate(val);
-    },
-    applyApprovedTaxonomyMerges: function(tags, mergeMap) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.applyApprovedTaxonomyMerges(tags, mergeMap);
-    },
-    batchAppendRows: function(sheet, rows, chunkSize) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.batchAppendRows(sheet, rows, chunkSize);
-    },
-    deduplicateRowsByColumn: function(sheet, colIndex, options) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.deduplicateRowsByColumn(sheet, colIndex, options);
-    },
-    normalizeDateColumn: function(sheet, colIndex, options) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.normalizeDateColumn(sheet, colIndex, options);
-    },
-    backfillEmptyCells: function(sheet, targetColIndex, options) {
-      var sk = _getSheetKit();
-      if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-      return sk.backfillEmptyCells(sheet, targetColIndex, options);
-    },
+    sanitizeCellValue: sanitizeCellValue,
+    getQueuedFileIds: getQueuedFileIds,
+    getIndexedFileIds: getIndexedFileIds,
+    normalizeYearOrDateCell: normalizeYearOrDateCell,
+    normalizeYear: normalizeYear,
+    normalizeDate: normalizeDate,
+    applyApprovedTaxonomyMerges: applyApprovedTaxonomyMerges,
+    batchAppendRows: batchAppendRows,
+    deduplicateRowsByColumn: deduplicateRowsByColumn,
+    normalizeDateColumn: normalizeDateColumn,
+    backfillEmptyCells: backfillEmptyCells,
 
     // Direct Convenience Facades: Harness
-    createExecutionBudget: function(maxRunTimeMs) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.createExecutionBudget(maxRunTimeMs);
-    },
-    dispatchError: function(contextName, error, options) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.dispatchError(contextName, error, options);
-    },
-    safeExecute: function(contextName, fn, fallbackValue, options) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.safeExecute(contextName, fn, fallbackValue, options);
-    },
-    clearTriggers: function(handlerNames) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.clearTriggers(handlerNames);
-    },
-    installDailyTrigger: function(handlerName, hour, minute) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.installDailyTrigger(handlerName, hour, minute);
-    },
-    installIntervalTrigger: function(handlerName, intervalMinutes) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.installIntervalTrigger(handlerName, intervalMinutes);
-    },
-    installWeeklyTrigger: function(handlerName, dayOfWeek, hour) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.installWeeklyTrigger(handlerName, dayOfWeek, hour);
-    },
-    createTaskAlert: function(title, notes, options) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.createTaskAlert(title, notes, options);
-    },
-    sendEmailDigest: function(options) {
-      var harness = _getHarness();
-      if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
-      return harness.sendEmailDigest(options);
-    }
+    createExecutionBudget: createExecutionBudget,
+    dispatchError: dispatchError,
+    safeExecute: safeExecute,
+    clearTriggers: clearTriggers,
+    installDailyTrigger: installDailyTrigger,
+    installIntervalTrigger: installIntervalTrigger,
+    installWeeklyTrigger: installWeeklyTrigger,
+    createTaskAlert: createTaskAlert,
+    sendEmailDigest: sendEmailDigest
   };
 
   // Modular Subsystem Property Getters
