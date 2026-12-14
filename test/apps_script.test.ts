@@ -169,6 +169,137 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
     context.appendRowToSheet("194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI", "LEGO_2026.pdf", sample2026);
     expect(appendedRows["194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI"]?.[0]?.length).toBe(8);
   });
+
+  test("extractReceiptMetadata parses PlayStation Store, Papa John's, and Audible (INC-001)", () => {
+    const { context } = loadGasContext("receipts-ingestion");
+
+    // 1. PlayStation Store ($5.99 Dec 10 purchase)
+    const psMsg = {
+      getFrom: () => "PlayStation <reply@txn-email.playstation.com>",
+      getSubject: () => "Thank You For Your Purchase",
+      getPlainBody: () => "Order Number: 787098100027464\nEA Play 1 Month\nTotal: $5.99\nVisa ending in 5763",
+      getDate: () => new Date("2026-12-10T12:00:00Z"),
+    };
+    const psRes = context.extractReceiptMetadata(psMsg);
+    expect(psRes.disqualified).toBe(false);
+    expect(psRes.merchant).toBe("PlayStation Store");
+    expect(psRes.category).toBe("Entertainment / Gaming & Subscriptions");
+    expect(psRes.amount).toBe(5.99);
+    expect(psRes.orderId).toBe("Order #787098100027464");
+    expect(psRes.paymentMethod).toBe("Card ending in 5763");
+
+    // 2. Papa John's
+    const pjMsg = {
+      getFrom: () => "Papa Johns <service@email.papajohns.com>",
+      getSubject: () => "Your Papa John's Order Confirmation",
+      getPlainBody: () => "Order # 9823412\nTotal Paid: $28.45",
+      getDate: () => new Date("2026-12-11T18:30:00Z"),
+    };
+    const pjRes = context.extractReceiptMetadata(pjMsg);
+    expect(pjRes.disqualified).toBe(false);
+    expect(pjRes.merchant).toBe("Papa John's");
+    expect(pjRes.category).toBe("Dining / Meals");
+    expect(pjRes.amount).toBe(28.45);
+    expect(pjRes.orderId).toBe("Order #9823412");
+    expect(pjRes.description).toBe("Online food & dining order");
+
+    // 3. Audible
+    const audMsg = {
+      getFrom: () => "Audible <donotreply@audible.com>",
+      getSubject: () => "Thank you for your Audible purchase",
+      getPlainBody: () => "Order Number: D01-4455667-8899001\nAmount Paid: $14.95",
+      getDate: () => new Date("2026-12-12T09:00:00Z"),
+    };
+    const audRes = context.extractReceiptMetadata(audMsg);
+    expect(audRes.disqualified).toBe(false);
+    expect(audRes.merchant).toBe("Audible, Inc. (Amazon)");
+    expect(audRes.category).toBe("Entertainment / Audiobooks");
+    expect(audRes.amount).toBe(14.95);
+    expect(audRes.orderId).toBe("Order #D01-4455667-8899001");
+  });
+
+  test("archiveReceiptInDrive stamps Schema v1 metadata on both PDF attachments and native Google Docs (INC-002)", () => {
+    const descriptions: Record<string, string> = {};
+    const makeMockFile = (id: string, name: string) => ({
+      getId: () => id,
+      getName: () => name,
+      getDescription: () => descriptions[id] || "",
+      setDescription: (d: string) => {
+        descriptions[id] = d;
+      },
+      moveTo: (_folder: any) => {},
+    });
+
+    const pdfFile = makeMockFile("pdf_file_1", "PlayStation_Store_Receipt.pdf");
+    const docFile = makeMockFile("doc_file_1", "PlayStation_Store_Receipt_2026-12-10");
+
+    const { context } = loadGasContext("receipts-ingestion", {
+      DriveApp: {
+        getFolderById: () => ({
+          createFile: (_blob: any) => pdfFile,
+        }),
+        getFileById: () => docFile,
+      },
+      DocumentApp: {
+        ParagraphHeading: { HEADING2: "HEADING2" },
+        create: () => ({
+          getId: () => "doc_file_1",
+          getBody: () => ({
+            appendParagraph: () => ({
+              setHeading: () => {},
+              setBold: () => {},
+            }),
+            appendHorizontalRule: () => {},
+          }),
+          saveAndClose: () => {},
+        }),
+      },
+    });
+
+    const sampleData = {
+      merchant: "PlayStation Store",
+      date: "2026-12-10",
+      amount: 5.99,
+      paymentMethod: "Card ending in 5763",
+      category: "Entertainment / Gaming & Subscriptions",
+      orderId: "Order #787098100027464",
+      description: "Thank You For Your Purchase",
+    };
+
+    // Case A: PDF Attachment
+    const pdfMsg = {
+      getAttachments: () => [
+        {
+          getContentType: () => "application/pdf",
+          getName: () => "receipt.pdf",
+          copyBlob: () => ({ setName: () => ({}) }),
+        },
+      ],
+      getThread: () => ({ getId: () => "thread_1" }),
+      getPlainBody: () => "Order Number: 787098100027464",
+    };
+    context.archiveReceiptInDrive(pdfMsg, sampleData, "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX");
+    const pdfMeta = JSON.parse(descriptions["pdf_file_1"] || "{}");
+    expect(pdfMeta.schema_v).toBe(1);
+    expect(pdfMeta.doc_type).toBe("Tax / Financial Record");
+    expect(pdfMeta.tags).toEqual(["Tax / Financial Record"]);
+    expect(pdfMeta.confidence).toBe(1.0);
+    expect(pdfMeta.tagged_by).toBe("receipts_ingestion");
+
+    // Case B: Native Google Doc
+    const docMsg = {
+      getAttachments: () => [],
+      getThread: () => ({ getId: () => "thread_2" }),
+      getPlainBody: () => "Order Number: 787098100027464",
+    };
+    context.archiveReceiptInDrive(docMsg, sampleData, "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX");
+    const docMeta = JSON.parse(descriptions["doc_file_1"] || "{}");
+    expect(docMeta.schema_v).toBe(1);
+    expect(docMeta.doc_type).toBe("Tax / Financial Record");
+    expect(docMeta.tags).toEqual(["Tax / Financial Record"]);
+    expect(docMeta.confidence).toBe(1.0);
+    expect(docMeta.tagged_by).toBe("receipts_ingestion");
+  });
 });
 
 describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {

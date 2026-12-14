@@ -5,7 +5,7 @@
 **Live Apps Script Project:** [Financial-Receipts-Ingestion](https://script.google.com/d/1PzJn5MJCCE4K0UhZHqS9rboJUpjR7P5psLi1DjQxPpHmKKPAIuxQdkfJ/edit) (`1PzJn5MJCCE4K0UhZHqS9rboJUpjR7P5psLi1DjQxPpHmKKPAIuxQdkfJ`)
 **Bound Spreadsheet:** [2026 Tax Receipts Inventory](https://docs.google.com/spreadsheets/d/194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI/edit) (`194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI`)
 **Author:** Gemini Spark & Wryen Meek
-**Effective Date:** October 30, 2026
+**Effective Date:** December 13, 2026
 **Runtime:** Google Apps Script (V8 Engine)
 
 ---
@@ -351,6 +351,22 @@ function extractReceiptMetadata(msg) {
     category = 'Merchandise / Hobbies';
     const legoMatch = body.match(/(?:Invoice|Order)\s*#?[:\s]*([0-9]+)/i);
     orderId = legoMatch ? 'Invoice #' + legoMatch[1] : '';
+  } else if (from.includes('playstation.com')) {
+    merchant = 'PlayStation Store';
+    category = 'Entertainment / Gaming & Subscriptions';
+    const psMatch = body.match(/Order Number[:\s]*([A-Z0-9-]+)/i);
+    orderId = psMatch ? 'Order #' + psMatch[1] : '';
+  } else if (from.includes('papajohns.com')) {
+    merchant = "Papa John's";
+    category = 'Dining / Meals';
+    const pjMatch = body.match(/Order\s*(?:#|Number)[:\s]*([A-Z0-9-]+)/i);
+    orderId = pjMatch ? 'Order #' + pjMatch[1] : '';
+    description = 'Online food & dining order';
+  } else if (from.includes('audible.com')) {
+    merchant = 'Audible, Inc. (Amazon)';
+    category = 'Entertainment / Audiobooks';
+    const audMatch = body.match(/Order\s*(?:#|Number)[:\s]*([A-Z0-9-]+)/i);
+    orderId = audMatch ? 'Order #' + audMatch[1] : '';
   }
 
   // Extract Card Last 4 Digits
@@ -385,12 +401,30 @@ function archiveReceiptInDrive(msg, data, folderId) {
   const cleanOrder = data.orderId ? '_' + data.orderId.replace(/[^a-zA-Z0-9]/g, '') : '';
   const attachments = msg.getAttachments();
 
+  const receiptMeta = {
+    schema_v: 1,
+    doc_type: 'Tax / Financial Record',
+    tags: ['Tax / Financial Record'],
+    confidence: 1.0,
+    tagged_by: 'receipts_ingestion'
+  };
+
+  function stampReceiptMetadata(targetFile) {
+    if (typeof SparkCore !== "undefined" && SparkCore.updateFileMetadata) {
+      SparkCore.updateFileMetadata(targetFile, receiptMeta);
+    } else if (targetFile && typeof targetFile.setDescription === "function") {
+      targetFile.setDescription(JSON.stringify(receiptMeta));
+    }
+  }
+
   // Case A: Vendor attached a PDF receipt (e.g., Banfield, LEGO, Home Depot eReceipt)
   for (let i = 0; i < attachments.length; i++) {
     const att = attachments[i];
     if (att.getContentType() === 'application/pdf' || att.getName().toLowerCase().endsWith('.pdf')) {
       const pdfName = `${cleanMerchant}_Receipt_${data.date}${cleanOrder}.pdf`;
-      return folder.createFile(att.copyBlob().setName(pdfName));
+      const pdfFile = folder.createFile(att.copyBlob().setName(pdfName));
+      stampReceiptMetadata(pdfFile);
+      return pdfFile;
     }
   }
 
@@ -417,6 +451,7 @@ function archiveReceiptInDrive(msg, data, folderId) {
 
   const file = DriveApp.getFileById(doc.getId());
   file.moveTo(folder);
+  stampReceiptMetadata(file);
   return file;
 }
 

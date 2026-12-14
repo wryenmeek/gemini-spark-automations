@@ -2,7 +2,7 @@
 
 **Directory Location:** Google Drive / [`gemini-spark`](https://drive.google.com/drive/folders/1XQyRsEx8gQl8idUv_UhfRMYxS9dIx0tk) (`1XQyRsEx8gQl8idUv_UhfRMYxS9dIx0tk`)
 **Maintained By:** Wryen Meek & Gemini (Antigravity)
-**Last Verified & Audited:** November 9, 2026
+**Last Verified & Audited:** December 13, 2026
 **Status:** **100% Current, Canonical & Verified**
 
 ---
@@ -29,6 +29,8 @@ flowchart TD
         BestPractices["Automation Architecture Learnings<br><i>Governing Engineering Standard</i>"]
         Clasp["Clasp Setup & Workflow<br><i>CLI Deployment Standard</i>"]
         Folders["Folder Creation vs Reuse<br><i>Drive Hierarchy Guidelines</i>"]
+        ControlPlane["Automation_Control_Plane<br><i>12 Workflows / Telemetry / INC Queue</i>"]
+        FeatureInc["Feature_Idea: INC-xxx Dispatch<br><i>Automated Triage & Remediation</i>"]
     end
 
     subgraph P1["2. Financial Receipts Ingestion"]
@@ -88,6 +90,8 @@ flowchart TD
 | **1. Governance** | [`Automation_Architecture_Learnings_and_Best_Practices.md`](https://docs.google.com/document/d/1HgCvM8q9A19BfYb4AosPTsU7ZLyJAYYFww3qhTDI-6c/edit) | Google Doc | `1HgCvM8q9A19BfYb4AosPTsU7ZLyJAYYFww3qhTDI-6c` | Canonical engineering baseline: traps, zero-token patterns, and standards. |
 | **1. Governance** | [`Clasp_Setup_and_Development_Workflow.md`](https://docs.google.com/document/d/1gjhRmtCTUz6dAUx_O6s8PtCp4hMWlWkSZ2AiAwskutY/edit) | Google Doc | `1gjhRmtCTUz6dAUx_O6s8PtCp4hMWlWkSZ2AiAwskutY` | Standard operating procedure for CLI development via `@google/clasp`. |
 | **1. Governance** | [`Folder_Creation_vs_Reuse_Guidelines.md`](https://docs.google.com/document/d/1yACv59zijgBy2naWMZREyBfyJqNRMXNxyzrJYfjmnks/edit) | Google Doc | `1yACv59zijgBy2naWMZREyBfyJqNRMXNxyzrJYfjmnks` | Drive directory taxonomy, sharing rules, and anti-sprawl guidelines. |
+| **1. Governance** | [`Automation_Control_Plane`](https://docs.google.com/spreadsheets/d/13XUywbF6EFQRCsFqTXvP9UzuSM-6601XDoM8FbG43G8/edit) | Spreadsheet | `13XUywbF6EFQRCsFqTXvP9UzuSM-6601XDoM8FbG43G8` | Master registry (`Pipeline_Registry`), `Run_Telemetry`, and `Incident_&_Dispatch_Queue`. |
+| **1. Governance** | [`Feature_Idea_Automated_Incident_Dispatch_and_Remediation.md`](Feature_Idea_Automated_Incident_Dispatch_and_Remediation.md) | Google Doc / Markdown | `1CgkxZOT3mZYvdoP2w9UmbW3R2UnGv5lFLVXwHzaihGA` | Self-healing closed-loop architecture for `INC-xxx` triage, validation, and auto-close. |
 | **2. Receipts Ingestion** | [`Receipts_Ingestion_Automation_Code.gs.md`](https://docs.google.com/document/d/1ezcHQvkzr4sM-uLSWiQToKgvWaozWohLrstsAe6UA7g/edit) | Google Doc | `1ezcHQvkzr4sM-uLSWiQToKgvWaozWohLrstsAe6UA7g` | Zero-token daily 8:30 AM Gmail receipt processor and dual-schema mapper. |
 | **2. Receipts Ingestion** | [`Financial_Receipts_Label_Refinement_Procedure`](https://docs.google.com/document/d/1TNP58lmMvvi3BHIPTgfVMlm14gPK34QCxWTE5jmlBmk/edit) | Google Doc | `1TNP58lmMvvi3BHIPTgfVMlm14gPK34QCxWTE5jmlBmk` | 15-merchant filter registry and Section 2 qualification/disqualification rules. |
 | **3. Writing Style Index** | [`Writing_Style_Index_Automation_Code.gs.md`](https://docs.google.com/document/d/1vLxrT-IdxoSXEYNRTHK05DobNn6ZStVdrERm8gIFu7Q/edit) | Google Doc | `1vLxrT-IdxoSXEYNRTHK05DobNn6ZStVdrERm8gIFu7Q` | Autonomous delta scanner, dynamic multi-model fleet, and taxonomy clustering. |
