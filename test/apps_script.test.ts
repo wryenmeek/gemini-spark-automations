@@ -300,6 +300,329 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
     expect(docMeta.confidence).toBe(1.0);
     expect(docMeta.tagged_by).toBe("receipts_ingestion");
   });
+
+  test("extractReceiptMetadata handles PayPal P2P vs merchant, Amazon digital vs physical, and missing order IDs", () => {
+    const { context } = loadGasContext("receipts-ingestion");
+
+    // 1. PayPal P2P transfer -> disqualified
+    const p2pMsg = {
+      getFrom: () => "service@paypal.com",
+      getSubject: () => "You sent a payment of $50.00 USD",
+      getPlainBody: () => "You sent $50.00 to Jane Doe for dinner.",
+      getDate: () => new Date("2026-12-01T12:00:00Z"),
+    };
+    expect(context.extractReceiptMetadata(p2pMsg).disqualified).toBe(true);
+
+    // 2. PayPal Spotify USA -> qualified subscription
+    const spotifyMsg = {
+      getFrom: () => "service@paypal.com",
+      getSubject: () => "Receipt for your payment to Spotify USA Inc",
+      getPlainBody: () => "Merchant\nSpotify USA Inc\nInvoice ID: SP-2026-12\nTotal Paid: $11.99",
+      getDate: () => new Date("2026-12-02T12:00:00Z"),
+    };
+    const spotRes = context.extractReceiptMetadata(spotifyMsg);
+    expect(spotRes.disqualified).toBe(false);
+    expect(spotRes.merchant).toBe("Spotify USA Inc");
+    expect(spotRes.category).toBe("Entertainment / Subscriptions");
+    expect(spotRes.orderId).toBe("Order ID: SP-2026-12");
+
+    // 3. Amazon Kindle digital vs physical
+    const kindleMsg = {
+      getFrom: () => "digital-no-reply@amazon.com",
+      getSubject: () => "Amazon.com order of Clean Architecture",
+      getPlainBody: () => "Order # D01-1234567-7654321\nOrder Total: $19.99",
+      getDate: () => new Date("2026-12-03T12:00:00Z"),
+    };
+    const kindleRes = context.extractReceiptMetadata(kindleMsg);
+    expect(kindleRes.merchant).toBe("Amazon.com");
+    expect(kindleRes.category).toBe("Entertainment / Books & Digital Media");
+    expect(kindleRes.orderId).toBe("Order #D01-1234567-7654321");
+
+    // 4. PlayStation without Order ID gracefully yields empty orderId
+    const noIdPs = context.extractReceiptMetadata({
+      getFrom: () => "reply@txn-email.playstation.com",
+      getSubject: () => "Purchase Receipt",
+      getPlainBody: () => "Total: $9.99",
+      getDate: () => new Date("2026-12-04T12:00:00Z"),
+    });
+    expect(noIdPs.merchant).toBe("PlayStation Store");
+    expect(noIdPs.orderId).toBe("");
+    expect(noIdPs.amount).toBe(9.99);
+  });
+
+  test("archiveReceiptInDrive sanitizes filenames and falls back to file.setDescription when SparkCore is absent", () => {
+    let createdPdfName = "";
+    let createdDocTitle = "";
+    const rawDescriptions: Record<string, string> = {};
+
+    const pdfFile = {
+      getId: () => "pdf_fallback",
+      getName: () => createdPdfName,
+      setDescription: (d: string) => {
+        rawDescriptions["pdf_fallback"] = d;
+      },
+    };
+    const docFile = {
+      getId: () => "doc_fallback",
+      getName: () => createdDocTitle,
+      setDescription: (d: string) => {
+        rawDescriptions["doc_fallback"] = d;
+      },
+      moveTo: () => {},
+    };
+
+    const { context } = loadGasContext("receipts-ingestion", {
+      DriveApp: {
+        getFolderById: () => ({
+          createFile: (blob: any) => {
+            createdPdfName = blob._name;
+            return pdfFile;
+          },
+        }),
+        getFileById: () => docFile,
+      },
+      DocumentApp: {
+        ParagraphHeading: { HEADING2: "HEADING2" },
+        create: (title: string) => {
+          createdDocTitle = title;
+          return {
+            getId: () => "doc_fallback",
+            getBody: () => ({
+              appendParagraph: () => ({ setHeading: () => {}, setBold: () => {} }),
+              appendHorizontalRule: () => {},
+            }),
+            saveAndClose: () => {},
+          };
+        },
+      },
+    });
+    context.SparkCore = undefined;
+
+    const sampleData = {
+      merchant: "Papa John's",
+      date: "2026-12-11",
+      amount: 28.45,
+      paymentMethod: "Card on file",
+      category: "Dining / Meals",
+      orderId: "Order #9823412",
+      description: "Online food & dining order",
+    };
+
+    context.archiveReceiptInDrive(
+      {
+        getAttachments: () => [
+          {
+            getContentType: () => "application/pdf",
+            getName: () => "receipt.pdf",
+            copyBlob: () => ({ setName: (n: string) => ({ _name: n }) }),
+          },
+        ],
+        getThread: () => ({ getId: () => "t_pdf" }),
+        getPlainBody: () => "",
+      },
+      sampleData,
+      "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX"
+    );
+    expect(createdPdfName).toBe("Papa_John_s_Receipt_2026-12-11_Order9823412.pdf");
+    expect(JSON.parse(rawDescriptions["pdf_fallback"] || "{}").schema_v).toBe(1);
+
+    context.archiveReceiptInDrive(
+      {
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t_doc" }),
+        getPlainBody: () => "Receipt body",
+      },
+      sampleData,
+      "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX"
+    );
+    expect(createdDocTitle).toBe("Papa_John_s_Receipt_2026-12-11_Order9823412");
+    expect(JSON.parse(rawDescriptions["doc_fallback"] || "{}").tagged_by).toBe("receipts_ingestion");
+  });
+
+  test("appendRowToSheet sanitizes formula-injection payloads via SparkCore", () => {
+    const appended: any[][] = [];
+    const { context } = loadGasContext("receipts-ingestion", {
+      SpreadsheetApp: {
+        openById: () => ({
+          getSheetByName: () => ({
+            appendRow: (row: any[]) => appended.push(row),
+          }),
+          getSheets: () => [],
+        }),
+      },
+    });
+
+    context.appendRowToSheet("194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI", "=HYPERLINK(\"http://evil\")", {
+      year: 2026,
+      merchant: "+EvilCorp",
+      date: "2026-12-10",
+      amount: 10.0,
+      paymentMethod: "@Card",
+      category: "Merchandise / General",
+      orderId: "-1234",
+      description: "=SUM(A1:A2)",
+    });
+
+    expect(appended.length).toBe(1);
+    expect(appended[0]![0]).toBe("'=HYPERLINK(\"http://evil\")");
+    expect(appended[0]![1]).toBe("'+EvilCorp");
+    expect(appended[0]![4]).toBe("'@Card");
+    expect(appended[0]![6]).toBe("'-1234");
+    expect(appended[0]![7]).toBe("'=SUM(A1:A2)");
+  });
+
+  test("runDailyReceiptIngestion deduplicates messages, skips existing orders, routes review_needed, and honors budget", () => {
+    const createdFiles: string[] = [];
+    const appendedRows: Record<string, any[][]> = {};
+    const createdLabels: string[] = [];
+
+    const labelsMap: Record<string, { name: string }> = {
+      "financial receipts": { name: "financial receipts" },
+      "receipts/indexed": { name: "receipts/indexed" },
+    };
+
+    const makeThread = (id: string, messages: any[]) => {
+      const added: string[] = [];
+      const removed: string[] = [];
+      return {
+        id,
+        added,
+        removed,
+        getMessages: () => messages,
+        addLabel: (l: any) => added.push(l.name),
+        removeLabel: (l: any) => removed.push(l.name),
+      };
+    };
+
+    const t1MsgNoPdf = {
+      isInTrash: () => false,
+      isDraft: () => false,
+      getFrom: () => "reply@txn-email.playstation.com",
+      getSubject: () => "Thank You For Your Purchase",
+      getPlainBody: () => "Order Number: 787098100027464\nTotal: $5.99",
+      getDate: () => new Date("2026-12-10T12:00:00Z"),
+      getAttachments: () => [],
+      getThread: () => ({ getId: () => "t1" }),
+    };
+    const t1MsgWithPdf = {
+      ...t1MsgNoPdf,
+      getAttachments: () => [
+        {
+          getContentType: () => "application/pdf",
+          getName: () => "ps_receipt.pdf",
+          copyBlob: () => ({ setName: (n: string) => ({ _name: n }) }),
+        },
+      ],
+    };
+    const thread1 = makeThread("t1", [t1MsgNoPdf, t1MsgWithPdf]);
+
+    const thread2 = makeThread("t2", [
+      {
+        isInTrash: () => false,
+        isDraft: () => false,
+        getFrom: () => "donotreply@audible.com",
+        getSubject: () => "Audible Receipt",
+        getPlainBody: () => "Order Number: EXISTING-999\nTotal Paid: $14.95",
+        getDate: () => new Date("2026-12-11T12:00:00Z"),
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t2" }),
+      },
+    ]);
+
+    const thread3 = makeThread("t3", [
+      {
+        isInTrash: () => false,
+        isDraft: () => false,
+        getFrom: () => "homedepot@order.homedepot.com",
+        getSubject: () => "Pickup complete survey",
+        getPlainBody: () => "Rate your visit",
+        getDate: () => new Date("2026-12-12T12:00:00Z"),
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t3" }),
+      },
+    ]);
+
+    const thread4 = makeThread("t4", [
+      {
+        isInTrash: () => false,
+        isDraft: () => false,
+        getFrom: () => "service@email.papajohns.com",
+        getSubject: () => "Papa John's Order",
+        getPlainBody: () => "Order #555\nTotal Paid: $20.00",
+        getDate: () => new Date("2026-12-13T12:00:00Z"),
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t4" }),
+      },
+    ]);
+
+    let budgetChecks = 0;
+    const { context, logs } = loadGasContext("receipts-ingestion", {
+      GmailApp: {
+        getUserLabelByName: (name: string) => labelsMap[name] || null,
+        createLabel: (name: string) => {
+          createdLabels.push(name);
+          labelsMap[name] = { name };
+          return labelsMap[name];
+        },
+        search: () => [thread1, thread2, thread3, thread4],
+      },
+      SpreadsheetApp: {
+        openById: (id: string) => ({
+          getSheetByName: () => ({
+            getLastRow: () => (id === "194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI" ? 2 : 1),
+            getRange: () => ({
+              getValues: () => [["Existing_Audible.pdf", "Audible", "2026-12-11", 14.95, "Card", "Cat", "Order #EXISTING-999"]],
+            }),
+            appendRow: (row: any[]) => {
+              appendedRows[id] = appendedRows[id] || [];
+              appendedRows[id].push(row);
+            },
+          }),
+          getSheets: () => [],
+        }),
+      },
+      DriveApp: {
+        getFolderById: () => ({
+          createFile: (blob: any) => {
+            createdFiles.push(blob._name);
+            return {
+              getId: () => "created_" + createdFiles.length,
+              getName: () => blob._name,
+              getDescription: () => "",
+              setDescription: () => {},
+            };
+          },
+        }),
+      },
+    });
+
+    context.SparkCore.createExecutionBudget = () => ({
+      isTimeExpiring: () => ++budgetChecks > 3,
+    });
+
+    context.runDailyReceiptIngestion();
+
+    expect(createdLabels).toEqual(["receipts/review_needed"]);
+    expect(createdFiles).toEqual(["PlayStation_Store_Receipt_2026-10-30_Order787098100027464.pdf"]);
+    expect(appendedRows["194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI"]?.length).toBe(1);
+    expect(thread1.added).toContain("receipts/indexed");
+    expect(thread1.removed).toContain("receipts/review_needed");
+    expect(thread2.added).toContain("receipts/indexed");
+    expect(thread3.added).toContain("receipts/review_needed");
+    expect(thread4.added).toEqual([]);
+    expect(logs.some((l: string) => l.includes("[BUDGET_EXPIRED]"))).toBe(true);
+  });
+
+  test("setupDailyTrigger delegates to SparkCore.installDailyTrigger for 8:30 AM", () => {
+    let installedArgs: any[] = [];
+    const { context } = loadGasContext("receipts-ingestion");
+    context.SparkCore.installDailyTrigger = (fn: string, hour: number, minute: number) => {
+      installedArgs = [fn, hour, minute];
+    };
+
+    context.setupDailyTrigger();
+    expect(installedArgs).toEqual(["runDailyReceiptIngestion", 8, 30]);
+  });
 });
 
 describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
