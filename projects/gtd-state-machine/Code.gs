@@ -28,9 +28,24 @@ const GTD_CONFIG = {
  * Installs recurring daily (8:45 AM) and weekly (Sunday 6:00 PM) triggers.
  */
 function setupGtdTriggers() {
-  SparkCore.Harness.installDailyTrigger('runDailyGtdTriage', 8);
-  SparkCore.Harness.installWeeklyTrigger('runWeeklyGtdAudit', 'SUNDAY', 18);
+  SparkCore.Harness.installDailyTrigger('runDailyGtdTriage', 8, 45);
+  SparkCore.Harness.installWeeklyTrigger('runWeeklyGtdAudit', ScriptApp.WeekDay.SUNDAY, 18);
   Logger.log('[SUCCESS] Installed GTD daily and weekly triggers.');
+}
+
+/**
+ * Weekly self-review audit entry point (Sunday 6:00 PM).
+ */
+function runWeeklyGtdAudit() {
+  const ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
+  const configMap = readSystemConfig_(ss);
+  const staleRefs = findStalePendingReferences(GTD_CONFIG.STALE_DAYS);
+  Logger.log('[WEEKLY_AUDIT] Checked stale references: ' + staleRefs.length + ' (week ' + (configMap.CURRENT_WEEK_ID || 'unknown') + ')');
+  return {
+    status: 'SUCCESS',
+    weekId: configMap.CURRENT_WEEK_ID || null,
+    staleReferences: staleRefs.length
+  };
 }
 
 /**

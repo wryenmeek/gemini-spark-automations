@@ -247,4 +247,42 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
     expect(report.missingLabels).toEqual([]);
     expect(report.apiKeyConfigured).toBe(true);
   });
+
+  test("setupGtdTriggers passes ScriptApp.WeekDay.SUNDAY enum and 8:45 daily schedule", () => {
+    const installed: any[] = [];
+    const { context } = loadGtdContext({
+      ScriptApp: {
+        WeekDay: { SUNDAY: { _day: "SUNDAY" }, MONDAY: { _day: "MONDAY" } },
+        getProjectTriggers: () => [],
+        newTrigger: (handler: string) => ({
+          timeBased: () => ({
+            everyDays: () => ({
+              atHour: (h: number) => ({
+                nearMinute: (m: number) => ({
+                  create: () => {
+                    installed.push({ handler, type: "daily", hour: h, minute: m });
+                    return {};
+                  },
+                }),
+              }),
+            }),
+            onWeekDay: (day: any) => ({
+              atHour: (h: number) => ({
+                create: () => {
+                  installed.push({ handler, type: "weekly", day, hour: h });
+                  return {};
+                },
+              }),
+            }),
+          }),
+        }),
+      },
+    });
+
+    context.setupGtdTriggers();
+    expect(installed).toEqual([
+      { handler: "runDailyGtdTriage", type: "daily", hour: 8, minute: 45 },
+      { handler: "runWeeklyGtdAudit", type: "weekly", day: { _day: "SUNDAY" }, hour: 18 },
+    ]);
+  });
 });
