@@ -854,6 +854,72 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
     expect(logs.some((l: string) => l.includes('[SUCCESS] Style classification succeeded using model: "gemini-2.5-flash-lite"'))).toBe(true);
   });
 
+  test("classifySampleWithGemini systemInstruction and schema screen AI-drafted legal/regulatory tables, third-person Wryen references, and borderline ambiguity", () => {
+    let capturedPayload: any = null;
+    const { context } = loadGasContext("writing-style-index", {
+      PropertiesService: {
+        getScriptProperties: () => ({
+          getProperty: (k: string) => (k === "GEMINI_API_KEY" ? "fake_key_style" : null),
+        }),
+      },
+      UrlFetchApp: {
+        fetch: (_url: string, opts: any) => {
+          capturedPayload = JSON.parse(opts.payload);
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            isAiGenerated: true,
+                            rejectionReason: "AI-drafted legal cover sheet referring to Mr. Meek in third person.",
+                            hasAmbiguity: false,
+                            audience: "Legal / Regulatory",
+                            topic: "Filing Cover Sheet",
+                            style: "Structured Table",
+                            tone: "Formal",
+                            exemplaryQuote: "",
+                            strategicNotes: "",
+                            confidenceScore: 0.1,
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+          };
+        },
+      },
+      Utilities: { sleep: () => {} },
+    });
+
+    context.classifySampleWithGemini(
+      "Witness Statement Cover Sheet for Geoffrey Wryen Meek (Mr. Meek).",
+      "Witness Statement Cover Sheet — Statutory Cross-Reference",
+      { MODEL_LADDER: ["gemini-2.5-flash"] }
+    );
+
+    expect(capturedPayload).not.toBeNull();
+    const sysText: string = capturedPayload.systemInstruction?.parts?.[0]?.text || "";
+    const schemaProps = capturedPayload.generationConfig?.responseSchema?.properties || {};
+
+    expect(sysText).toMatch(/legal|regulatory/i);
+    expect(sysText).toMatch(/cross-reference|cover sheet/i);
+    expect(sysText).toMatch(/strategy|remediation/i);
+    expect(sysText).toMatch(/third[- ]person/i);
+    expect(sysText).toContain("Mr. Meek");
+    expect(sysText).toContain("Geoffrey Wryen Meek");
+    expect(sysText).toMatch(/hasAmbiguity/i);
+    expect(sysText).toMatch(/0\.85/);
+    expect(schemaProps.isAiGenerated?.description || "").toMatch(/legal|regulatory|cover sheet|third[- ]person/i);
+    expect(schemaProps.hasAmbiguity?.description || "").toMatch(/uncertain|AI[- ]assisted|Review_Queue/i);
+  });
+
   test("runMonthlyTaxonomyClustering handles model quota failover and stages merge proposals", () => {
     let proposalAppended: any[] = [];
     const mockProposalsSheet = {
