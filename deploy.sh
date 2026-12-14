@@ -89,6 +89,11 @@ deploy_bound_project \
   "MCDM-Archive-Knowledge-Graph-Ingestion" \
   ""
 
+deploy_bound_project \
+  "gtd-state-machine" \
+  "GTD-State-Machine-Automation" \
+  "1g8rKl7G2ruW5NEHtD7gGEOy64dhs1nmcCyvO7q7v-Yk"
+
 echo ""
 echo "============================================================"
 echo " All Gemini Spark Deployments Processed Successfully!"

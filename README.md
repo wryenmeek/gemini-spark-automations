@@ -20,7 +20,8 @@ This repository contains the production source code, unit tests, clasp bindings,
 │   ├── receipts-ingestion/                   # Zero-token Gmail-to-Drive financial receipts pipeline
 │   ├── writing-style-index/                  # Tone & prose analysis, rejection learning, monthly taxonomy clustering
 │   ├── drive-tagging/                        # Direct-to-storage Schema v1 JSONL drive classifier & tagger
-│   └── knowledge-graph-ingestion/            # Cypher seed generator & multimodal document extractor
+│   ├── knowledge-graph-ingestion/            # Cypher seed generator & multimodal document extractor
+│   └── gtd-state-machine/                    # GTD state machine, Decisions API triage & reference sync
 ├── scripts/                                  # Offline Companion CLI Tools & Pre-Chunking Fleet
 │   ├── fleet_prechunker.py                   # Automated TOC & page-budgeted PDF pre-chunker (< 13.5 MB)
 │   ├── scan_3rd_party_archives.py            # Recursive BFS metadata crawler for 3rd Party Archives
