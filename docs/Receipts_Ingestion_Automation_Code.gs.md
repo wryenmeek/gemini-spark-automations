@@ -234,7 +234,7 @@ function extractReceiptMetadata(msg) {
 
   // Extract amount using common receipt regex patterns
   const amountMatch =
-    body.match(/(?:Total Paid|TOTAL|Total Charged|Amount Paid|Order Total|Grand Total|Payment Amount|You paid|Amount)[:\s]*\$?\s*([0-9,]+\.[0-9]{2})/i) ||
+    body.match(/\b(?:Total Paid|TOTAL|Total Charged|Amount Paid|Order Total|Grand Total|Payment Amount|You paid|Amount)[:\s]*\$?\s*([0-9,]+\.[0-9]{2})/i) ||
     subject.match(/\$([0-9,]+\.[0-9]{2})/) ||
     body.match(/\$([0-9,]+\.[0-9]{2})\s*(?:USD)?/i);
 
@@ -369,8 +369,10 @@ function extractReceiptMetadata(msg) {
     orderId = audMatch ? 'Order #' + audMatch[1] : '';
   }
 
-  // Extract Card Last 4 Digits
-  const cardMatch = body.match(/(?:Visa|MasterCard|Amex|Discover|Card|ending in)\s*(?:ending in|\.{2,4}|\*+)?\s*([0-9]{4})/i);
+  // Extract Card Last 4 Digits (prefer masked PAN format like 'Visa 4147********5763' before generic last-4)
+  const cardMatch =
+    body.match(/(?:Visa|MasterCard|Amex|Discover|Card)\s*[0-9]{4}[*xX•.]{4,}([0-9]{4})/i) ||
+    body.match(/(?:Visa|MasterCard|Amex|Discover|Card|ending in)\s*(?:ending in|\.{2,4}|\*+)?\s*([0-9]{4})/i);
   if (cardMatch) {
     paymentMethod = 'Card ending in ' + cardMatch[1];
   }

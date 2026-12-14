@@ -173,11 +173,11 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
   test("extractReceiptMetadata parses PlayStation Store, Papa John's, and Audible (INC-001)", () => {
     const { context } = loadGasContext("receipts-ingestion");
 
-    // 1. PlayStation Store ($5.99 Dec 10 purchase)
+    // 1. PlayStation Store ($5.99 Dec 10 purchase with masked PAN Visa 4147********5763)
     const psMsg = {
       getFrom: () => "PlayStation <reply@txn-email.playstation.com>",
       getSubject: () => "Thank You For Your Purchase",
-      getPlainBody: () => "Order Number: 787098100027464\nEA Play 1 Month\nTotal: $5.99\nVisa ending in 5763",
+      getPlainBody: () => "Order Number: 787098100027464\nEA Play 1 Month\nSubtotal:\n$5.99\nTax: $0.00\nTotal: $5.99\nVisa 4147********5763: $5.99",
       getDate: () => new Date("2026-12-10T12:00:00Z"),
     };
     const psRes = context.extractReceiptMetadata(psMsg);
@@ -188,19 +188,19 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
     expect(psRes.orderId).toBe("Order #787098100027464");
     expect(psRes.paymentMethod).toBe("Card ending in 5763");
 
-    // 2. Papa John's
+    // 2. Papa John's (skips Subtotal $34.46 and captures grand Total $36.87)
     const pjMsg = {
       getFrom: () => "Papa Johns <service@email.papajohns.com>",
-      getSubject: () => "Your Papa John's Order Confirmation",
-      getPlainBody: () => "Order # 9823412\nTotal Paid: $28.45",
-      getDate: () => new Date("2026-12-11T18:30:00Z"),
+      getSubject: () => "Thank you for placing your Papa John’s pizza order 1339241757",
+      getPlainBody: () => "Order Number:\n1339241757\nTotal before discounts\n$34.46\nSubtotal\n$34.46\nTax\n$2.41\nTotal\n$36.87",
+      getDate: () => new Date("2026-11-24T00:11:39Z"),
     };
     const pjRes = context.extractReceiptMetadata(pjMsg);
     expect(pjRes.disqualified).toBe(false);
     expect(pjRes.merchant).toBe("Papa John's");
     expect(pjRes.category).toBe("Dining / Meals");
-    expect(pjRes.amount).toBe(28.45);
-    expect(pjRes.orderId).toBe("Order #9823412");
+    expect(pjRes.amount).toBe(36.87);
+    expect(pjRes.orderId).toBe("Order #1339241757");
     expect(pjRes.description).toBe("Online food & dining order");
 
     // 3. Audible
