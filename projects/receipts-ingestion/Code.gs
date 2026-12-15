@@ -339,12 +339,22 @@ function extractReceiptMetadata(msg) {
     category = 'Entertainment / Audiobooks';
     const audMatch = body.match(/Order\s*(?:#|Number)[:\s]*([A-Z0-9-]+)/i);
     orderId = audMatch ? 'Order #' + audMatch[1] : '';
+  } else if (from.includes('elevenlabs.io') || (from.includes('stripe.com') && (from.includes('eleven labs') || subjectLower.includes('eleven labs') || body.toLowerCase().includes('elevenlabs.io')))) {
+    merchant = 'ElevenLabs';
+    category = 'Professional / AI & Software Subscriptions';
+    const elMatch =
+      subject.match(/#([0-9]{4}-[0-9]{4}-[0-9]{4})/) ||
+      body.match(/Receipt\s*#([0-9-]+)/i) ||
+      body.match(/Invoice\s*#?([A-Z0-9-]+)/i);
+    orderId = elMatch ? 'Receipt #' + elMatch[1] : '';
+    description = 'ElevenLabs Creator / AI Audio Subscription';
   }
 
   // Extract Card Last 4 Digits (prefer masked PAN format like 'Visa 4147********5763' before generic last-4)
   const cardMatch =
     body.match(/(?:Visa|MasterCard|Amex|Discover|Card)\s*[0-9]{4}[*xX•.]{4,}([0-9]{4})/i) ||
-    body.match(/(?:Visa|MasterCard|Amex|Discover|Card|ending in)\s*(?:ending in|\.{2,4}|\*+)?\s*([0-9]{4})/i);
+    body.match(/(?:Visa|MasterCard|Amex|Discover|Card|ending in)\s*(?:ending in|\.{2,4}|\*+)?\s*([0-9]{4})/i) ||
+    body.match(/\bwith\s*[-•*]+\s*([0-9]{4})\b/i);
   if (cardMatch) {
     paymentMethod = 'Card ending in ' + cardMatch[1];
   }

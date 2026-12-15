@@ -216,6 +216,22 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
     expect(audRes.category).toBe("Entertainment / Audiobooks");
     expect(audRes.amount).toBe(14.95);
     expect(audRes.orderId).toBe("Order #D01-4455667-8899001");
+
+    // 4. ElevenLabs (via Stripe)
+    const elMsg = {
+      getFrom: () => "Eleven Labs Inc. <invoice+statements+acct_1M07hSLmdOdiMXBs@stripe.com>",
+      getSubject: () => "Your receipt from Eleven Labs Inc. #2689-7145-4683",
+      getPlainBody: () =>
+        "Eleven Labs Inc. (http://elevenlabs.io)\nReceipt from Eleven Labs Inc. $233.20 Paid on December 14, 2026 with - 5763\nReceipt #2689-7145-4683\nSubtotal $220.00\nSales Tax - South Carolina (6%) $13.20\nTotal $233.20",
+      getDate: () => new Date("2026-12-14T14:27:21Z"),
+    };
+    const elRes = context.extractReceiptMetadata(elMsg);
+    expect(elRes.disqualified).toBe(false);
+    expect(elRes.merchant).toBe("ElevenLabs");
+    expect(elRes.category).toBe("Professional / AI & Software Subscriptions");
+    expect(elRes.amount).toBe(233.2);
+    expect(elRes.orderId).toBe("Receipt #2689-7145-4683");
+    expect(elRes.paymentMethod).toBe("Card ending in 5763");
   });
 
   test("archiveReceiptInDrive stamps Schema v1 metadata on both PDF attachments and native Google Docs (INC-002)", () => {
