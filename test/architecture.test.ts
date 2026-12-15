@@ -146,10 +146,13 @@ function collectConsumerScriptFiles(): string[] {
     walk(projectsDir);
   }
 
-  // 2. Sibling writing-style-automation repo if present on this machine
+  // 2. Sibling writing-style-automation repo if present and readable on this machine
   const wsaSrc = "/Users/wryen/Documents/Gemini/writing-style-automation/src/Code.js";
-  if (fs.existsSync(wsaSrc)) {
+  try {
+    fs.accessSync(wsaSrc, fs.constants.R_OK);
     results.push(wsaSrc);
+  } catch {
+    // Sibling repo not present or not readable in this environment
   }
 
   return results;
