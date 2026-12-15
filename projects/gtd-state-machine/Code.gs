@@ -11,6 +11,11 @@ const GTD_CONFIG = {
   BATCH_SIZE: 15,
   MAX_RUN_TIME_MS: 240000,
   STALE_DAYS: 3,
+  SUBSCRIPTION_AUDIT_TAB: 'Subscription_Audit',
+  SUBSCRIPTION_HEADER_ROW: 6,
+  SUBSCRIPTION_SCAN_BATCH_SIZE: 100,
+  SUBSCRIPTION_SCAN_MAX_THREADS: 250,
+  SUBSCRIPTION_SKIP_DECISIONS: ['Keep', 'Unsubscribed', 'Filter Promoted'],
   GTD_LABELS: [
     'GTD/Next-Action',
     'GTD/Waiting-For',
@@ -25,12 +30,24 @@ const GTD_CONFIG = {
 };
 
 /**
- * Installs recurring daily (8:45 AM) and weekly (Sunday 6:00 PM) triggers.
+ * Defensive execution-budget guard supporting both isTimeExpiring() and isExpired().
+ */
+function isBudgetExpired_(budget) {
+  if (!budget) return false;
+  if (typeof budget.isTimeExpiring === 'function') return budget.isTimeExpiring();
+  if (typeof budget.isExpired === 'function') return budget.isExpired();
+  return Boolean(budget.isExpired);
+}
+
+/**
+ * Installs recurring daily (8:45 AM), Friday subscription audit (3:00 PM),
+ * and Sunday weekly GTD audit (6:00 PM) triggers.
  */
 function setupGtdTriggers() {
   SparkCore.Harness.installDailyTrigger('runDailyGtdTriage', 8, 45);
+  SparkCore.Harness.installWeeklyTrigger('runWeeklySubscriptionAudit', ScriptApp.WeekDay.FRIDAY, 15);
   SparkCore.Harness.installWeeklyTrigger('runWeeklyGtdAudit', ScriptApp.WeekDay.SUNDAY, 18);
-  Logger.log('[SUCCESS] Installed GTD daily and weekly triggers.');
+  Logger.log('[SUCCESS] Installed GTD daily, Friday subscription audit, and Sunday weekly triggers.');
 }
 
 /**
@@ -53,7 +70,13 @@ function runWeeklyGtdAudit() {
  */
 function testGtdDryRun() {
   const ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
-  const requiredTabs = ['System_Config', 'State_Ledger', 'Sender_Rules', 'Weekly_Log_Registry'];
+  const requiredTabs = [
+    'System_Config',
+    'State_Ledger',
+    'Sender_Rules',
+    'Weekly_Log_Registry',
+    GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB
+  ];
   const missingTabs = requiredTabs.filter(function(name) {
     return !ss.getSheetByName(name);
   });
@@ -102,7 +125,7 @@ function runDailyGtdTriage() {
     const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
 
     for (var i = 0; i < threads.length; i++) {
-      if (budget.isExpired()) {
+      if (isBudgetExpired_(budget)) {
         Logger.log('[BUDGET] Execution budget reached; exiting cleanly.');
         break;
       }
@@ -506,4 +529,288 @@ function ensureWeeklyLogSheet(ss, configMap) {
   var sheetId = configMap.CURRENT_WEEK_LOG_SHEET_ID;
   if (!sheetId) return null;
   return SpreadsheetApp.openById(sheetId);
+}
+
+/**
+ * Parses a raw RFC-5322 From header into normalized lowercase email and display name.
+ */
+function parseSenderAddress(fromHeader) {
+  var raw = String(fromHeader || '').trim();
+  if (!raw) return { email: '', name: '' };
+
+  var angleMatch = raw.match(/^(.*?)<([^>]+)>/);
+  if (angleMatch) {
+    var name = String(angleMatch[1] || '').replace(/^["'\s]+|["'\s]+$/g, '');
+    var email = String(angleMatch[2] || '').trim().toLowerCase();
+    return { email: email, name: name || email };
+  }
+
+  var plainEmail = raw.replace(/^["'\s]+|["'\s]+$/g, '').toLowerCase();
+  return { email: plainEmail, name: plainEmail };
+}
+
+/**
+ * Classifies RFC-2369 / RFC-8058 List-Unsubscribe headers.
+ * Returns null if the message is not a subscription email.
+ */
+function classifyListUnsubscribe(listUnsubHeader, listUnsubPostHeader) {
+  var unsub = String(listUnsubHeader || '').trim();
+  if (!unsub) return null;
+
+  var unsubPost = String(listUnsubPostHeader || '').trim();
+  var hasHttp = /https?:\/\//i.test(unsub);
+  var hasMailto = /mailto:/i.test(unsub);
+
+  if (hasHttp && /List-Unsubscribe\s*=\s*One-Click/i.test(unsubPost)) {
+    return 'One-Click POST';
+  }
+  if (hasHttp) return 'URL';
+  if (hasMailto) return 'Mailto';
+  return null;
+}
+
+/**
+ * Deterministic zero-token subscription category classifier.
+ */
+function classifySubscriptionCategory(senderEmail, senderName, subject, labelNames) {
+  var labels = (labelNames || []).map(function(l) { return String(l).toLowerCase(); });
+  if (labels.some(function(l) { return l.indexOf('promotions') !== -1; })) return 'Promotions / Marketing';
+  if (labels.some(function(l) { return l.indexOf('social') !== -1; })) return 'Social / Community';
+  if (labels.some(function(l) { return l.indexOf('forums') !== -1; })) return 'Forums / Groups';
+
+  var combined = (String(senderEmail || '') + ' ' + String(senderName || '') + ' ' + String(subject || '')).toLowerCase();
+  if (/(newsletter|digest|substack|beehiiv|medium\.com|briefing|roundup|weekly)/.test(combined)) {
+    return 'Newsletter';
+  }
+  if (/(promo|sale|deal|% off|discount|offer|marketing|shop|store|coupon)/.test(combined)) {
+    return 'Promotions / Marketing';
+  }
+  if (/(notification|alert|noreply|no-reply|updates|activity|status)/.test(combined)) {
+    return 'Notifications / Updates';
+  }
+  return 'Subscription';
+}
+
+/**
+ * Reads existing Subscription_Audit rows (starting below header row 6) for deduplication.
+ */
+function loadExistingSubscriptionIndex_(sheet) {
+  var startRow = GTD_CONFIG.SUBSCRIPTION_HEADER_ROW + 1;
+  var lastRow = sheet.getLastRow();
+  var byEmail = {};
+  var highestDataRow = GTD_CONFIG.SUBSCRIPTION_HEADER_ROW;
+
+  if (lastRow < startRow) {
+    return { byEmail: byEmail, nextAppendRow: startRow };
+  }
+
+  var numRows = lastRow - startRow + 1;
+  var values = sheet.getRange(startRow, 1, numRows, 14).getValues();
+  for (var i = 0; i < values.length; i++) {
+    var row = values[i];
+    var email = String(row[0] || '').trim().toLowerCase();
+    if (!email) continue;
+    var sheetRow = startRow + i;
+    highestDataRow = sheetRow;
+    byEmail[email] = {
+      rowIndex: sheetRow,
+      firstSeen: row[9] || '',
+      decision: String(row[11] || 'Pending').trim() || 'Pending',
+      decisionDate: row[12] || '',
+      notes: String(row[13] || '')
+    };
+  }
+
+  return { byEmail: byEmail, nextAppendRow: highestDataRow + 1 };
+}
+
+/**
+ * Tier 1 zero-token weekly subscription audit scanner (Fridays ~3:00 PM EST).
+ * Scans the past 7 days for List-Unsubscribe headers, cross-references Sender_Rules,
+ * skips Keep/Unsubscribed/Filter Promoted senders, and upserts Pending rows into
+ * GTD_Control_Plane -> Subscription_Audit for the Friday 4:00 PM Tier 2 chat report.
+ */
+function runWeeklySubscriptionAudit() {
+  var budget = SparkCore.Harness.createExecutionBudget(GTD_CONFIG.MAX_RUN_TIME_MS);
+  var ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
+
+  try {
+    var configMap = readSystemConfig_(ss);
+    if (String(configMap.SYSTEM_STATE_MACHINE || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
+      Logger.log('[INFO] GTD State Machine is paused via System_Config; skipping subscription audit.');
+      return { status: 'PAUSED' };
+    }
+
+    var auditSheet = ss.getSheetByName(GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB);
+    if (!auditSheet) {
+      throw new Error('Missing tab: ' + GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB);
+    }
+
+    var rules = loadSenderRules(ss);
+    var existing = loadExistingSubscriptionIndex_(auditSheet);
+    var todayStr = Utilities.formatDate(new Date(), 'America/New_York', 'yyyy-MM-dd');
+    var skipSet = new Set(GTD_CONFIG.SUBSCRIPTION_SKIP_DECISIONS);
+
+    var aggregates = {};
+    var scannedThreads = 0;
+    var query = 'newer_than:7d -in:spam -in:trash';
+
+    for (var offset = 0; offset < GTD_CONFIG.SUBSCRIPTION_SCAN_MAX_THREADS; offset += GTD_CONFIG.SUBSCRIPTION_SCAN_BATCH_SIZE) {
+      if (isBudgetExpired_(budget)) {
+        Logger.log('[BUDGET] Subscription audit budget reached at offset ' + offset);
+        break;
+      }
+
+      var pageSize = Math.min(
+        GTD_CONFIG.SUBSCRIPTION_SCAN_BATCH_SIZE,
+        GTD_CONFIG.SUBSCRIPTION_SCAN_MAX_THREADS - offset
+      );
+      var threads = GmailApp.search(query, offset, pageSize);
+      if (!threads || threads.length === 0) break;
+
+      for (var t = 0; t < threads.length; t++) {
+        if (isBudgetExpired_(budget)) break;
+        var thread = threads[t];
+        scannedThreads++;
+
+        var labelNames = (thread.getLabels ? thread.getLabels() : []).map(function(l) {
+          return l.getName();
+        });
+        var messages = thread.getMessages();
+
+        for (var m = 0; m < messages.length; m++) {
+          var msg = messages[m];
+          var listUnsub = typeof msg.getHeader === 'function' ? msg.getHeader('List-Unsubscribe') : '';
+          var listUnsubPost = typeof msg.getHeader === 'function' ? msg.getHeader('List-Unsubscribe-Post') : '';
+          var unsubType = classifyListUnsubscribe(listUnsub, listUnsubPost);
+          if (!unsubType) continue;
+
+          var parsedSender = parseSenderAddress(msg.getFrom());
+          if (!parsedSender.email) continue;
+
+          var existingEntry = existing.byEmail[parsedSender.email];
+          if (existingEntry && skipSet.has(existingEntry.decision)) {
+            if (!aggregates[parsedSender.email]) {
+              aggregates[parsedSender.email] = { skipped: true };
+            }
+            continue;
+          }
+
+          var msgDate = typeof msg.getDate === 'function' ? msg.getDate() : new Date();
+          var msgSubject = String(msg.getSubject() || '');
+          var isUnread = typeof msg.isUnread === 'function' ? Boolean(msg.isUnread()) : false;
+          var matchedRule = matchSenderRule(msg, rules);
+          var ruleMatchLabel = matchedRule ? (matchedRule.ruleId + ' (' + matchedRule.ruleName + ')') : 'None';
+
+          if (!aggregates[parsedSender.email]) {
+            aggregates[parsedSender.email] = {
+              skipped: false,
+              email: parsedSender.email,
+              name: parsedSender.name,
+              category: classifySubscriptionCategory(parsedSender.email, parsedSender.name, msgSubject, labelNames),
+              emailCount: 0,
+              unreadCount: 0,
+              latestSubject: msgSubject,
+              latestDateMs: msgDate.getTime(),
+              listUnsubType: unsubType,
+              senderRulesMatch: ruleMatchLabel
+            };
+          }
+
+          var agg = aggregates[parsedSender.email];
+          agg.emailCount++;
+          if (isUnread) agg.unreadCount++;
+
+          if (msgDate.getTime() >= agg.latestDateMs) {
+            agg.latestDateMs = msgDate.getTime();
+            agg.latestSubject = msgSubject;
+            agg.listUnsubType = unsubType;
+          }
+          if (agg.senderRulesMatch === 'None' && ruleMatchLabel !== 'None') {
+            agg.senderRulesMatch = ruleMatchLabel;
+          }
+        }
+      }
+
+      if (threads.length < pageSize) break;
+    }
+
+    var inserted = 0;
+    var updated = 0;
+    var skipped = 0;
+    var newRows = [];
+    var emails = Object.keys(aggregates).sort();
+
+    for (var e = 0; e < emails.length; e++) {
+      var emailKey = emails[e];
+      var record = aggregates[emailKey];
+      if (record.skipped) {
+        skipped++;
+        continue;
+      }
+
+      var unreadRate = record.emailCount > 0 ? (record.unreadCount / record.emailCount) : 0;
+      var prev = existing.byEmail[emailKey];
+
+      if (prev) {
+        var updatedRow = [
+          SparkCore.SheetKit.sanitizeCellValue(record.email),
+          SparkCore.SheetKit.sanitizeCellValue(record.name),
+          record.category,
+          record.emailCount,
+          record.unreadCount,
+          unreadRate,
+          SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
+          record.listUnsubType,
+          record.senderRulesMatch,
+          prev.firstSeen || todayStr,
+          todayStr,
+          prev.decision,
+          prev.decisionDate,
+          prev.notes
+        ];
+        auditSheet.getRange(prev.rowIndex, 1, 1, 14).setValues([updatedRow]);
+        updated++;
+      } else {
+        newRows.push([
+          SparkCore.SheetKit.sanitizeCellValue(record.email),
+          SparkCore.SheetKit.sanitizeCellValue(record.name),
+          record.category,
+          record.emailCount,
+          record.unreadCount,
+          unreadRate,
+          SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
+          record.listUnsubType,
+          record.senderRulesMatch,
+          todayStr,
+          todayStr,
+          'Pending',
+          '',
+          ''
+        ]);
+        inserted++;
+      }
+    }
+
+    if (newRows.length > 0) {
+      auditSheet.getRange(existing.nextAppendRow, 1, newRows.length, 14).setValues(newRows);
+    }
+
+    var summary = {
+      status: 'SUCCESS',
+      scannedThreads: scannedThreads,
+      detectedSenders: inserted + updated + skipped,
+      inserted: inserted,
+      updated: updated,
+      skipped: skipped
+    };
+    Logger.log('[SUBSCRIPTION_AUDIT] ' + JSON.stringify(summary));
+    return summary;
+  } catch (err) {
+    SparkCore.Harness.createTaskAlert(
+      'URGENT: GTD Subscription Audit Failure',
+      String(err && err.message ? err.message : err)
+    );
+    throw err;
+  }
 }

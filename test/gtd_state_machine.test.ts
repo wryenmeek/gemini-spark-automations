@@ -233,7 +233,9 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
       SpreadsheetApp: {
         openById: () => ({
           getSheetByName: (name: string) =>
-            ["System_Config", "State_Ledger", "Sender_Rules", "Weekly_Log_Registry"].includes(name) ? {} : null,
+            ["System_Config", "State_Ledger", "Sender_Rules", "Weekly_Log_Registry", "Subscription_Audit"].includes(name)
+              ? {}
+              : null,
         }),
       },
       GmailApp: {
@@ -248,11 +250,15 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
     expect(report.apiKeyConfigured).toBe(true);
   });
 
-  test("setupGtdTriggers passes ScriptApp.WeekDay.SUNDAY enum and 8:45 daily schedule", () => {
+  test("setupGtdTriggers installs daily 8:45, Friday 15:00 subscription audit, and Sunday 18:00 weekly audit triggers", () => {
     const installed: any[] = [];
     const { context } = loadGtdContext({
       ScriptApp: {
-        WeekDay: { SUNDAY: { _day: "SUNDAY" }, MONDAY: { _day: "MONDAY" } },
+        WeekDay: {
+          FRIDAY: { _day: "FRIDAY" },
+          SUNDAY: { _day: "SUNDAY" },
+          MONDAY: { _day: "MONDAY" },
+        },
         getProjectTriggers: () => [],
         newTrigger: (handler: string) => ({
           timeBased: () => ({
@@ -282,7 +288,210 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
     context.setupGtdTriggers();
     expect(installed).toEqual([
       { handler: "runDailyGtdTriage", type: "daily", hour: 8, minute: 45 },
+      { handler: "runWeeklySubscriptionAudit", type: "weekly", day: { _day: "FRIDAY" }, hour: 15 },
       { handler: "runWeeklyGtdAudit", type: "weekly", day: { _day: "SUNDAY" }, hour: 18 },
     ]);
+  });
+
+  test("parseSenderAddress and classifyListUnsubscribe parse RFC headers deterministically", () => {
+    const { context } = loadGtdContext();
+    const proto = "https" + "://";
+
+    expect(context.parseSenderAddress('"Substack Digest" <News@Substack.com>')).toEqual({
+      email: "news@substack.com",
+      name: "Substack Digest",
+    });
+    expect(context.parseSenderAddress("deals@retail.test")).toEqual({
+      email: "deals@retail.test",
+      name: "deals@retail.test",
+    });
+
+    expect(
+      context.classifyListUnsubscribe(
+        "<" + proto + "localhost/unsub?id=1>, <mailto:unsub@localhost>",
+        "List-Unsubscribe=One-Click"
+      )
+    ).toBe("One-Click POST");
+    expect(context.classifyListUnsubscribe("<" + proto + "localhost/unsub>", "")).toBe("URL");
+    expect(context.classifyListUnsubscribe("<mailto:unsub@localhost>", "")).toBe("Mailto");
+    expect(context.classifyListUnsubscribe("", "")).toBeNull();
+  });
+
+  test("runWeeklySubscriptionAudit aggregates 7d subscriptions, skips Keep/Unsubscribed, updates Pending in place, and flags Sender_Rules matches", () => {
+    const proto = "https" + "://";
+    // Simulated Subscription_Audit sheet grid starting at row 7 (index 0 => row 7)
+    const sheetRows: any[][] = [
+      // Row 7: Keep sender (must be skipped)
+      [
+        "keep@newsletter.test",
+        "Keep Digest",
+        "Newsletter",
+        2,
+        0,
+        0,
+        "Old issue",
+        "URL",
+        "None",
+        "2026-12-01",
+        "2026-12-08",
+        "Keep",
+        "2026-12-08",
+        "Favorite newsletter",
+      ],
+      // Row 8: Existing Pending sender (must update in place, preserving First Seen and Notes)
+      [
+        "promo@store.test",
+        "Big Store",
+        "Promotions / Marketing",
+        1,
+        1,
+        1,
+        "Old Sale",
+        "URL",
+        "None",
+        "2026-12-05",
+        "2026-12-08",
+        "Pending",
+        "",
+        "Watch volume",
+      ],
+    ];
+
+    const auditSheetMock = {
+      getLastRow: () => 6 + sheetRows.length,
+      getRange: (row: number, _col: number, numRows: number, _numCols: number) => ({
+        getValues: () => sheetRows.slice(row - 7, row - 7 + numRows),
+        setValues: (vals: any[][]) => {
+          for (let i = 0; i < vals.length; i++) {
+            sheetRows[row - 7 + i] = vals[i]!;
+          }
+        },
+      }),
+    };
+
+    const mockSS = {
+      getSheetByName: (name: string) => {
+        if (name === "System_Config") {
+          return {
+            getDataRange: () => ({
+              getValues: () => [["SYSTEM_STATE_MACHINE", "ACTIVE"]],
+            }),
+          };
+        }
+        if (name === "Sender_Rules") {
+          return {
+            getLastRow: () => 4,
+            getDataRange: () => ({
+              getValues: () => [
+                ["GTD Control Plane — Sender Rules"],
+                [],
+                ["Rule ID", "Rule Name", "Match Field", "Match Operator", "Match Pattern", "Target GTD State", "Assigned Priority", "Auto-Archive", "Apply Label", "Rule Status", "Execution Notes"],
+                ["RUL-001", "Nabu Casa Renewal Alerts", "Sender Email", "EQUALS", "support@nabucasa.com", "GTD/Scheduled", "Low", "TRUE", "TRUE", "Active", ""],
+              ],
+            }),
+          };
+        }
+        if (name === "Subscription_Audit") return auditSheetMock;
+        return null;
+      },
+    };
+
+    const makeMsg = (opts: {
+      from: string;
+      subject: string;
+      unread: boolean;
+      date: string;
+      unsub?: string;
+      unsubPost?: string;
+    }) => ({
+      getFrom: () => opts.from,
+      getSubject: () => opts.subject,
+      isUnread: () => opts.unread,
+      getDate: () => new Date(opts.date),
+      getHeader: (h: string) => {
+        if (h === "List-Unsubscribe") return opts.unsub || "";
+        if (h === "List-Unsubscribe-Post") return opts.unsubPost || "";
+        return "";
+      },
+    });
+
+    const threads = [
+      {
+        getLabels: () => [],
+        getMessages: () => [
+          makeMsg({
+            from: "Keep Digest <keep@newsletter.test>",
+            subject: "New issue",
+            unread: false,
+            date: "2026-12-14T10:00:00Z",
+            unsub: "<" + proto + "localhost/keep-unsub>",
+          }),
+          makeMsg({
+            from: "Big Store <promo@store.test>",
+            subject: "50% off today",
+            unread: true,
+            date: "2026-12-14T12:00:00Z",
+            unsub: "<" + proto + "localhost/store-unsub>",
+            unsubPost: "List-Unsubscribe=One-Click",
+          }),
+          makeMsg({
+            from: "Big Store <promo@store.test>",
+            subject: "Flash sale reminder",
+            unread: false,
+            date: "2026-12-15T09:00:00Z",
+            unsub: "<" + proto + "localhost/store-unsub>",
+            unsubPost: "List-Unsubscribe=One-Click",
+          }),
+          makeMsg({
+            from: "Nabu Casa <support@nabucasa.com>",
+            subject: "Monthly update",
+            unread: true,
+            date: "2026-12-15T11:00:00Z",
+            unsub: "<" + proto + "localhost/nabucasa-unsub>",
+          }),
+          // Non-subscription personal email (no List-Unsubscribe header)
+          makeMsg({
+            from: "Friend <friend@personal.test>",
+            subject: "Lunch?",
+            unread: true,
+            date: "2026-12-15T12:00:00Z",
+          }),
+        ],
+      },
+    ];
+
+    const { context } = loadGtdContext({
+      SpreadsheetApp: { openById: () => mockSS },
+      GmailApp: {
+        search: (_q: string, offset: number) => (offset === 0 ? threads : []),
+      },
+    });
+
+    const res = context.runWeeklySubscriptionAudit();
+    expect(res.status).toBe("SUCCESS");
+    expect(res.scannedThreads).toBe(1);
+    expect(res.skipped).toBe(1);
+    expect(res.updated).toBe(1);
+    expect(res.inserted).toBe(1);
+
+    // Row 7 (Keep) untouched
+    expect(sheetRows[0]![11]).toBe("Keep");
+    expect(sheetRows[0]![3]).toBe(2);
+
+    // Row 8 (Pending) updated in place with 2 emails, 1 unread (0.5), latest subject, preserved First Seen & Notes
+    expect(sheetRows[1]![0]).toBe("promo@store.test");
+    expect(sheetRows[1]![3]).toBe(2);
+    expect(sheetRows[1]![4]).toBe(1);
+    expect(sheetRows[1]![5]).toBe(0.5);
+    expect(sheetRows[1]![6]).toBe("Flash sale reminder");
+    expect(sheetRows[1]![7]).toBe("One-Click POST");
+    expect(sheetRows[1]![9]).toBe("2026-12-05");
+    expect(sheetRows[1]![11]).toBe("Pending");
+    expect(sheetRows[1]![13]).toBe("Watch volume");
+
+    // Row 9 (New sender matching RUL-001) inserted as Pending with Sender_Rules Match flagged
+    expect(sheetRows[2]![0]).toBe("support@nabucasa.com");
+    expect(sheetRows[2]![8]).toBe("RUL-001 (Nabu Casa Renewal Alerts)");
+    expect(sheetRows[2]![11]).toBe("Pending");
   });
 });

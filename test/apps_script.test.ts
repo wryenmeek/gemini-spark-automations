@@ -169,6 +169,476 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
     context.appendRowToSheet("194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI", "LEGO_2026.pdf", sample2026);
     expect(appendedRows["194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI"]?.[0]?.length).toBe(8);
   });
+
+  test("extractReceiptMetadata parses PlayStation Store, Papa John's, and Audible (INC-001)", () => {
+    const { context } = loadGasContext("receipts-ingestion");
+
+    // 1. PlayStation Store ($5.99 Dec 10 purchase with masked PAN Visa 4147********5763)
+    const psMsg = {
+      getFrom: () => "PlayStation <reply@txn-email.playstation.com>",
+      getSubject: () => "Thank You For Your Purchase",
+      getPlainBody: () => "Order Number: 787098100027464\nEA Play 1 Month\nSubtotal:\n$5.99\nTax: $0.00\nTotal: $5.99\nVisa 4147********5763: $5.99",
+      getDate: () => new Date("2026-12-10T12:00:00Z"),
+    };
+    const psRes = context.extractReceiptMetadata(psMsg);
+    expect(psRes.disqualified).toBe(false);
+    expect(psRes.merchant).toBe("PlayStation Store");
+    expect(psRes.category).toBe("Entertainment / Gaming & Subscriptions");
+    expect(psRes.amount).toBe(5.99);
+    expect(psRes.orderId).toBe("Order #787098100027464");
+    expect(psRes.paymentMethod).toBe("Card ending in 5763");
+
+    // 2. Papa John's (skips Subtotal $34.46 and captures grand Total $36.87)
+    const pjMsg = {
+      getFrom: () => "Papa Johns <service@email.papajohns.com>",
+      getSubject: () => "Thank you for placing your Papa John’s pizza order 1339241757",
+      getPlainBody: () => "Order Number:\n1339241757\nTotal before discounts\n$34.46\nSubtotal\n$34.46\nTax\n$2.41\nTotal\n$36.87",
+      getDate: () => new Date("2026-11-24T00:11:39Z"),
+    };
+    const pjRes = context.extractReceiptMetadata(pjMsg);
+    expect(pjRes.disqualified).toBe(false);
+    expect(pjRes.merchant).toBe("Papa John's");
+    expect(pjRes.category).toBe("Dining / Meals");
+    expect(pjRes.amount).toBe(36.87);
+    expect(pjRes.orderId).toBe("Order #1339241757");
+    expect(pjRes.description).toBe("Online food & dining order");
+
+    // 3. Audible
+    const audMsg = {
+      getFrom: () => "Audible <donotreply@audible.com>",
+      getSubject: () => "Thank you for your Audible purchase",
+      getPlainBody: () => "Order Number: D01-4455667-8899001\nAmount Paid: $14.95",
+      getDate: () => new Date("2026-12-12T09:00:00Z"),
+    };
+    const audRes = context.extractReceiptMetadata(audMsg);
+    expect(audRes.disqualified).toBe(false);
+    expect(audRes.merchant).toBe("Audible, Inc. (Amazon)");
+    expect(audRes.category).toBe("Entertainment / Audiobooks");
+    expect(audRes.amount).toBe(14.95);
+    expect(audRes.orderId).toBe("Order #D01-4455667-8899001");
+
+    // 4. ElevenLabs (via Stripe)
+    const elMsg = {
+      getFrom: () => "Eleven Labs Inc. <invoice+statements+acct_1M07hSLmdOdiMXBs@stripe.com>",
+      getSubject: () => "Your receipt from Eleven Labs Inc. #2689-7145-4683",
+      getPlainBody: () =>
+        "Eleven Labs Inc. (http://elevenlabs.io)\nReceipt from Eleven Labs Inc. $233.20 Paid on December 14, 2026 with - 5763\nReceipt #2689-7145-4683\nSubtotal $220.00\nSales Tax - South Carolina (6%) $13.20\nTotal $233.20",
+      getDate: () => new Date("2026-12-14T14:27:21Z"),
+    };
+    const elRes = context.extractReceiptMetadata(elMsg);
+    expect(elRes.disqualified).toBe(false);
+    expect(elRes.merchant).toBe("ElevenLabs");
+    expect(elRes.category).toBe("Professional / AI & Software Subscriptions");
+    expect(elRes.amount).toBe(233.2);
+    expect(elRes.orderId).toBe("Receipt #2689-7145-4683");
+    expect(elRes.paymentMethod).toBe("Card ending in 5763");
+  });
+
+  test("archiveReceiptInDrive stamps Schema v1 metadata on both PDF attachments and native Google Docs (INC-002)", () => {
+    const descriptions: Record<string, string> = {};
+    const makeMockFile = (id: string, name: string) => ({
+      getId: () => id,
+      getName: () => name,
+      getDescription: () => descriptions[id] || "",
+      setDescription: (d: string) => {
+        descriptions[id] = d;
+      },
+      moveTo: (_folder: any) => {},
+    });
+
+    const pdfFile = makeMockFile("pdf_file_1", "PlayStation_Store_Receipt.pdf");
+    const docFile = makeMockFile("doc_file_1", "PlayStation_Store_Receipt_2026-12-10");
+
+    const { context } = loadGasContext("receipts-ingestion", {
+      DriveApp: {
+        getFolderById: () => ({
+          createFile: (_blob: any) => pdfFile,
+        }),
+        getFileById: () => docFile,
+      },
+      DocumentApp: {
+        ParagraphHeading: { HEADING2: "HEADING2" },
+        create: () => ({
+          getId: () => "doc_file_1",
+          getBody: () => ({
+            appendParagraph: () => ({
+              setHeading: () => {},
+              setBold: () => {},
+            }),
+            appendHorizontalRule: () => {},
+          }),
+          saveAndClose: () => {},
+        }),
+      },
+    });
+
+    const sampleData = {
+      merchant: "PlayStation Store",
+      date: "2026-12-10",
+      amount: 5.99,
+      paymentMethod: "Card ending in 5763",
+      category: "Entertainment / Gaming & Subscriptions",
+      orderId: "Order #787098100027464",
+      description: "Thank You For Your Purchase",
+    };
+
+    // Case A: PDF Attachment
+    const pdfMsg = {
+      getAttachments: () => [
+        {
+          getContentType: () => "application/pdf",
+          getName: () => "receipt.pdf",
+          copyBlob: () => ({ setName: () => ({}) }),
+        },
+      ],
+      getThread: () => ({ getId: () => "thread_1" }),
+      getPlainBody: () => "Order Number: 787098100027464",
+    };
+    context.archiveReceiptInDrive(pdfMsg, sampleData, "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX");
+    const pdfMeta = JSON.parse(descriptions["pdf_file_1"] || "{}");
+    expect(pdfMeta.schema_v).toBe(1);
+    expect(pdfMeta.doc_type).toBe("Tax / Financial Record");
+    expect(pdfMeta.tags).toEqual(["Tax / Financial Record"]);
+    expect(pdfMeta.confidence).toBe(1.0);
+    expect(pdfMeta.tagged_by).toBe("receipts_ingestion");
+
+    // Case B: Native Google Doc
+    const docMsg = {
+      getAttachments: () => [],
+      getThread: () => ({ getId: () => "thread_2" }),
+      getPlainBody: () => "Order Number: 787098100027464",
+    };
+    context.archiveReceiptInDrive(docMsg, sampleData, "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX");
+    const docMeta = JSON.parse(descriptions["doc_file_1"] || "{}");
+    expect(docMeta.schema_v).toBe(1);
+    expect(docMeta.doc_type).toBe("Tax / Financial Record");
+    expect(docMeta.tags).toEqual(["Tax / Financial Record"]);
+    expect(docMeta.confidence).toBe(1.0);
+    expect(docMeta.tagged_by).toBe("receipts_ingestion");
+  });
+
+  test("extractReceiptMetadata handles PayPal P2P vs merchant, Amazon digital vs physical, and missing order IDs", () => {
+    const { context } = loadGasContext("receipts-ingestion");
+
+    // 1. PayPal P2P transfer -> disqualified
+    const p2pMsg = {
+      getFrom: () => "service@paypal.com",
+      getSubject: () => "You sent a payment of $50.00 USD",
+      getPlainBody: () => "You sent $50.00 to Jane Doe for dinner.",
+      getDate: () => new Date("2026-12-01T12:00:00Z"),
+    };
+    expect(context.extractReceiptMetadata(p2pMsg).disqualified).toBe(true);
+
+    // 2. PayPal Spotify USA -> qualified subscription
+    const spotifyMsg = {
+      getFrom: () => "service@paypal.com",
+      getSubject: () => "Receipt for your payment to Spotify USA Inc",
+      getPlainBody: () => "Merchant\nSpotify USA Inc\nInvoice ID: SP-2026-12\nTotal Paid: $11.99",
+      getDate: () => new Date("2026-12-02T12:00:00Z"),
+    };
+    const spotRes = context.extractReceiptMetadata(spotifyMsg);
+    expect(spotRes.disqualified).toBe(false);
+    expect(spotRes.merchant).toBe("Spotify USA Inc");
+    expect(spotRes.category).toBe("Entertainment / Subscriptions");
+    expect(spotRes.orderId).toBe("Order ID: SP-2026-12");
+
+    // 3. Amazon Kindle digital vs physical
+    const kindleMsg = {
+      getFrom: () => "digital-no-reply@amazon.com",
+      getSubject: () => "Amazon.com order of Clean Architecture",
+      getPlainBody: () => "Order # D01-1234567-7654321\nOrder Total: $19.99",
+      getDate: () => new Date("2026-12-03T12:00:00Z"),
+    };
+    const kindleRes = context.extractReceiptMetadata(kindleMsg);
+    expect(kindleRes.merchant).toBe("Amazon.com");
+    expect(kindleRes.category).toBe("Entertainment / Books & Digital Media");
+    expect(kindleRes.orderId).toBe("Order #D01-1234567-7654321");
+
+    // 4. PlayStation without Order ID gracefully yields empty orderId
+    const noIdPs = context.extractReceiptMetadata({
+      getFrom: () => "reply@txn-email.playstation.com",
+      getSubject: () => "Purchase Receipt",
+      getPlainBody: () => "Total: $9.99",
+      getDate: () => new Date("2026-12-04T12:00:00Z"),
+    });
+    expect(noIdPs.merchant).toBe("PlayStation Store");
+    expect(noIdPs.orderId).toBe("");
+    expect(noIdPs.amount).toBe(9.99);
+  });
+
+  test("archiveReceiptInDrive sanitizes filenames and falls back to file.setDescription when SparkCore is absent", () => {
+    let createdPdfName = "";
+    let createdDocTitle = "";
+    const rawDescriptions: Record<string, string> = {};
+
+    const pdfFile = {
+      getId: () => "pdf_fallback",
+      getName: () => createdPdfName,
+      setDescription: (d: string) => {
+        rawDescriptions["pdf_fallback"] = d;
+      },
+    };
+    const docFile = {
+      getId: () => "doc_fallback",
+      getName: () => createdDocTitle,
+      setDescription: (d: string) => {
+        rawDescriptions["doc_fallback"] = d;
+      },
+      moveTo: () => {},
+    };
+
+    const { context } = loadGasContext("receipts-ingestion", {
+      DriveApp: {
+        getFolderById: () => ({
+          createFile: (blob: any) => {
+            createdPdfName = blob._name;
+            return pdfFile;
+          },
+        }),
+        getFileById: () => docFile,
+      },
+      DocumentApp: {
+        ParagraphHeading: { HEADING2: "HEADING2" },
+        create: (title: string) => {
+          createdDocTitle = title;
+          return {
+            getId: () => "doc_fallback",
+            getBody: () => ({
+              appendParagraph: () => ({ setHeading: () => {}, setBold: () => {} }),
+              appendHorizontalRule: () => {},
+            }),
+            saveAndClose: () => {},
+          };
+        },
+      },
+    });
+    context.SparkCore = undefined;
+
+    const sampleData = {
+      merchant: "Papa John's",
+      date: "2026-12-11",
+      amount: 28.45,
+      paymentMethod: "Card on file",
+      category: "Dining / Meals",
+      orderId: "Order #9823412",
+      description: "Online food & dining order",
+    };
+
+    context.archiveReceiptInDrive(
+      {
+        getAttachments: () => [
+          {
+            getContentType: () => "application/pdf",
+            getName: () => "receipt.pdf",
+            copyBlob: () => ({ setName: (n: string) => ({ _name: n }) }),
+          },
+        ],
+        getThread: () => ({ getId: () => "t_pdf" }),
+        getPlainBody: () => "",
+      },
+      sampleData,
+      "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX"
+    );
+    expect(createdPdfName).toBe("Papa_John_s_Receipt_2026-12-11_Order9823412.pdf");
+    expect(JSON.parse(rawDescriptions["pdf_fallback"] || "{}").schema_v).toBe(1);
+
+    context.archiveReceiptInDrive(
+      {
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t_doc" }),
+        getPlainBody: () => "Receipt body",
+      },
+      sampleData,
+      "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX"
+    );
+    expect(createdDocTitle).toBe("Papa_John_s_Receipt_2026-12-11_Order9823412");
+    expect(JSON.parse(rawDescriptions["doc_fallback"] || "{}").tagged_by).toBe("receipts_ingestion");
+  });
+
+  test("appendRowToSheet sanitizes formula-injection payloads via SparkCore", () => {
+    const appended: any[][] = [];
+    const { context } = loadGasContext("receipts-ingestion", {
+      SpreadsheetApp: {
+        openById: () => ({
+          getSheetByName: () => ({
+            appendRow: (row: any[]) => appended.push(row),
+          }),
+          getSheets: () => [],
+        }),
+      },
+    });
+
+    context.appendRowToSheet("194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI", "=HYPERLINK(\"http://evil\")", {
+      year: 2026,
+      merchant: "+EvilCorp",
+      date: "2026-12-10",
+      amount: 10.0,
+      paymentMethod: "@Card",
+      category: "Merchandise / General",
+      orderId: "-1234",
+      description: "=SUM(A1:A2)",
+    });
+
+    expect(appended.length).toBe(1);
+    expect(appended[0]![0]).toBe("'=HYPERLINK(\"http://evil\")");
+    expect(appended[0]![1]).toBe("'+EvilCorp");
+    expect(appended[0]![4]).toBe("'@Card");
+    expect(appended[0]![6]).toBe("'-1234");
+    expect(appended[0]![7]).toBe("'=SUM(A1:A2)");
+  });
+
+  test("runDailyReceiptIngestion deduplicates messages, skips existing orders, routes review_needed, and honors budget", () => {
+    const createdFiles: string[] = [];
+    const appendedRows: Record<string, any[][]> = {};
+    const createdLabels: string[] = [];
+
+    const labelsMap: Record<string, { name: string }> = {
+      "financial receipts": { name: "financial receipts" },
+      "receipts/indexed": { name: "receipts/indexed" },
+    };
+
+    const makeThread = (id: string, messages: any[]) => {
+      const added: string[] = [];
+      const removed: string[] = [];
+      return {
+        id,
+        added,
+        removed,
+        getMessages: () => messages,
+        addLabel: (l: any) => added.push(l.name),
+        removeLabel: (l: any) => removed.push(l.name),
+      };
+    };
+
+    const t1MsgNoPdf = {
+      isInTrash: () => false,
+      isDraft: () => false,
+      getFrom: () => "reply@txn-email.playstation.com",
+      getSubject: () => "Thank You For Your Purchase",
+      getPlainBody: () => "Order Number: 787098100027464\nTotal: $5.99",
+      getDate: () => new Date("2026-12-10T12:00:00Z"),
+      getAttachments: () => [],
+      getThread: () => ({ getId: () => "t1" }),
+    };
+    const t1MsgWithPdf = {
+      ...t1MsgNoPdf,
+      getAttachments: () => [
+        {
+          getContentType: () => "application/pdf",
+          getName: () => "ps_receipt.pdf",
+          copyBlob: () => ({ setName: (n: string) => ({ _name: n }) }),
+        },
+      ],
+    };
+    const thread1 = makeThread("t1", [t1MsgNoPdf, t1MsgWithPdf]);
+
+    const thread2 = makeThread("t2", [
+      {
+        isInTrash: () => false,
+        isDraft: () => false,
+        getFrom: () => "donotreply@audible.com",
+        getSubject: () => "Audible Receipt",
+        getPlainBody: () => "Order Number: EXISTING-999\nTotal Paid: $14.95",
+        getDate: () => new Date("2026-12-11T12:00:00Z"),
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t2" }),
+      },
+    ]);
+
+    const thread3 = makeThread("t3", [
+      {
+        isInTrash: () => false,
+        isDraft: () => false,
+        getFrom: () => "homedepot@order.homedepot.com",
+        getSubject: () => "Pickup complete survey",
+        getPlainBody: () => "Rate your visit",
+        getDate: () => new Date("2026-12-12T12:00:00Z"),
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t3" }),
+      },
+    ]);
+
+    const thread4 = makeThread("t4", [
+      {
+        isInTrash: () => false,
+        isDraft: () => false,
+        getFrom: () => "service@email.papajohns.com",
+        getSubject: () => "Papa John's Order",
+        getPlainBody: () => "Order #555\nTotal Paid: $20.00",
+        getDate: () => new Date("2026-12-13T12:00:00Z"),
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t4" }),
+      },
+    ]);
+
+    let budgetChecks = 0;
+    const { context, logs } = loadGasContext("receipts-ingestion", {
+      GmailApp: {
+        getUserLabelByName: (name: string) => labelsMap[name] || null,
+        createLabel: (name: string) => {
+          createdLabels.push(name);
+          labelsMap[name] = { name };
+          return labelsMap[name];
+        },
+        search: () => [thread1, thread2, thread3, thread4],
+      },
+      SpreadsheetApp: {
+        openById: (id: string) => ({
+          getSheetByName: () => ({
+            getLastRow: () => (id === "194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI" ? 2 : 1),
+            getRange: () => ({
+              getValues: () => [["Existing_Audible.pdf", "Audible", "2026-12-11", 14.95, "Card", "Cat", "Order #EXISTING-999"]],
+            }),
+            appendRow: (row: any[]) => {
+              appendedRows[id] = appendedRows[id] || [];
+              appendedRows[id].push(row);
+            },
+          }),
+          getSheets: () => [],
+        }),
+      },
+      DriveApp: {
+        getFolderById: () => ({
+          createFile: (blob: any) => {
+            createdFiles.push(blob._name);
+            return {
+              getId: () => "created_" + createdFiles.length,
+              getName: () => blob._name,
+              getDescription: () => "",
+              setDescription: () => {},
+            };
+          },
+        }),
+      },
+    });
+
+    context.SparkCore.createExecutionBudget = () => ({
+      isTimeExpiring: () => ++budgetChecks > 3,
+    });
+
+    context.runDailyReceiptIngestion();
+
+    expect(createdLabels).toEqual(["receipts/review_needed"]);
+    expect(createdFiles).toEqual(["PlayStation_Store_Receipt_2026-10-30_Order787098100027464.pdf"]);
+    expect(appendedRows["194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI"]?.length).toBe(1);
+    expect(thread1.added).toContain("receipts/indexed");
+    expect(thread1.removed).toContain("receipts/review_needed");
+    expect(thread2.added).toContain("receipts/indexed");
+    expect(thread3.added).toContain("receipts/review_needed");
+    expect(thread4.added).toEqual([]);
+    expect(logs.some((l: string) => l.includes("[BUDGET_EXPIRED]"))).toBe(true);
+  });
+
+  test("setupDailyTrigger delegates to SparkCore.installDailyTrigger for 8:30 AM", () => {
+    let installedArgs: any[] = [];
+    const { context } = loadGasContext("receipts-ingestion");
+    context.SparkCore.installDailyTrigger = (fn: string, hour: number, minute: number) => {
+      installedArgs = [fn, hour, minute];
+    };
+
+    context.setupDailyTrigger();
+    expect(installedArgs).toEqual(["runDailyReceiptIngestion", 8, 30]);
+  });
 });
 
 describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
@@ -398,6 +868,82 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
     expect(result._modelUsed).toBe("gemini-2.5-flash-lite");
     expect(logs.some((l: string) => l.includes('[MODEL_LADDER_ROTATE] Model "gemini-2.5-flash" quota exhausted (HTTP 429)'))).toBe(true);
     expect(logs.some((l: string) => l.includes('[SUCCESS] Style classification succeeded using model: "gemini-2.5-flash-lite"'))).toBe(true);
+  });
+
+  test("classifySampleWithGemini systemInstruction and schema screen AI-drafted legal/regulatory tables, third-person Wryen references, and borderline ambiguity", () => {
+    let capturedPayload: any = null;
+    const { context } = loadGasContext("writing-style-index", {
+      PropertiesService: {
+        getScriptProperties: () => ({
+          getProperty: (k: string) => (k === "GEMINI_API_KEY" ? "fake_key_style" : null),
+        }),
+      },
+      UrlFetchApp: {
+        fetch: (_url: string, opts: any) => {
+          capturedPayload = JSON.parse(opts.payload);
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            isAiGenerated: true,
+                            rejectionReason: "AI-drafted legal cover sheet referring to Mr. Meek in third person.",
+                            hasAmbiguity: false,
+                            audience: "Legal / Regulatory",
+                            topic: "Filing Cover Sheet",
+                            style: "Structured Table",
+                            tone: "Formal",
+                            exemplaryQuote: "",
+                            strategicNotes: "",
+                            confidenceScore: 0.1,
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+          };
+        },
+      },
+      Utilities: { sleep: () => {} },
+    });
+
+    context.classifySampleWithGemini(
+      "Witness Statement Cover Sheet for Geoffrey Wryen Meek (Mr. Meek).",
+      "Witness Statement Cover Sheet — Statutory Cross-Reference",
+      { MODEL_LADDER: ["gemini-2.5-flash"] }
+    );
+
+    expect(capturedPayload).not.toBeNull();
+    const sysText: string = capturedPayload.systemInstruction?.parts?.[0]?.text || "";
+    const schemaProps = capturedPayload.generationConfig?.responseSchema?.properties || {};
+
+    expect(sysText).toMatch(/legal|regulatory/i);
+    expect(sysText).toMatch(/cross-reference|cover sheet/i);
+    expect(sysText).toMatch(/strategy|remediation/i);
+    expect(sysText).toMatch(/third[- ]person/i);
+    expect(sysText).toContain("Mr. Meek");
+    expect(sysText).toContain("Geoffrey Wryen Meek");
+    expect(sysText).toMatch(/hasAmbiguity/i);
+    expect(sysText).toMatch(/0\.85/);
+    expect(schemaProps.isAiGenerated?.description || "").toMatch(/legal|regulatory|cover sheet|third[- ]person/i);
+    expect(schemaProps.hasAmbiguity?.description || "").toMatch(/uncertain|AI[- ]assisted|Review_Queue/i);
+  });
+
+  test("hasAiProvenanceMarker detects embedded Gemini provenance markers zero-token", () => {
+    const { context } = loadGasContext("writing-style-index");
+
+    expect(context.hasAiProvenanceMarker("Some doc body\n\nGenerated by Gemini | spark-provenance: ai_generated")).toBe(true);
+    expect(context.hasAiProvenanceMarker("<!-- spark-provenance: ai_generated -->\n# Spec")).toBe(true);
+    expect(context.hasAiProvenanceMarker('{"schema_v": 1, "author_type": "ai_generated"}')).toBe(true);
+    expect(context.hasAiProvenanceMarker("Just normal human-written prose about campaign design.")).toBe(false);
+    expect(context.hasAiProvenanceMarker("")).toBe(false);
   });
 
   test("runMonthlyTaxonomyClustering handles model quota failover and stages merge proposals", () => {
