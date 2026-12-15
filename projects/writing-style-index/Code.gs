@@ -319,6 +319,28 @@ function scanAndIndexWritingSamples() {
       }
 
       const textContent = extractFileText(file, config.MAX_TEXT_LENGTH);
+
+      // Zero-Token AI-Generated Provenance Marker Gatekeeper (Rule 1)
+      if (hasAiProvenanceMarker(textContent)) {
+        try {
+          tagAsAiGenerated(fileId, 'gemini_spark', []);
+        } catch (_tagErr) {}
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Gemini / GenAI Agent',
+          'AI-Generated / GenAI Artifact',
+          'Self & Operations',
+          'AI-Generated Document',
+          'Automated / GenAI Output',
+          'Functional & Objective',
+          'Excluded by zero-token embedded provenance marker (Rule 1).',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        continue;
+      }
+
       const wordCount = countWords(textContent);
 
       // RULE 3: Substantiality & Quality Threshold (>= 150 words)
@@ -1350,6 +1372,17 @@ function tagAsHumanAuthored(file, classification) {
     meta.tags = tags.slice(0, 5);
     file.setDescription(JSON.stringify(meta).substring(0, 1024));
   }
+}
+
+/**
+ * Zero-token check for embedded AI-generated provenance markers in document text (Rule 1).
+ */
+function hasAiProvenanceMarker(textContent) {
+  if (!textContent) return false;
+  const sample = String(textContent);
+  if (/spark-provenance\s*:\s*ai_generated/i.test(sample)) return true;
+  if (/"author_type"\s*:\s*"ai_generated"/i.test(sample)) return true;
+  return false;
 }
 
 /**
