@@ -300,15 +300,26 @@ var Harness = (function() {
 
     try {
       if (typeof Tasks !== "undefined" && Tasks.Tasks && typeof Tasks.Tasks.list === "function") {
-        const listed = Tasks.Tasks.list(taskListId, { showCompleted: false });
-        const items = (listed && Array.isArray(listed.items)) ? listed.items : [];
         let existing = null;
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          if (item && item.status !== "completed" && String(item.notes || "").indexOf(marker) !== -1) {
-            existing = item;
-            break;
+        let pageToken = null;
+        let pageCount = 0;
+        const maxPages = 10;
+
+        while (pageCount < maxPages && !existing) {
+          const listParams = { showCompleted: false, maxResults: 100 };
+          if (pageToken) listParams.pageToken = pageToken;
+          const listed = Tasks.Tasks.list(taskListId, listParams);
+          const items = (listed && Array.isArray(listed.items)) ? listed.items : [];
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item && item.status !== "completed" && String(item.notes || "").indexOf(marker) !== -1) {
+              existing = item;
+              break;
+            }
           }
+          pageCount++;
+          pageToken = (listed && listed.nextPageToken) ? listed.nextPageToken : null;
+          if (!pageToken) break;
         }
 
         if (existing && existing.id) {

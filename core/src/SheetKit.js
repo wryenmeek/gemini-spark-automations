@@ -451,7 +451,8 @@ var SheetKit = (function() {
         if (spooledRows.length > 0 && typeof sheet.getLastRow === "function" && typeof sheet.getRange === "function") {
           const lastRow = sheet.getLastRow();
           const numCols = combinedRows[0] ? combinedRows[0].length : 0;
-          if (lastRow > 0 && numCols > 0) {
+          const maxCols = typeof sheet.getMaxColumns === "function" ? sheet.getMaxColumns() : numCols;
+          if (lastRow > 0 && numCols > 0 && maxCols >= numCols) {
             try {
               const tailCount = Math.min(lastRow, 100);
               const tailStart = lastRow - tailCount + 1;
@@ -502,6 +503,7 @@ var SheetKit = (function() {
 
     // All retries failed: spool pending rows into PropertiesService for next run
     let persistedRows = combinedRows.slice();
+    let spooledCount = 0;
     if (scriptProps && typeof scriptProps.setProperty === "function") {
       try {
         let serialized = JSON.stringify(persistedRows);
@@ -510,7 +512,9 @@ var SheetKit = (function() {
           serialized = JSON.stringify(persistedRows);
         }
         scriptProps.setProperty(spoolKey, serialized);
+        spooledCount = persistedRows.length;
       } catch (spoolErr) {
+        spooledCount = 0;
         if (typeof Logger !== "undefined") {
           Logger.log("[ERROR] Failed to spool pending rows to PropertiesService: " + spoolErr.toString());
         }
@@ -518,14 +522,14 @@ var SheetKit = (function() {
     }
 
     if (typeof Logger !== "undefined") {
-      Logger.log('[WARN] appendRowsWithRetry failed after ' + maxRetries + ' attempts for "' + tabName + '"; spooled ' + persistedRows.length + ' row(s). Error: ' + String(lastError));
+      Logger.log('[WARN] appendRowsWithRetry failed after ' + maxRetries + ' attempts for "' + tabName + '"; spooled ' + spooledCount + ' row(s). Error: ' + String(lastError));
     }
 
     return {
       ok: false,
       written: 0,
       flushedFromSpool: 0,
-      spooled: persistedRows.length,
+      spooled: spooledCount,
       attempts: maxRetries,
       error: lastError ? (lastError.message || String(lastError)) : "Unknown Sheets error"
     };

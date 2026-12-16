@@ -1944,5 +1944,117 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(insertCount).toBe(2);
       expect(openTasks.length).toBe(2);
     });
+
+    test("Harness.upsertAlertTask paginates Tasks.Tasks.list with maxResults=100 and nextPageToken", () => {
+      const listCalls: any[] = [];
+      let patchedTaskId = "";
+      let inserted = 0;
+
+      const { context } = loadCoreContext({
+        Tasks: {
+          newTask: () => ({}),
+          Tasks: {
+            list: (_listId: string, params: any) => {
+              listCalls.push(params);
+              if (!params.pageToken) {
+                return {
+                  items: [{ id: "t_page1", title: "Other task", notes: "unrelated", status: "needsAction" }],
+                  nextPageToken: "tok_page_2",
+                };
+              }
+              return {
+                items: [
+                  {
+                    id: "t_page2_match",
+                    title: "Old Quota Alert",
+                    notes: "[Spark-Alert: QUOTA_EXHAUSTED]\nOld details",
+                    status: "needsAction",
+                  },
+                ],
+              };
+            },
+            patch: (payload: any, _listId: string, taskId: string) => {
+              patchedTaskId = taskId;
+              return { id: taskId, ...payload };
+            },
+            insert: () => {
+              inserted++;
+              return {};
+            },
+          },
+        },
+      });
+
+      const res = context.upsertAlertTask("QUOTA_EXHAUSTED", "Updated Quota Alert", "New details");
+      expect(listCalls.length).toBe(2);
+      expect(listCalls[0]).toEqual({ showCompleted: false, maxResults: 100 });
+      expect(listCalls[1]).toEqual({ showCompleted: false, maxResults: 100, pageToken: "tok_page_2" });
+      expect(patchedTaskId).toBe("t_page2_match");
+      expect(inserted).toBe(0);
+      expect(res.title).toBe("Updated Quota Alert");
+    });
+
+    test("SheetKit.appendRowsWithRetry reports spooled=0 when setProperty throws and skips narrow-sheet tail read", () => {
+      // Case 1: PropertiesService.setProperty throws -> spooled must be 0
+      const { context: errCtx } = loadCoreContext({
+        PropertiesService: {
+          getScriptProperties: () => ({
+            getProperty: () => null,
+            setProperty: () => {
+              throw new Error("Property value exceeds 9KB limit");
+            },
+            deleteProperty: () => {},
+          }),
+        },
+        SpreadsheetApp: {
+          openById: () => {
+            throw new Error("Transient Sheets outage");
+          },
+        },
+      });
+
+      const failedRes = errCtx.appendRowsWithRetry("ss_err", "Logs", [["big_row"]], { maxRetries: 1, backoffMs: 0 });
+      expect(failedRes.ok).toBe(false);
+      expect(failedRes.spooled).toBe(0);
+
+      // Case 2: Narrow sheet (maxColumns < numCols) during spool flush skips tail read without throwing
+      let tailReadCalled = false;
+      let expandedCols = 0;
+      let appendedVals: any[][] = [];
+
+      const { context: narrowCtx, scriptPropsStore } = loadCoreContext({
+        SpreadsheetApp: {
+          openById: () => ({
+            getId: () => "ss_narrow",
+            getSheetByName: () => ({
+              getLastRow: () => 1,
+              getMaxRows: () => 50,
+              getMaxColumns: () => 2,
+              insertColumnsAfter: (_after: number, count: number) => {
+                expandedCols = count;
+              },
+              getRange: (_startRow: number, _startCol: number, _numRows: number, numCols: number) => ({
+                getValues: () => {
+                  tailReadCalled = true;
+                  if (numCols > 2) throw new Error("Columns out of bounds");
+                  return [];
+                },
+                setValues: (vals: any[][]) => {
+                  appendedVals = vals;
+                },
+              }),
+            }),
+          }),
+        },
+      });
+
+      scriptPropsStore["SPARK_SPOOL_ss_narrow_Logs"] = JSON.stringify([["c1", "c2", "c3", "c4"]]);
+      const flushRes = narrowCtx.appendRowsWithRetry("ss_narrow", "Logs", [], { maxRetries: 1, backoffMs: 0 });
+      expect(flushRes.ok).toBe(true);
+      expect(flushRes.written).toBe(1);
+      expect(tailReadCalled).toBe(false);
+      expect(expandedCols).toBe(2);
+      expect(appendedVals).toEqual([["c1", "c2", "c3", "c4"]]);
+    });
   });
 });

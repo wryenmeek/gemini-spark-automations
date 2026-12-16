@@ -1,4 +1,4 @@
-﻿Google Apps Script: Autonomous Writing Style & Tone Reference Index Architecture (Code.gs)
+Google Apps Script: Autonomous Writing Style & Tone Reference Index Architecture (Code.gs)
 System Location: Google Drive / gemini-spark
 Filename: Writing_Style_Index_Automation_Code.gs.md
 Live Apps Script Project: Writing-Style-Index-Automation (1yuepYNbNxeZmYvy7LfmNeN6k1XgKgn-jWNA3nNkHlWgAXdEPfbIzDIwu)
@@ -1141,48 +1141,47 @@ function logEvalRecord(ss, config, file, classification, actionType) {
 }
 
 /**
- * Error handler creating urgent Google Tasks and logging errors.
- * Delegates to SparkCore.Harness.createTaskAlert.
+ * Error handler creating or updating urgent Google Tasks and logging errors.
+ * Delegates to SparkCore.upsertAlertTask to deduplicate open alert tasks by provenance marker.
  */
 function handleScriptError(ss, config, contextMessage, error) {
   Logger.log('CRITICAL: ' + contextMessage + ' | ' + error.toString());
   try {
+    const alertCategory = contextMessage.includes('Quota')
+      ? 'QUOTA_EXHAUSTED'
+      : contextMessage.split(':')[0].trim().replace(/\s+/g, '_');
+    const alertTitle = 'URGENT System Alert: ' + contextMessage;
+    const alertBody = 'System error occurred during Writing Style Index pipeline execution:\n\n' + error.toString();
+    const alertOptions = {
+      dueIsoString: new Date().toISOString(),
+      fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
+    };
+
+    if (typeof SparkCore !== "undefined" && SparkCore.upsertAlertTask) {
+      SparkCore.upsertAlertTask(alertCategory, alertTitle, alertBody, alertOptions);
+      return;
+    }
+
     const scriptProps = PropertiesService.getScriptProperties();
     const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-    const alertCategory = contextMessage.includes('Quota') ? 'QUOTA_EXHAUSTED' : contextMessage.split(':')[0].trim().replace(/\s+/g, '_');
     const alertMarker = '[Spark-Alert: ' + alertCategory + ']';
     const alertKey = 'LAST_ALERT_' + alertCategory;
-    const lastAlertDate = scriptProps.getProperty(alertKey);
-
-    if (lastAlertDate === today) {
+    if (scriptProps.getProperty(alertKey) === today) {
       Logger.log('Suppressed duplicate alert Google Task for today (' + alertCategory + '): ' + contextMessage);
       return;
     }
 
-    try {
-      const openTasks = Tasks.Tasks.list('@default', { showCompleted: false });
-      const items = (openTasks && openTasks.items) ? openTasks.items : [];
-      if (items.some(t => String(t.notes || '').includes(alertMarker))) {
-        Logger.log('Suppressed duplicate open alert Google Task (' + alertCategory + '): ' + contextMessage);
-        return;
-      }
-    } catch (_listErr) {}
-
-    const alertNotes = alertMarker + '\nSystem error occurred during Writing Style Index pipeline execution:\n\n' + error.toString();
-
+    const alertNotes = alertMarker + '\n' + alertBody;
     if (typeof SparkCore !== "undefined" && SparkCore.createTaskAlert) {
-      SparkCore.createTaskAlert('URGENT System Alert: ' + contextMessage, alertNotes, {
-        dueIsoString: new Date().toISOString(),
-        fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
-      });
+      SparkCore.createTaskAlert(alertTitle, alertNotes, alertOptions);
       scriptProps.setProperty(alertKey, today);
       return;
     }
 
     const task = Tasks.newTask();
-    task.title = 'URGENT System Alert: ' + contextMessage;
+    task.title = alertTitle;
     task.notes = alertNotes;
-    task.due = new Date().toISOString();
+    task.due = alertOptions.dueIsoString;
     Tasks.Tasks.insert(task, '@default');
     scriptProps.setProperty(alertKey, today);
   } catch (e) {
