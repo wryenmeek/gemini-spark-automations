@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.bun/bin:./node_modules/.bin:$PATH"
+
+BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo "HEAD")
+if [ "${ALLOW_MAIN_COMMIT:-0}" != "1" ] && { [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ]; }; then
+  echo "[pre-commit] Direct commits to '$BRANCH' are blocked." >&2
+  echo "Create a feature branch first: git checkout -b <type>/<short-name>" >&2
+  exit 1
+fi
+
+echo "[pre-commit] Checking staged diff whitespace and conflict markers..."
+git diff --cached --check
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACM || true)
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+BAD_SECRETS=$(printf '%s\n' "$STAGED" | grep -E '(^|/)\.clasprc\.json$|(^|/)\.env(\..+)?$|(^|/)credentials.*\.json$' | grep -vE '\.env\.example$' || true)
+if [ -n "$BAD_SECRETS" ]; then
+  echo "[pre-commit] Refusing to commit credential or env file(s):" >&2
+  printf '%s\n' "$BAD_SECRETS" >&2
+  exit 1
+fi
+
+if printf '%s\n' "$STAGED" | grep -qE '^(core/|projects/|test/|package\.json|tsconfig\.json)'; then
+  echo "[pre-commit] Running SparkCore Architecture Guardrails..."
+  bun test test/architecture.test.ts
+
+  echo "[pre-commit] Running full SparkCore & Apps Script test suite..."
+  bun test
+
+  if command -v tsc >/dev/null 2>&1; then
+    echo "[pre-commit] Running TypeScript typecheck..."
+    bun run typecheck
+  else
+    echo "[pre-commit] Warning: tsc not found in PATH; skipping local typecheck." >&2
+  fi
+fi
+
+CODE_OR_DOC=$(printf '%s\n' "$STAGED" | grep -E '^(projects/.+/Code\.gs|docs/.+_Code\.gs\.md)$' || true)
+if [ -n "$CODE_OR_DOC" ]; then
+  echo "[pre-commit] Verifying doc-to-code sync..."
+  # shellcheck disable=SC2086
+  python3 scripts/sync_docs_code.py --check --files $CODE_OR_DOC
+fi
+
+PY_FILES=$(printf '%s\n' "$STAGED" | grep -E '\.py$' || true)
+if [ -n "$PY_FILES" ]; then
+  if command -v ruff >/dev/null 2>&1; then
+    echo "[pre-commit] Running Ruff lint and format checks..."
+    # shellcheck disable=SC2086
+    ruff check $PY_FILES
+    # shellcheck disable=SC2086
+    ruff format --check $PY_FILES
+  fi
+  if command -v pytest >/dev/null 2>&1 && pytest -h >/dev/null 2>&1 && [ -d tests/python ]; then
+    echo "[pre-commit] Running Python unit tests..."
+    pytest -v tests/python
+  elif [ -d tests/python ]; then
+    echo "[pre-commit] Warning: working pytest not available locally; skipping local Python tests." >&2
+  fi
+fi

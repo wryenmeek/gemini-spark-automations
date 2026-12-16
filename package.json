@@ -8,7 +8,8 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "deploy": "./deploy.sh",
-    "pre-commit": "pre-commit run --all-files"
+    "pre-commit": "pre-commit run --all-files",
+    "prepare": "git config core.hooksPath .githooks"
   },
   "devDependencies": {
     "@google/clasp": "^3.4.1",

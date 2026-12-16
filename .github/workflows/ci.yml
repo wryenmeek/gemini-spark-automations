@@ -61,6 +61,17 @@ jobs:
             fi
           fi
 
+      - name: Doc-to-Code Sync Check (PR)
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.sha }}" | grep -E '^(projects/.+/Code\.gs|docs/.+_Code\.gs\.md)$' || true)
+          if [ -n "$CHANGED" ]; then
+            python3 scripts/sync_docs_code.py --check --files $CHANGED
+          else
+            echo "No Code.gs or *_Code.gs.md files changed in this PR."
+          fi
+
   # --------------------------------------------------------------------------
   # 2. GOOGLE APPS SCRIPT & SPARKCORE QUALITY GATES
   # --------------------------------------------------------------------------
@@ -146,3 +157,27 @@ jobs:
           echo "| **Python Version** | 3.12 |" >> "$GITHUB_STEP_SUMMARY"
           echo "| **Linter & Formatter** | Ruff (0 warnings, 0 format drift) |" >> "$GITHUB_STEP_SUMMARY"
           echo "| **Offline Wheel Depot** | Verified |" >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------------------------------
+  # 4. UNIFIED PRE-MERGE GATE
+  # --------------------------------------------------------------------------
+  pre-merge-gate:
+    name: Pre-Merge Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs: [security-and-hygiene, apps-script-and-sparkcore, python-and-wheel-bridge]
+    steps:
+      - name: Verify All Upstream CI Gates Passed
+        run: |
+          set -euo pipefail
+          echo "security-and-hygiene: ${{ needs.security-and-hygiene.result }}"
+          echo "apps-script-and-sparkcore: ${{ needs.apps-script-and-sparkcore.result }}"
+          echo "python-and-wheel-bridge: ${{ needs.python-and-wheel-bridge.result }}"
+          if [ "${{ needs.security-and-hygiene.result }}" != "success" ] || \
+             [ "${{ needs.apps-script-and-sparkcore.result }}" != "success" ] || \
+             [ "${{ needs.python-and-wheel-bridge.result }}" != "success" ]; then
+            echo "Pre-Merge Gate failed: one or more required CI jobs did not succeed." >&2
+            exit 1
+          fi
+          echo "Pre-Merge Gate passed."

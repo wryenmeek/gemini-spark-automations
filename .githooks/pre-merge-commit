@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.bun/bin:./node_modules/.bin:$PATH"
+
+BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo "HEAD")
+if [ "${ALLOW_MAIN_MERGE:-0}" != "1" ] && { [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ]; }; then
+  echo "[pre-merge-commit] Direct local merges into '$BRANCH' are blocked." >&2
+  echo "Merge via GitHub PR after Pre-Merge Gate CI passes (or set ALLOW_MAIN_MERGE=1 if intentional)." >&2
+  exit 1
+fi
+
+echo "[pre-merge-commit] Running SparkCore & Apps Script test suite..."
+bun test
+
+if command -v tsc >/dev/null 2>&1; then
+  echo "[pre-merge-commit] Running TypeScript typecheck..."
+  bun run typecheck
+fi
