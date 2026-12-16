@@ -1102,6 +1102,45 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
     const activeLadder = context.getDynamicModelLadder("fake_key", ladder);
     expect(activeLadder).toEqual(["gemini-2.5-flash-lite"]);
   });
+
+  test("handleScriptError delegates to SparkCore.upsertAlertTask and updates existing open QUOTA_EXHAUSTED task instead of duplicating", () => {
+    const openTasks: Array<{ id: string; title: string; notes: string; status: string }> = [];
+    let inserts = 0;
+    let patches = 0;
+
+    const { context } = loadGasContext("writing-style-index", {
+      Tasks: {
+        newTask: () => ({}),
+        Tasks: {
+          list: () => ({ items: openTasks }),
+          insert: (t: any) => {
+            inserts++;
+            const created = { id: "t_" + inserts, title: t.title, notes: t.notes, status: "needsAction" };
+            openTasks.push(created);
+            return created;
+          },
+          patch: (patchPayload: any, _listId: string, taskId: string) => {
+            patches++;
+            const found = openTasks.find((t) => t.id === taskId);
+            if (found) Object.assign(found, patchPayload);
+            return found;
+          },
+        },
+      },
+    });
+
+    context.handleScriptError(null, {}, "Gemini API Quota Exhausted (Pipeline Paused)", new Error("429 RPD limit"));
+    expect(inserts).toBe(1);
+    expect(patches).toBe(0);
+    expect(openTasks[0]!.notes).toContain("[Spark-Alert: QUOTA_EXHAUSTED]");
+
+    // Second quota error updates existing task in place rather than inserting a second task
+    context.handleScriptError(null, {}, "Gemini API Quota Exhausted (Pipeline Paused)", new Error("429 RPD limit #2"));
+    expect(inserts).toBe(1);
+    expect(patches).toBe(1);
+    expect(openTasks.length).toBe(1);
+    expect(openTasks[0]!.notes).toContain("429 RPD limit #2");
+  });
 });
 
 describe("3. Drive Tagging Automation (Code.gs)", () => {

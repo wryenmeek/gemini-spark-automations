@@ -367,6 +367,170 @@ var SheetKit = (function() {
     return backfilledCount;
   }
 
+  /**
+   * Appends rows to a Google Sheet tab with transient-error retry and PropertiesService spool backfill.
+   * On subsequent runs, any previously spooled rows are automatically flushed first without duplicating
+   * rows already present in the sheet.
+   *
+   * @param {string|Spreadsheet} spreadsheetId - Spreadsheet ID or Spreadsheet object
+   * @param {string} tabName - Target sheet tab name
+   * @param {Array<Array<*>>} rows - 2D array of rows to append
+   * @param {Object} [options] - { maxRetries, backoffMs, chunkSize, spoolKeyPrefix, maxSpoolChars }
+   * @returns {Object} { ok, written, flushedFromSpool, spooled, attempts, error? }
+   */
+  function appendRowsWithRetry(spreadsheetId, tabName, rows, options) {
+    options = options || {};
+    const maxRetries = typeof options.maxRetries === "number" && options.maxRetries >= 1 ? options.maxRetries : 3;
+    const backoffMs = typeof options.backoffMs === "number" && options.backoffMs >= 0 ? options.backoffMs : 500;
+    const chunkSize = typeof options.chunkSize === "number" && options.chunkSize >= 1 ? options.chunkSize : 50;
+    const spoolKeyPrefix = typeof options.spoolKeyPrefix === "string" ? options.spoolKeyPrefix : "SPARK_SPOOL_";
+    const maxSpoolChars = typeof options.maxSpoolChars === "number" ? options.maxSpoolChars : 8500;
+
+    const ssIdStr = typeof spreadsheetId === "string"
+      ? spreadsheetId
+      : (spreadsheetId && typeof spreadsheetId.getId === "function" ? spreadsheetId.getId() : "unknown");
+    const safeTab = String(tabName || "default").replace(/[^A-Za-z0-9_-]/g, "_");
+    const spoolKey = spoolKeyPrefix + ssIdStr + "_" + safeTab;
+
+    let scriptProps = null;
+    try {
+      if (typeof PropertiesService !== "undefined" && typeof PropertiesService.getScriptProperties === "function") {
+        scriptProps = PropertiesService.getScriptProperties();
+      }
+    } catch (_e) {}
+
+    let spooledRows = [];
+    if (scriptProps) {
+      try {
+        const rawSpool = scriptProps.getProperty(spoolKey);
+        if (rawSpool) {
+          const parsed = JSON.parse(rawSpool);
+          if (Array.isArray(parsed)) {
+            spooledRows = parsed.filter(Array.isArray);
+          }
+        }
+      } catch (_parseErr) {
+        spooledRows = [];
+      }
+    }
+
+    const incomingRows = Array.isArray(rows) ? rows.filter(Array.isArray) : [];
+    const seenKeys = new Set();
+    const combinedRows = [];
+    const rowSignature = function(r) {
+      return JSON.stringify(r.map(function(v) { return String(sanitizeCellValue(v)); }));
+    };
+
+    spooledRows.concat(incomingRows).forEach(function(r) {
+      const sig = rowSignature(r);
+      if (!seenKeys.has(sig)) {
+        seenKeys.add(sig);
+        combinedRows.push(r);
+      }
+    });
+
+    if (combinedRows.length === 0) {
+      return { ok: true, written: 0, flushedFromSpool: 0, spooled: 0, attempts: 0 };
+    }
+
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const ss = typeof spreadsheetId === "string"
+          ? SpreadsheetApp.openById(spreadsheetId)
+          : spreadsheetId;
+        if (!ss || typeof ss.getSheetByName !== "function") {
+          throw new Error("Unable to resolve Spreadsheet for ID: " + ssIdStr);
+        }
+        const sheet = ss.getSheetByName(tabName);
+        if (!sheet) {
+          throw new Error('Sheet tab "' + tabName + '" not found in spreadsheet ' + ssIdStr);
+        }
+
+        let rowsToWrite = combinedRows;
+        if (spooledRows.length > 0 && typeof sheet.getLastRow === "function" && typeof sheet.getRange === "function") {
+          const lastRow = sheet.getLastRow();
+          const numCols = combinedRows[0] ? combinedRows[0].length : 0;
+          if (lastRow > 0 && numCols > 0) {
+            try {
+              const tailCount = Math.min(lastRow, 100);
+              const tailStart = lastRow - tailCount + 1;
+              const range = sheet.getRange(tailStart, 1, tailCount, numCols);
+              if (range && typeof range.getValues === "function") {
+                const existingTail = range.getValues();
+                const existingSigs = new Set();
+                for (let e = 0; e < existingTail.length; e++) {
+                  existingSigs.add(rowSignature(existingTail[e]));
+                }
+                rowsToWrite = combinedRows.filter(function(r) {
+                  return !existingSigs.has(rowSignature(r));
+                });
+              }
+            } catch (_tailErr) {
+              // Proceed with combinedRows if tail inspection is unavailable
+            }
+          }
+        }
+
+        let written = 0;
+        if (rowsToWrite.length > 0) {
+          written = batchAppendRows(sheet, rowsToWrite, chunkSize);
+        }
+
+        if (scriptProps && spooledRows.length > 0 && typeof scriptProps.deleteProperty === "function") {
+          scriptProps.deleteProperty(spoolKey);
+        }
+
+        if (spooledRows.length > 0 && typeof Logger !== "undefined") {
+          Logger.log('[SPOOL_FLUSH] Flushed ' + spooledRows.length + ' spooled row(s) into "' + tabName + '" (' + written + ' new row(s) written).');
+        }
+
+        return {
+          ok: true,
+          written: written,
+          flushedFromSpool: spooledRows.length,
+          spooled: 0,
+          attempts: attempt
+        };
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxRetries && backoffMs > 0 && typeof Utilities !== "undefined" && typeof Utilities.sleep === "function") {
+          Utilities.sleep(backoffMs * Math.pow(2, attempt - 1));
+        }
+      }
+    }
+
+    // All retries failed: spool pending rows into PropertiesService for next run
+    let persistedRows = combinedRows.slice();
+    if (scriptProps && typeof scriptProps.setProperty === "function") {
+      try {
+        let serialized = JSON.stringify(persistedRows);
+        while (serialized.length > maxSpoolChars && persistedRows.length > 1) {
+          persistedRows.shift();
+          serialized = JSON.stringify(persistedRows);
+        }
+        scriptProps.setProperty(spoolKey, serialized);
+      } catch (spoolErr) {
+        if (typeof Logger !== "undefined") {
+          Logger.log("[ERROR] Failed to spool pending rows to PropertiesService: " + spoolErr.toString());
+        }
+      }
+    }
+
+    if (typeof Logger !== "undefined") {
+      Logger.log('[WARN] appendRowsWithRetry failed after ' + maxRetries + ' attempts for "' + tabName + '"; spooled ' + persistedRows.length + ' row(s). Error: ' + String(lastError));
+    }
+
+    return {
+      ok: false,
+      written: 0,
+      flushedFromSpool: 0,
+      spooled: persistedRows.length,
+      attempts: maxRetries,
+      error: lastError ? (lastError.message || String(lastError)) : "Unknown Sheets error"
+    };
+  }
+
   return {
     sanitizeCellValue: sanitizeCellValue,
     normalizeYearOrDateCell: normalizeYearOrDateCell,
@@ -376,6 +540,7 @@ var SheetKit = (function() {
     getIndexedFileIds: getIndexedFileIds,
     applyApprovedTaxonomyMerges: applyApprovedTaxonomyMerges,
     batchAppendRows: batchAppendRows,
+    appendRowsWithRetry: appendRowsWithRetry,
     deduplicateRowsByColumn: deduplicateRowsByColumn,
     normalizeDateColumn: normalizeDateColumn,
     backfillEmptyCells: backfillEmptyCells

@@ -276,6 +276,82 @@ var Harness = (function() {
   }
 
   /**
+   * Upserts an alert Google Task keyed by provenance marker `[Spark-Alert: <alertKey>]`.
+   * If an uncompleted task with the same marker already exists, updates its notes and timestamp
+   * in place instead of creating a duplicate task.
+   *
+   * @param {string} alertKey - Stable alert identifier (e.g. 'QUOTA_EXHAUSTED')
+   * @param {string} title - Task title
+   * @param {string} [notes] - Detailed alert notes
+   * @param {Object} [options] - { taskListId, dueDays, dueIsoString, fallbackEmail }
+   * @returns {Object|null} Created or updated task resource, or null on fallback
+   */
+  function upsertAlertTask(alertKey, title, notes, options) {
+    options = options || {};
+    const taskListId = options.taskListId || "@default";
+    const cleanKey = String(alertKey || "GENERAL").trim();
+    const marker = "[Spark-Alert: " + cleanKey + "]";
+    const timestamp = new Date().toISOString();
+    const rawNotes = String(notes || "").trim();
+    const baseNotes = rawNotes.indexOf(marker) !== -1
+      ? rawNotes
+      : (rawNotes ? marker + "\n" + rawNotes : marker);
+    const stampedNotes = baseNotes + "\n\nLast updated: " + timestamp;
+
+    try {
+      if (typeof Tasks !== "undefined" && Tasks.Tasks && typeof Tasks.Tasks.list === "function") {
+        const listed = Tasks.Tasks.list(taskListId, { showCompleted: false });
+        const items = (listed && Array.isArray(listed.items)) ? listed.items : [];
+        let existing = null;
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item && item.status !== "completed" && String(item.notes || "").indexOf(marker) !== -1) {
+            existing = item;
+            break;
+          }
+        }
+
+        if (existing && existing.id) {
+          const patchPayload = {
+            title: title || existing.title || "System Alert",
+            notes: stampedNotes
+          };
+          if (options.dueIsoString) {
+            patchPayload.due = options.dueIsoString;
+          } else if (typeof options.dueDays === "number") {
+            const d = new Date();
+            d.setDate(d.getDate() + options.dueDays);
+            patchPayload.due = d.toISOString();
+          }
+
+          let updated = null;
+          if (typeof Tasks.Tasks.patch === "function") {
+            updated = Tasks.Tasks.patch(patchPayload, taskListId, existing.id);
+          } else if (typeof Tasks.Tasks.update === "function") {
+            const merged = Object.assign({}, existing, patchPayload);
+            updated = Tasks.Tasks.update(merged, taskListId, existing.id);
+          } else {
+            existing.title = patchPayload.title;
+            existing.notes = patchPayload.notes;
+            updated = existing;
+          }
+
+          if (typeof Logger !== "undefined") {
+            Logger.log("[SUCCESS] Updated existing Google Task alert " + marker + ": " + patchPayload.title);
+          }
+          return updated || Object.assign({}, existing, patchPayload);
+        }
+      }
+    } catch (err) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[WARN] Google Tasks upsert check failed for " + marker + ": " + err.toString());
+      }
+    }
+
+    return createTaskAlert(title, stampedNotes, options);
+  }
+
+  /**
    * Sends an email digest via GmailApp or MailApp with robust error handling.
    *
    * @param {Object} options - { recipient, subject, body, htmlBody, cc, bcc, name }
@@ -318,6 +394,7 @@ var Harness = (function() {
     installIntervalTrigger: installIntervalTrigger,
     installWeeklyTrigger: installWeeklyTrigger,
     createTaskAlert: createTaskAlert,
+    upsertAlertTask: upsertAlertTask,
     sendEmailDigest: sendEmailDigest
   };
 })();
