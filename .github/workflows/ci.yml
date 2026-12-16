@@ -65,9 +65,12 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
-          CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.sha }}" | grep -E '^(projects/.+/Code\.gs|docs/.+_Code\.gs\.md)$' || true)
-          if [ -n "$CHANGED" ]; then
-            python3 scripts/sync_docs_code.py --check --files $CHANGED
+          CHANGED=()
+          while IFS= read -r file; do
+            [ -n "$file" ] && CHANGED+=("$file")
+          done < <(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.sha }}" | grep -E '^(projects/.+/Code\.gs|docs/.+_Code\.gs\.md)$' || true)
+          if [ "${#CHANGED[@]}" -gt 0 ]; then
+            python3 scripts/sync_docs_code.py --check --files "${CHANGED[@]}"
           else
             echo "No Code.gs or *_Code.gs.md files changed in this PR."
           fi

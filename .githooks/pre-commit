@@ -40,21 +40,26 @@ if printf '%s\n' "$STAGED" | grep -qE '^(core/|projects/|test/|package\.json|tsc
   fi
 fi
 
-CODE_OR_DOC=$(printf '%s\n' "$STAGED" | grep -E '^(projects/.+/Code\.gs|docs/.+_Code\.gs\.md)$' || true)
-if [ -n "$CODE_OR_DOC" ]; then
+CODE_OR_DOC=()
+while IFS= read -r file; do
+  [ -n "$file" ] && CODE_OR_DOC+=("$file")
+done < <(printf '%s\n' "$STAGED" | grep -E '^(projects/.+/Code\.gs|docs/.+_Code\.gs\.md)$' || true)
+
+if [ "${#CODE_OR_DOC[@]}" -gt 0 ]; then
   echo "[pre-commit] Verifying doc-to-code sync..."
-  # shellcheck disable=SC2086
-  python3 scripts/sync_docs_code.py --check --files $CODE_OR_DOC
+  python3 scripts/sync_docs_code.py --check --files "${CODE_OR_DOC[@]}"
 fi
 
-PY_FILES=$(printf '%s\n' "$STAGED" | grep -E '\.py$' || true)
-if [ -n "$PY_FILES" ]; then
+PY_FILES=()
+while IFS= read -r file; do
+  [ -n "$file" ] && PY_FILES+=("$file")
+done < <(printf '%s\n' "$STAGED" | grep -E '\.py$' || true)
+
+if [ "${#PY_FILES[@]}" -gt 0 ]; then
   if command -v ruff >/dev/null 2>&1; then
     echo "[pre-commit] Running Ruff lint and format checks..."
-    # shellcheck disable=SC2086
-    ruff check $PY_FILES
-    # shellcheck disable=SC2086
-    ruff format --check $PY_FILES
+    ruff check "${PY_FILES[@]}"
+    ruff format --check "${PY_FILES[@]}"
   fi
   if command -v pytest >/dev/null 2>&1 && pytest -h >/dev/null 2>&1 && [ -d tests/python ]; then
     echo "[pre-commit] Running Python unit tests..."

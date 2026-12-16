@@ -17,3 +17,13 @@ if command -v tsc >/dev/null 2>&1; then
   echo "[pre-merge-commit] Running TypeScript typecheck..."
   bun run typecheck
 fi
+
+CODE_OR_DOC=()
+while IFS= read -r file; do
+  [ -n "$file" ] && CODE_OR_DOC+=("$file")
+done < <(git diff --cached --name-only --diff-filter=ACM | grep -E '^(projects/.+/Code\.gs|docs/.+_Code\.gs\.md)$' || true)
+
+if [ "${#CODE_OR_DOC[@]}" -gt 0 ]; then
+  echo "[pre-merge-commit] Verifying doc-to-code sync..."
+  python3 scripts/sync_docs_code.py --check --files "${CODE_OR_DOC[@]}"
+fi

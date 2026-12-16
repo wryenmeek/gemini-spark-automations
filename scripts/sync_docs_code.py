@@ -10,25 +10,33 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _render_receipts(doc: str, code: str) -> str:
-    prefix = doc.split("```javascript", maxsplit=1)[0]
-    suffix = doc.split("```javascript")[1].split("```\n\n---")[1]
+def _render_receipts(doc: str, code: str, doc_rel: str) -> str:
+    if "```javascript" not in doc:
+        raise ValueError(f"{doc_rel}: missing ```javascript code fence marker")
+    prefix, rest = doc.split("```javascript", maxsplit=1)
+    if "```\n\n---" not in rest:
+        raise ValueError(f"{doc_rel}: missing closing code fence separator ('```\\n\\n---')")
+    suffix = rest.split("```\n\n---", maxsplit=1)[1]
     return f"{prefix}```javascript\n{code}\n```\n\n---{suffix}"
 
 
-def _render_tail_code_block(doc: str, code: str) -> str:
+def _render_tail_code_block(doc: str, code: str, doc_rel: str) -> str:
+    if "```javascript" not in doc:
+        raise ValueError(f"{doc_rel}: missing ```javascript code fence marker")
     prefix = doc.split("```javascript", maxsplit=1)[0]
     return f"{prefix}```javascript\n{code}\n```\n"
 
 
-def _render_writing_style(doc: str, code: str) -> str:
+def _render_writing_style(doc: str, code: str, doc_rel: str) -> str:
     header_marker = "4. Complete Production Source Code (Code.gs)"
-    parts = doc.split(header_marker)
+    if header_marker not in doc:
+        raise ValueError(f"{doc_rel}: missing section header '{header_marker}'")
+    parts = doc.split(header_marker, maxsplit=1)
     prefix = parts[0] + header_marker + "\n\n```javascript\n"
 
     tail_marker = "\uec02"
     if tail_marker in parts[1]:
-        note = parts[1].split(tail_marker)[1].strip()
+        note = parts[1].split(tail_marker, maxsplit=1)[1].strip()
         return f"{prefix}{code}\n```\n\n{note}\n"
     return f"{prefix}{code}\n```\n"
 
@@ -77,7 +85,7 @@ def sync_targets(
         code_path = root / code_rel
         code = code_path.read_text(encoding="utf-8").strip()
         doc = doc_path.read_text(encoding="utf-8")
-        expected = renderer(doc, code)
+        expected = renderer(doc, code, doc_rel)
 
         if doc != expected:
             if check:

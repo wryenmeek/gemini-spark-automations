@@ -1,6 +1,10 @@
+import os
+import sys
 from pathlib import Path
 
-from scripts.sync_docs_code import sync_targets
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "scripts")))
+
+import sync_docs_code
 
 
 def _setup_fixture(tmp_path: Path, in_sync: bool = True) -> Path:
@@ -41,18 +45,18 @@ def _setup_fixture(tmp_path: Path, in_sync: bool = True) -> Path:
 
 def test_sync_check_passes_when_in_sync(tmp_path: Path) -> None:
     root = _setup_fixture(tmp_path, in_sync=True)
-    assert sync_targets(root=root, check=True) == 0
+    assert sync_docs_code.sync_targets(root=root, check=True) == 0
 
 
 def test_sync_check_fails_when_drifted(tmp_path: Path) -> None:
     root = _setup_fixture(tmp_path, in_sync=False)
-    assert sync_targets(root=root, check=True) == 1
+    assert sync_docs_code.sync_targets(root=root, check=True) == 1
 
 
 def test_sync_check_scoped_by_files(tmp_path: Path) -> None:
     root = _setup_fixture(tmp_path, in_sync=False)
     assert (
-        sync_targets(
+        sync_docs_code.sync_targets(
             root=root,
             check=True,
             files=["projects/receipts-ingestion/Code.gs"],
@@ -60,10 +64,28 @@ def test_sync_check_scoped_by_files(tmp_path: Path) -> None:
         == 0
     )
     assert (
-        sync_targets(
+        sync_docs_code.sync_targets(
             root=root,
             check=True,
             files=["projects/drive-tagging/Code.gs"],
         )
         == 1
     )
+
+
+def test_sync_raises_clear_error_on_missing_marker(tmp_path: Path) -> None:
+    root = _setup_fixture(tmp_path, in_sync=True)
+    (root / "docs" / "Drive_Tagging_Automation_Code.gs.md").write_text(
+        "# Broken doc without code fence\n",
+        encoding="utf-8",
+    )
+    try:
+        sync_docs_code.sync_targets(
+            root=root,
+            check=True,
+            files=["docs/Drive_Tagging_Automation_Code.gs.md"],
+        )
+    except ValueError as err:
+        assert "Drive_Tagging_Automation_Code.gs.md" in str(err)
+    else:
+        raise AssertionError("Expected ValueError when code fence marker is missing")
