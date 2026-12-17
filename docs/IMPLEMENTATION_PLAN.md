@@ -75,7 +75,8 @@ All shared infrastructure resides in [`core/src/`](file:///Users/wryen/.gemini/a
 
 ### 3.2 Dynamic Gemini Model Fleet (`GeminiFleet.js`)
 - **Flash-First Prioritization:** Model ranking must prioritize fast, cost-effective Flash models (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-3.5-flash`) before escalating to heavy reasoning tiers (`gemini-2.5-pro`, `gemini-4-argon`).
-- **Dynamic Model Discovery:** Actively query `GET /v1beta/models`, filtering out non-generative or specialized endpoints (`tts`, `image`, `lyria`, `transcribe`, `computer-use`, `embed`).
+- **Dynamic Model Discovery:** Actively query `GET /v1beta/models`, keeping only `gemini-*` models that support `generateContent` and filtering out non-generative or single-modality endpoints (`tts`, `image`, `lyria`, `robotics`, `embed`/`embedding`, `audio`, `live`, `veo`, `decision`, `transcribe`, `computer-use`, `gemma`). Cached discovery lists are re-filtered on read; daily-quota bans still expire at Pacific midnight.
+- **Decisions API (`callDecisionsAPI`):** Classification questions go to `gemini-decision-1:decide` (0 output tokens) with header auth; failures return `{ ok: false, reason }` instead of throwing, and a daily-quota 429 bans the model until Pacific midnight. `writing-style-index` uses it for its Rule 1 pre-screen before full taxonomy extraction (disable with script property `RULE1_DECISIONS_PRESCREEN=off`).
 - **Canonical Model Ladder Export:** Expose the centralized 18-tier priority ladder via `DEFAULT_MODEL_LADDER` and `getDynamicModelLadder(apiKey, configLadder)` on both `GeminiFleet` and `SparkCore`, providing a single point of truth across all sister pipelines.
 - **Canonical Model Naming:** Automatically strip any leading `models/` prefix from requested model strings to ensure URLs never construct invalid paths like `models/models/...`.
 - **Quota Separation (RPM vs. RPD):**

@@ -491,10 +491,34 @@ function runScanBatch() {
         continue;
       }
 
+      // RULE 1 pre-screen via gemini-decision-1 (0 output tokens); null falls through to full extraction
+      const prescreen = prescreenRule1WithDecisions(textContent, fileName, config);
+      if (prescreen && prescreen.isAiGenerated) {
+        try {
+          tagAsAiGenerated(fileId, 'gemini_decision', []);
+        } catch (_tagErr) {}
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Gemini / GenAI Agent',
+          'AI-Generated / GenAI Artifact',
+          'Self & Operations',
+          'AI-Generated Document',
+          'Automated / GenAI Output',
+          'Functional & Objective',
+          'Excluded by gemini-decision-1 Rule 1 pre-screen (confidence ' + prescreen.confidence.toFixed(2) + ').',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        autoDiscoverExclusion(ss, parentId, rejectedRows);
+        continue;
+      }
+
       // Evaluate with Gemini 3.8 Flash (including Rule 1 GenAI artifact screening)
       try {
         geminiEvaluatedCount++;
         const classification = classifySampleWithGemini(textContent, fileName, config, budget);
+        if (prescreen && prescreen.hasAmbiguity) classification.hasAmbiguity = true;
 
         // RULE 1: GenAI & Automated Output Disambiguation
         if (classification.isAiGenerated) {
@@ -1495,6 +1519,57 @@ function classifySampleWithGemini(textContent, documentTitle, config, budget) {
     throw new Error('All Gemini models in dynamic ladder failed or exhausted quota');
   }
   return result;
+}
+
+/**
+ * Rule 1 pre-screen through the Gemini Decisions API (gemini-decision-1, 0 output tokens).
+ * Returns { isAiGenerated, hasAmbiguity, selected, confidence } or null when the pre-screen is
+ * off (script property RULE1_DECISIONS_PRESCREEN = 'off'), unavailable, or fails, in which
+ * case the caller runs the full classifySampleWithGemini path unchanged.
+ * Only a confident 'ai_generated' answer skips extraction; low-confidence AI or 'ambiguous'
+ * answers set hasAmbiguity so the sample still gets extracted but routes to Review_Queue.
+ */
+function prescreenRule1WithDecisions(textContent, documentTitle, config) {
+  if (typeof SparkCore === "undefined" || !SparkCore.callDecisionsAPI || !SparkCore.getChoiceDecision) return null;
+  const props = PropertiesService.getScriptProperties();
+  if (String(props.getProperty('RULE1_DECISIONS_PRESCREEN') || '').trim().toLowerCase() === 'off') return null;
+  const apiKey = props.getProperty('GEMINI_API_KEY');
+  if (!apiKey) return null;
+
+  const questions = {
+    rule1_authorship: {
+      choiceQuestion: {
+        options: [
+          { id: 'human_authored', description: "Prose written by Wryen Meek in Wryen's own first-person voice." },
+          { id: 'ai_generated', description: 'LLM/GenAI output, automated transcript, AI-drafted legal or regulatory filing or cross-reference table, templated strategy/remediation memo, or text referring to Wryen in the third person (e.g. Mr. Meek, Geoffrey Wryen Meek).' },
+          { id: 'ambiguous', description: 'Co-authored, boilerplate charter, AI-assisted, or human authorship uncertain.' }
+        ]
+      }
+    }
+  };
+  const contents = [{ parts: [{ text: 'Document Title: ' + documentTitle + '\n\nText Sample:\n' + textContent }] }];
+
+  try {
+    const res = SparkCore.callDecisionsAPI(contents, questions, apiKey);
+    const answer = res && res.ok ? SparkCore.getChoiceDecision(res.results, 'rule1_authorship') : null;
+    if (!answer) {
+      Logger.log('[RULE1_PRESCREEN] Skipped for "' + documentTitle + '" (' + (res && res.reason ? res.reason : 'NO_ANSWER') + '); using full extraction.');
+      return null;
+    }
+    const threshold = (config && config.CONFIDENCE_THRESHOLD) || DEFAULT_CONFIG.CONFIDENCE_THRESHOLD;
+    const isAi = answer.selectedOptionId === 'ai_generated';
+    const verdict = {
+      isAiGenerated: isAi && answer.confidence >= threshold,
+      hasAmbiguity: answer.selectedOptionId === 'ambiguous' || (isAi && answer.confidence < threshold),
+      selected: answer.selectedOptionId,
+      confidence: answer.confidence
+    };
+    Logger.log('[RULE1_PRESCREEN] "' + documentTitle + '" -> ' + verdict.selected + ' (' + verdict.confidence + ')');
+    return verdict;
+  } catch (err) {
+    Logger.log('[RULE1_PRESCREEN] Error for "' + documentTitle + '": ' + err.toString() + '; using full extraction.');
+    return null;
+  }
 }
 
 /**
