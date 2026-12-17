@@ -37,6 +37,14 @@ const DEFAULT_CONFIG = {
     'receipt', 'invoice', 'outline', 'draft_temp', 'expense', 'billing',
     'raw_transcript', 'cleaned_transcript', 'statblock', 'code.gs'
   ],
+  // Title prefixes for self-referential style artifacts and calendar auto-replies (never Wryen's prose samples)
+  EXCLUDED_TITLE_PREFIXES: [
+    'Writing Style Guide - Voice Card',
+    '2017–2026 Workspace Corpus Sample',
+    '2017-2026 Workspace Corpus Sample',
+    'Accepted:', 'Declined:', 'Tentative:', 'Updated invitation:', 'Canceled event:'
+  ],
+  CONTINUATION_DELAY_MS: 60 * 1000,
   SHEETS: {
     MASTER_INDEX: 'Master Index',
     REVIEW_QUEUE: 'Review_Queue',
@@ -86,7 +94,8 @@ function setupAllTriggers() {
     'syncApprovedReviewsFromQueue',
     'syncWeeklyReviewTasks',
     'runMonthlyTaxonomyClustering',
-    'dailyStyleIndexUpdate'
+    'dailyStyleIndexUpdate',
+    'continueBackfillScan'
   ];
 
   if (typeof SparkCore !== "undefined" && SparkCore.clearTriggers) {
@@ -224,9 +233,37 @@ function ensureAuxiliaryTabsExist(ss, config) {
 }
 
 /**
- * Main daily pipeline for searching and processing Drive files (with Rule 0 historical backfill).
+ * Main daily pipeline entry point. Holds the script lock so the daily trigger and a backfill
+ * continuation trigger never scan at the same time.
  */
 function scanAndIndexWritingSamples() {
+  const lock = (typeof LockService !== 'undefined') ? LockService.getScriptLock() : null;
+  if (lock && !lock.tryLock(1000)) {
+    Logger.log('[LOCKED] Another Writing Style Index scan is running; skipping this invocation.');
+    return;
+  }
+  try {
+    runScanBatch();
+  } finally {
+    if (lock) lock.releaseLock();
+  }
+}
+
+/**
+ * Handler for the one-shot continuation trigger installed by scheduleBackfillContinuation().
+ * Kept separate from scanAndIndexWritingSamples so clearing continuation triggers never removes the daily trigger.
+ */
+function continueBackfillScan() {
+  scanAndIndexWritingSamples();
+}
+
+/**
+ * One scan batch over Drive files (with Rule 0 historical backfill).
+ * The delta window only advances once the delta pass is exhausted, and the historical pass resumes from a
+ * PropertiesService cursor (BACKFILL_CONTINUATION_TOKEN). While work remains, a 1-minute continuation
+ * trigger is scheduled; a 429/quota failure halts the chain without advancing either cursor.
+ */
+function runScanBatch() {
   const ss = SpreadsheetApp.openById(DEFAULT_CONFIG.SPREADSHEET_ID);
   const config = loadSystemConfig(ss);
   const existingFileIds = getIndexedFileIds(ss, config);
@@ -260,6 +297,7 @@ function scanAndIndexWritingSamples() {
   const todayStr = Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyy-MM-dd');
   let geminiEvaluatedCount = 0;
   let scannedCount = 0;
+  let haltReason = null; // 'budget' | 'quota' | null
   const zeroTokenScanLimit = Math.max(50, config.BATCH_SIZE * 5);
 
   const budget = typeof SparkCore !== "undefined" && SparkCore.createExecutionBudget
@@ -270,6 +308,7 @@ function scanAndIndexWritingSamples() {
     while (files.hasNext() && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       if (budget && budget.isTimeExpiring()) {
         Logger.log('[BUDGET_EXPIRED] Execution runtime budget limit reached (' + (budget.getElapsedMs() / 1000).toFixed(1) + 's). Halting scan safely.');
+        haltReason = 'budget';
         break;
       }
       const file = files.next();
@@ -296,6 +335,24 @@ function scanAndIndexWritingSamples() {
           'Collaborator Document',
           'Neutral & Informational',
           'Owned by ' + ownerEmail + '; fails Rule 2 (requires Wryen authorship).',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        continue;
+      }
+
+      // Zero-Token Self-Referential Style Artifact & Calendar Auto-Reply Gatekeeper
+      if (isExcludedTitlePrefix(fileName, config.EXCLUDED_TITLE_PREFIXES)) {
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Wryen Meek / Automated System',
+          'Zero-Token Gatekeeper Filter',
+          'Self & Operations',
+          'Self-Referential Style Artifact / Calendar Auto-Reply',
+          'Structured Reference / Template',
+          'Functional & Objective',
+          'Excluded by title prefix (self-referential style guide, corpus sample, or calendar auto-reply).',
           fileUrl,
           'Excluded [FolderID:' + parentId + ']'
         ]);
@@ -462,6 +519,8 @@ function scanAndIndexWritingSamples() {
         if (isQuotaFailure) {
           handleScriptError(ss, config, 'Gemini API Quota Exhausted (Pipeline Paused)', classifyErr);
           Logger.log('Breaking out of file processing loop due to Gemini API quota exhaustion.');
+          // callGeminiAPI also gives up (with a quota-worded error) when the run's time budget expires
+          haltReason = (budget && budget.isTimeExpiring()) ? 'budget' : 'quota';
           break;
         } else {
           handleScriptError(ss, config, 'Classification failure: ' + fileName, classifyErr);
@@ -471,9 +530,13 @@ function scanAndIndexWritingSamples() {
   }
 
   try {
-    processFileIterator(DriveApp.searchFiles(deltaQuery));
-    if (geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
-      processFileIterator(DriveApp.searchFiles(historicalQuery));
+    const deltaFiles = DriveApp.searchFiles(deltaQuery);
+    processFileIterator(deltaFiles);
+    const deltaExhausted = !haltReason && !deltaFiles.hasNext();
+    let historicalFiles = null;
+    if (deltaExhausted && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
+      historicalFiles = openBackfillIterator(scriptProps, historicalQuery);
+      processFileIterator(historicalFiles);
     }
 
     if (rejectedRows.length > 0) {
@@ -486,13 +549,90 @@ function scanAndIndexWritingSamples() {
       appendRowsInBatch(ss.getSheetByName(config.SHEETS.REVIEW_QUEUE), queueRows);
     }
 
-    scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
+    // Cursors advance only after this batch's rows are written, and never past a quota failure.
+    if (deltaExhausted) {
+      scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
+    }
+    const backfillRemaining = historicalFiles && haltReason !== 'quota'
+      ? saveBackfillCursor(scriptProps, historicalFiles)
+      : false;
+    const madeProgress = rejectedRows.length + masterRows.length + queueRows.length > 0;
+    if (haltReason === 'quota') {
+      clearBackfillContinuationTriggers();
+      Logger.log('[HALT] Gemini quota exhausted; continuation chain stopped. Cursors kept for the next scheduled run.');
+    } else if ((!deltaExhausted || backfillRemaining) && madeProgress) {
+      scheduleBackfillContinuation(config.CONTINUATION_DELAY_MS || 60 * 1000);
+    } else {
+      clearBackfillContinuationTriggers();
+    }
     Logger.log(
       `Completed scanAndIndexWritingSamples. Scanned: ${scannedCount}, GeminiEvaluated: ${geminiEvaluatedCount}, Master: ${masterRows.length}, Queued: ${queueRows.length}, Rejected: ${rejectedRows.length}`
     );
   } catch (err) {
     handleScriptError(ss, config, 'Drive search pipeline failed', err);
   }
+}
+
+/**
+ * Opens the Rule 0 historical iterator, resuming from the saved DriveApp continuation token when present.
+ * A stale or invalid token is discarded and the search starts again from the beginning.
+ */
+function openBackfillIterator(scriptProps, historicalQuery) {
+  const token = scriptProps.getProperty('BACKFILL_CONTINUATION_TOKEN');
+  if (token) {
+    try {
+      return DriveApp.continueFileIterator(token);
+    } catch (e) {
+      Logger.log('[BACKFILL] Saved continuation token rejected (' + e.toString() + '); restarting historical scan.');
+      scriptProps.deleteProperty('BACKFILL_CONTINUATION_TOKEN');
+    }
+  }
+  return DriveApp.searchFiles(historicalQuery);
+}
+
+/**
+ * Persists the historical iterator position. Returns true while files remain. Once the corpus is
+ * exhausted the token is cleared (the next scheduled run walks it again from the start, skipping indexed
+ * files zero-token and retrying any that failed classification) and BACKFILL_LAST_COMPLETED is stamped.
+ */
+function saveBackfillCursor(scriptProps, files) {
+  if (files.hasNext()) {
+    scriptProps.setProperty('BACKFILL_CONTINUATION_TOKEN', files.getContinuationToken());
+    return true;
+  }
+  scriptProps.deleteProperty('BACKFILL_CONTINUATION_TOKEN');
+  scriptProps.setProperty('BACKFILL_LAST_COMPLETED', new Date().toISOString());
+  Logger.log('[BACKFILL] Historical corpus walk finished; cursor cleared.');
+  return false;
+}
+
+/**
+ * Replaces any pending continuation trigger with one that fires after delayMs (default 1 minute).
+ */
+function scheduleBackfillContinuation(delayMs) {
+  clearBackfillContinuationTriggers();
+  ScriptApp.newTrigger('continueBackfillScan').timeBased().after(delayMs || 60 * 1000).create();
+  Logger.log('[BACKFILL] Work remains; continuation scheduled in ' + Math.round((delayMs || 60 * 1000) / 1000) + 's.');
+}
+
+function clearBackfillContinuationTriggers() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'continueBackfillScan') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+}
+
+/**
+ * Zero-token check for self-referential style artifacts and calendar auto-replies by title prefix.
+ */
+function isExcludedTitlePrefix(title, prefixes) {
+  const normalized = String(title || '').trim().toLowerCase();
+  if (!normalized || !prefixes || prefixes.length === 0) return false;
+  return prefixes.some(p => {
+    const prefix = String(p || '').trim().toLowerCase();
+    return prefix && normalized.indexOf(prefix) === 0;
+  });
 }
 
 /**
@@ -762,17 +902,20 @@ function normalizeYearOrDateCell(val, fullDate) {
 }
 
 /**
- * Batch row appender.
+ * Batch row appender. Target cells are formatted as plain text ('@') before values are written so
+ * IDs, years ('2025'), and leading '=', '+', '-' never get coerced into numbers, dates, or formulas.
  * Delegates to SparkCore.SheetKit.batchAppendRows.
  */
 function appendRowsInBatch(sheet, rows) {
   if (typeof SparkCore !== "undefined" && SparkCore.batchAppendRows) {
-    return SparkCore.batchAppendRows(sheet, rows);
+    return SparkCore.batchAppendRows(sheet, rows, undefined, { numberFormat: '@' });
   }
   if (!sheet || rows.length === 0) return;
   const lastRow = sheet.getLastRow();
   const numCols = rows[0].length;
-  sheet.getRange(lastRow + 1, 1, rows.length, numCols).setValues(rows);
+  const range = sheet.getRange(lastRow + 1, 1, rows.length, numCols);
+  range.setNumberFormat('@');
+  range.setValues(rows);
 }
 
 /**
@@ -849,21 +992,17 @@ function isTitleExcluded(title, keywords) {
 }
 
 /**
- * Extracts raw prose from Google Docs, Slides, or plain text/markdown files up to character limit
+ * Extracts raw prose from Google Docs (all tabs), Slides (shapes, tables, speaker notes),
+ * or plain text/markdown files up to character limit
  */
 function extractFileText(file, maxLength) {
   try {
     const mime = file.getMimeType();
     let text = '';
     if (mime === MimeType.GOOGLE_DOCS || mime === 'application/vnd.google-apps.document') {
-      text = DocumentApp.openById(file.getId()).getBody().getText();
+      text = extractDocText(DocumentApp.openById(file.getId()));
     } else if (mime === MimeType.GOOGLE_SLIDES || mime === 'application/vnd.google-apps.presentation') {
-      const pres = SlidesApp.openById(file.getId());
-      pres.getSlides().forEach(slide => {
-        slide.getShapes().forEach(shape => {
-          if (shape.getText()) text += shape.getText().asString() + '\n';
-        });
-      });
+      text = extractSlidesText(SlidesApp.openById(file.getId()));
     } else {
       text = file.getBlob().getDataAsString();
     }
@@ -872,6 +1011,64 @@ function extractFileText(file, maxLength) {
     Logger.log('Error extracting text for ' + file.getName() + ': ' + err.toString());
     return '';
   }
+}
+
+/**
+ * Joins the body text of every document tab (child tabs included, depth-first).
+ * Falls back to getBody().getText() when the tabs API is unavailable or every tab is empty.
+ */
+function extractDocText(doc) {
+  if (typeof doc.getTabs === 'function') {
+    const tabBlocks = [];
+    const collectTabs = (tabs) => {
+      (tabs || []).forEach(tab => {
+        const docTab = tab.asDocumentTab();
+        if (docTab) {
+          const txt = docTab.getBody().getText().trim();
+          if (txt) tabBlocks.push(txt);
+        }
+        if (typeof tab.getChildTabs === 'function') collectTabs(tab.getChildTabs());
+      });
+    };
+    collectTabs(doc.getTabs());
+    if (tabBlocks.length > 0) return tabBlocks.join('\n\n');
+  }
+  return doc.getBody().getText();
+}
+
+/**
+ * Extracts per-slide text from shapes and table cells, plus speaker notes as `[Speaker Notes]: ...`.
+ */
+function extractSlidesText(pres) {
+  const blocks = [];
+  pres.getSlides().forEach((slide, idx) => {
+    const slideLines = [];
+    slide.getPageElements().forEach(el => {
+      const type = el.getPageElementType();
+      if (type === SlidesApp.PageElementType.SHAPE) {
+        const txt = el.asShape().getText().asString().trim();
+        if (txt) slideLines.push(txt);
+      } else if (type === SlidesApp.PageElementType.TABLE) {
+        const table = el.asTable();
+        for (let r = 0; r < table.getNumRows(); r++) {
+          const rowCells = [];
+          for (let c = 0; c < table.getNumColumns(); c++) {
+            const cellTxt = table.getCell(r, c).getText().asString().trim();
+            if (cellTxt) rowCells.push(cellTxt);
+          }
+          if (rowCells.length > 0) slideLines.push(rowCells.join(' | '));
+        }
+      }
+    });
+    const notesShape = slide.getNotesPage().getSpeakerNotesShape();
+    const notesTxt = notesShape ? notesShape.getText().asString().trim() : '';
+    if (slideLines.length > 0 || notesTxt) {
+      let block = '[Slide ' + (idx + 1) + ']\n' + slideLines.join('\n');
+      if (notesTxt) block += '\n[Speaker Notes]: ' + notesTxt;
+      blocks.push(block);
+    }
+  });
+  return blocks.join('\n\n');
 }
 
 /**

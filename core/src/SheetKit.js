@@ -195,10 +195,13 @@ var SheetKit = (function() {
    * @param {Sheet} sheet - SpreadsheetApp Sheet object
    * @param {Array<Array<*>>} rows - 2D array of rows
    * @param {number} chunkSize - Max rows per append call (default: 50)
+   * @param {Object} [options] - { numberFormat }: when set (e.g. '@' for plain text), each target range is
+   *   formatted before setValues so IDs, years, and leading '=', '+', '-' are not coerced by Sheets
    */
-  function batchAppendRows(sheet, rows, chunkSize) {
+  function batchAppendRows(sheet, rows, chunkSize, options) {
     if (!sheet || !Array.isArray(rows) || rows.length === 0) return 0;
     chunkSize = chunkSize || 50;
+    const numberFormat = options && typeof options.numberFormat === "string" ? options.numberFormat : null;
 
     const totalNewRows = rows.length;
     let currentRow = sheet.getLastRow() + 1;
@@ -229,7 +232,11 @@ var SheetKit = (function() {
       const sanitizedChunk = chunk.map(function(row) {
         return row.map(sanitizeCellValue);
       });
-      sheet.getRange(currentRow, 1, sanitizedChunk.length, numCols).setValues(sanitizedChunk);
+      const targetRange = sheet.getRange(currentRow, 1, sanitizedChunk.length, numCols);
+      if (numberFormat && typeof targetRange.setNumberFormat === "function") {
+        targetRange.setNumberFormat(numberFormat);
+      }
+      targetRange.setValues(sanitizedChunk);
       currentRow += sanitizedChunk.length;
       appendedCount += sanitizedChunk.length;
     }
