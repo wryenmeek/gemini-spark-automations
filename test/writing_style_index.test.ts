@@ -1278,6 +1278,32 @@ describe("Writing Style Index — Phase 2 three-way routing", () => {
     expect(sharedAi.getDescription()).toBe("");
   });
 
+  test("non-owned files caught by the free title/folder/description filters never reach the revision lookup", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const ss = seededSpreadsheet(readContract(boot.context));
+    const shared = { owner: "partner@example.com", text: words(200) };
+    const specs: FakeFileSpec[] = [
+      { id: "SHARED_PREFIX_00000000000000000000", name: "Accepted: Team sync", ...shared },
+      { id: "SHARED_KEYWORD_0000000000000000000", name: "Quarterly invoice", ...shared },
+      { id: "SHARED_TAGGED_00000000000000000000", name: "Tagged Doc", ...shared,
+        description: JSON.stringify({ schema_v: 1, author_type: "ai_generated", tagged_by: "gemini_auto" }) },
+      { id: "SHARED_PLAIN_000000000000000000000", name: "Shared Plain", ...shared },
+    ];
+    const driveCalls: string[] = [];
+    const Drive = driveFake(
+      { SHARED_PLAIN_000000000000000000000: { meta: { lastModifyingUser: OTHER }, revisions: [[OTHER]] } },
+      driveCalls
+    );
+    const loaded = loadWritingStyle({ ss, files: specs.map(makeFile), mocks: { Drive, UrlFetchApp: geminiFake({}) } });
+    loaded.context.scanAndIndexWritingSamples();
+
+    expect(dataRows(ss, "Rejected Files", 1).map((r) => r[0]).sort()).toEqual(
+      ["Accepted: Team sync", "Quarterly invoice", "Shared Plain", "Tagged Doc"].sort()
+    );
+    expect(driveCalls.some((c) => c.includes("SHARED_PREFIX") || c.includes("SHARED_KEYWORD") || c.includes("SHARED_TAGGED"))).toBe(false);
+    expect(driveCalls.some((c) => c.includes("SHARED_PLAIN"))).toBe(true);
+  });
+
   test("approving a co-authored queue row does not tag the other owner's file", () => {
     const { ss, contract, files } = runRouting();
     const queue = ss.sheet("Review_Queue");

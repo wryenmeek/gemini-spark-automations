@@ -325,29 +325,9 @@ function runScanBatch() {
       const ownerEmail = file.getOwner() ? file.getOwner().getEmail() : 'Unknown';
       const parentId = getPrimaryParentId(file);
 
-      // RULE 2: Human Authorship & Provenance Verification
-      // Non-owned files stay in the pipeline only when Drive shows Wryen revisions (then they route to Review_Queue).
+      // Ownership gates RULE 2 (below) and every description tag write.
       const isOwned = ownerEmail.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase();
       let authorship = null;
-      if (!isOwned) {
-        authorship = verifyAuthorship(file, config, false);
-        if (authorship.status === AUTHORSHIP.NOT_AUTHOR) {
-          rejectedRows.push([
-            fileName,
-            todayStr,
-            ownerEmail,
-            'Non-Wryen Author / Shared Document',
-            'External Collaborators',
-            'Third-Party Shared Material',
-            'Collaborator Document',
-            'Neutral & Informational',
-            'Owned by ' + ownerEmail + '; ' + authorship.evidence + '; fails Rule 2 (requires Wryen authorship).',
-            fileUrl,
-            'Excluded [FolderID:' + parentId + ']'
-          ]);
-          continue;
-        }
-      }
 
       // Zero-Token Self-Referential Style Artifact & Calendar Auto-Reply Gatekeeper
       if (isExcludedTitlePrefix(fileName, config.EXCLUDED_TITLE_PREFIXES)) {
@@ -401,6 +381,29 @@ function runScanBatch() {
           'Excluded [FolderID:' + parentId + ']'
         ]);
         continue;
+      }
+
+      // RULE 2: Human Authorship & Provenance Verification
+      // Non-owned files stay in the pipeline only when Drive shows Wryen revisions (then they route to Review_Queue).
+      // The revision check costs Drive API calls, so it runs after the free title/folder/description filters above.
+      if (!isOwned) {
+        authorship = verifyAuthorship(file, config, false);
+        if (authorship.status === AUTHORSHIP.NOT_AUTHOR) {
+          rejectedRows.push([
+            fileName,
+            todayStr,
+            ownerEmail,
+            'Non-Wryen Author / Shared Document',
+            'External Collaborators',
+            'Third-Party Shared Material',
+            'Collaborator Document',
+            'Neutral & Informational',
+            'Owned by ' + ownerEmail + '; ' + authorship.evidence + '; fails Rule 2 (requires Wryen authorship).',
+            fileUrl,
+            'Excluded [FolderID:' + parentId + ']'
+          ]);
+          continue;
+        }
       }
 
       const textContent = extractFileText(file, config.MAX_TEXT_LENGTH);
