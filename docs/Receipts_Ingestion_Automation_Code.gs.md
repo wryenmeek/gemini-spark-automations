@@ -232,11 +232,16 @@ function extractReceiptMetadata(msg) {
   let orderId = '';
   let description = subject;
 
-  // Extract amount using common receipt regex patterns
+  // Extract amount using common receipt regex patterns.
+  // Decimal amounts accept 1-2 places (e.g. "330.2"); explicit total labels also
+  // accept whole-dollar amounts (e.g. "TOTAL: $50") when the amount ends the line
+  // or clause, so "Total: 3 items" is not read as $3. The leading \b keeps
+  // "Subtotal" from matching as TOTAL.
   const amountMatch =
-    body.match(/\b(?:Total Paid|TOTAL|Total Charged|Amount Paid|Order Total|Grand Total|Payment Amount|You paid|Amount)[:\s]*\$?\s*([0-9,]+\.[0-9]{2})/i) ||
-    subject.match(/\$([0-9,]+\.[0-9]{2})/) ||
-    body.match(/\$([0-9,]+\.[0-9]{2})\s*(?:USD)?/i);
+    body.match(/\b(?:Total Paid|TOTAL|Total Charged|Amount Paid|Order Total|Grand Total|Payment Amount|You paid|Amount)[:\s]*\$?\s*([0-9,]+\.[0-9]{1,2})/i) ||
+    body.match(/\b(?:Total Paid|TOTAL|Amount Paid|Order Total)[:\s]*\$?\s*([0-9][0-9,]*)(?=[ \t]*(?:USD)?[ \t]*(?:$|[\r\n.,;)]))/i) ||
+    subject.match(/\$([0-9,]+\.[0-9]{1,2})/) ||
+    body.match(/\$([0-9,]+\.[0-9]{1,2})\s*(?:USD)?/i);
 
   if (amountMatch) {
     amount = parseFloat(amountMatch[1].replace(/,/g, ''));
