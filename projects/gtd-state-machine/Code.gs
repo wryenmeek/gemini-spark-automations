@@ -625,6 +625,22 @@ function loadExistingSubscriptionIndex_(sheet) {
 }
 
 /**
+ * Writes new Subscription_Audit rows starting at startRow, first expanding the sheet grid
+ * with insertRowsAfter() when the write would extend past getMaxRows(). Appends anchor on
+ * the last row with a sender email (not getLastRow()), so SheetKit.batchAppendRows is not used.
+ */
+function appendSubscriptionAuditRows_(sheet, startRow, rows) {
+  if (!rows || rows.length === 0) return 0;
+  var requiredLastRow = startRow + rows.length - 1;
+  var maxRows = sheet.getMaxRows();
+  if (requiredLastRow > maxRows) {
+    sheet.insertRowsAfter(maxRows, requiredLastRow - maxRows);
+  }
+  sheet.getRange(startRow, 1, rows.length, 14).setValues(rows);
+  return rows.length;
+}
+
+/**
  * Tier 1 zero-token weekly subscription audit scanner (Fridays ~3:00 PM EST).
  * Scans the past 7 days for List-Unsubscribe headers, cross-references Sender_Rules,
  * skips Keep/Unsubscribed/Filter Promoted senders, and upserts Pending rows into
@@ -793,7 +809,7 @@ function runWeeklySubscriptionAudit() {
     }
 
     if (newRows.length > 0) {
-      auditSheet.getRange(existing.nextAppendRow, 1, newRows.length, 14).setValues(newRows);
+      appendSubscriptionAuditRows_(auditSheet, existing.nextAppendRow, newRows);
     }
 
     var summary = {

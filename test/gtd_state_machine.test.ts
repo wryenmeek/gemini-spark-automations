@@ -317,154 +317,229 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
     expect(context.classifyListUnsubscribe("", "")).toBeNull();
   });
 
-  test("runWeeklySubscriptionAudit aggregates 7d subscriptions, skips Keep/Unsubscribed, updates Pending in place, and flags Sender_Rules matches", () => {
-    const proto = "https" + "://";
-    // Simulated Subscription_Audit sheet grid starting at row 7 (index 0 => row 7)
-    const sheetRows: any[][] = [
-      // Row 7: Keep sender (must be skipped)
-      [
-        "keep@newsletter.test",
-        "Keep Digest",
-        "Newsletter",
-        2,
-        0,
-        0,
-        "Old issue",
-        "URL",
-        "None",
-        "2026-12-01",
-        "2026-12-08",
-        "Keep",
-        "2026-12-08",
-        "Favorite newsletter",
-      ],
-      // Row 8: Existing Pending sender (must update in place, preserving First Seen and Notes)
-      [
-        "promo@store.test",
-        "Big Store",
-        "Promotions / Marketing",
-        1,
-        1,
-        1,
-        "Old Sale",
-        "URL",
-        "None",
-        "2026-12-05",
-        "2026-12-08",
-        "Pending",
-        "",
-        "Watch volume",
-      ],
-    ];
+});
 
-    const auditSheetMock = {
-      getLastRow: () => 6 + sheetRows.length,
-      getRange: (row: number, _col: number, numRows: number, _numCols: number) => ({
-        getValues: () => sheetRows.slice(row - 7, row - 7 + numRows),
+// ---------------------------------------------------------------------------
+// Subscription_Audit harness: an in-memory grid that behaves like an Apps Script
+// Sheet (rows start at 7, below the row-6 header) and throws when a range
+// extends past getMaxRows(), like the real service does.
+// ---------------------------------------------------------------------------
+const SUBSCRIPTION_FIRST_DATA_ROW = 7;
+const SUBSCRIPTION_COLS = 14;
+
+function makeAuditSheet(initialRows: any[][], initialMaxRows = 1000) {
+  const rows: any[][] = initialRows.map((r) => r.slice());
+  const stats = {
+    maxRows: initialMaxRows,
+    insertRowsAfterCalls: [] as Array<[number, number]>,
+    setValuesCalls: [] as Array<{ row: number; numRows: number }>,
+  };
+
+  const blankRow = () => new Array(SUBSCRIPTION_COLS).fill("");
+
+  const sheet = {
+    getLastRow: () => {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if ((rows[i] || []).some((c) => c !== "" && c !== null && c !== undefined)) {
+          return SUBSCRIPTION_FIRST_DATA_ROW + i;
+        }
+      }
+      return SUBSCRIPTION_FIRST_DATA_ROW - 1;
+    },
+    getMaxRows: () => stats.maxRows,
+    insertRowsAfter: (afterPosition: number, howMany: number) => {
+      stats.insertRowsAfterCalls.push([afterPosition, howMany]);
+      stats.maxRows += howMany;
+    },
+    getRange: (row: number, col: number, numRows: number, numCols: number) => {
+      if (row < 1 || numRows < 1 || row + numRows - 1 > stats.maxRows) {
+        throw new Error(
+          "Exception: The coordinates of the range are outside the dimensions of the sheet. (row " +
+            row + ", rows " + numRows + ", maxRows " + stats.maxRows + ")"
+        );
+      }
+      const readBlock = () => {
+        const out: any[][] = [];
+        for (let r = 0; r < numRows; r++) {
+          const src = rows[row - SUBSCRIPTION_FIRST_DATA_ROW + r] || blankRow();
+          out.push(src.slice(col - 1, col - 1 + numCols));
+        }
+        return out;
+      };
+      return {
+        getValues: () => readBlock(),
+        getFormulas: () => readBlock().map((r) => r.map(() => "")),
         setValues: (vals: any[][]) => {
-          for (let i = 0; i < vals.length; i++) {
-            sheetRows[row - 7 + i] = vals[i]!;
+          stats.setValuesCalls.push({ row, numRows: vals.length });
+          for (let r = 0; r < vals.length; r++) {
+            const idx = row - SUBSCRIPTION_FIRST_DATA_ROW + r;
+            while (rows.length <= idx) rows.push(blankRow());
+            const target = (rows[idx] = (rows[idx] || blankRow()).slice());
+            for (let c = 0; c < vals[r]!.length; c++) {
+              target[col - 1 + c] = vals[r]![c];
+            }
           }
         },
-      }),
-    };
+      };
+    },
+  };
 
-    const mockSS = {
-      getSheetByName: (name: string) => {
-        if (name === "System_Config") {
-          return {
-            getDataRange: () => ({
-              getValues: () => [["SYSTEM_STATE_MACHINE", "ACTIVE"]],
-            }),
-          };
-        }
-        if (name === "Sender_Rules") {
-          return {
-            getLastRow: () => 4,
-            getDataRange: () => ({
-              getValues: () => [
-                ["GTD Control Plane — Sender Rules"],
-                [],
-                ["Rule ID", "Rule Name", "Match Field", "Match Operator", "Match Pattern", "Target GTD State", "Assigned Priority", "Auto-Archive", "Apply Label", "Rule Status", "Execution Notes"],
-                ["RUL-001", "Nabu Casa Renewal Alerts", "Sender Email", "EQUALS", "support@nabucasa.com", "GTD/Scheduled", "Low", "TRUE", "TRUE", "Active", ""],
-              ],
-            }),
-          };
-        }
-        if (name === "Subscription_Audit") return auditSheetMock;
-        return null;
-      },
-    };
+  return { sheet, rows, stats };
+}
 
-    const makeMsg = (opts: {
-      from: string;
-      subject: string;
-      unread: boolean;
-      date: string;
-      unsub?: string;
-      unsubPost?: string;
-    }) => ({
-      getFrom: () => opts.from,
-      getSubject: () => opts.subject,
-      isUnread: () => opts.unread,
-      getDate: () => new Date(opts.date),
-      getHeader: (h: string) => {
-        if (h === "List-Unsubscribe") return opts.unsub || "";
-        if (h === "List-Unsubscribe-Post") return opts.unsubPost || "";
-        return "";
-      },
-    });
+function makeSubscriptionSS(auditSheet: any, opts: { systemState?: string } = {}) {
+  return {
+    getSheetByName: (name: string) => {
+      if (name === "System_Config") {
+        return {
+          getDataRange: () => ({
+            getValues: () => [["SYSTEM_STATE_MACHINE", opts.systemState || "ACTIVE"]],
+          }),
+        };
+      }
+      if (name === "Sender_Rules") {
+        return {
+          getLastRow: () => 4,
+          getDataRange: () => ({
+            getValues: () => [
+              ["GTD Control Plane — Sender Rules"],
+              [],
+              ["Rule ID", "Rule Name", "Match Field", "Match Operator", "Match Pattern", "Target GTD State", "Assigned Priority", "Auto-Archive", "Apply Label", "Rule Status", "Execution Notes"],
+              ["RUL-001", "Nabu Casa Renewal Alerts", "Sender Email", "EQUALS", "support@nabucasa.com", "GTD/Scheduled", "Low", "TRUE", "TRUE", "Active", ""],
+            ],
+          }),
+        };
+      }
+      if (name === "Subscription_Audit") return auditSheet;
+      return null;
+    },
+  };
+}
+
+function makeSubscriptionMsg(opts: {
+  from: string;
+  subject: string;
+  unread: boolean;
+  date: string;
+  unsub?: string;
+  unsubPost?: string;
+}) {
+  return {
+    getFrom: () => opts.from,
+    getSubject: () => opts.subject,
+    isUnread: () => opts.unread,
+    getDate: () => new Date(opts.date),
+    getHeader: (h: string) => {
+      if (h === "List-Unsubscribe") return opts.unsub || "";
+      if (h === "List-Unsubscribe-Post") return opts.unsubPost || "";
+      return "";
+    },
+  };
+}
+
+/** Builds a thread whose messages are exposed via GmailApp.getMessagesForThreads (batched). */
+function makeSubscriptionThread(messages: any[], labels: string[] = []) {
+  return {
+    _messages: messages,
+    getLabels: () => labels.map((name) => ({ getName: () => name })),
+    getMessages: () => messages,
+  };
+}
+
+function makeGmailMock(threadsByOffset: (offset: number) => any[]) {
+  const calls = { search: [] as Array<{ q: string; offset: number; max: number }>, getMessagesForThreads: 0 };
+  const gmail = {
+    search: (q: string, offset: number, max: number) => {
+      calls.search.push({ q, offset, max });
+      return threadsByOffset(offset);
+    },
+    getMessagesForThreads: (threads: any[]) => {
+      calls.getMessagesForThreads++;
+      return threads.map((t) => t._messages);
+    },
+  };
+  return { gmail, calls };
+}
+
+/** Builds a pending row in Subscription_Audit column order (A..N). */
+function auditRow(email: string, decision: string, overrides: Partial<Record<number, any>> = {}) {
+  const row: any[] = [
+    email,
+    email.split("@")[0],
+    "Newsletter",
+    1,
+    0,
+    0,
+    "Old subject",
+    "URL",
+    "None",
+    "2026-12-01",
+    "2026-12-08",
+    decision,
+    "",
+    "",
+  ];
+  for (const [k, v] of Object.entries(overrides)) row[Number(k)] = v;
+  return row;
+}
+
+describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
+  test("aggregates 7d subscriptions, skips Keep/Unsubscribed, updates Pending in place, and flags Sender_Rules matches", () => {
+    const proto = "https" + "://";
+    const audit = makeAuditSheet([
+      // Row 7: Keep sender (must be skipped)
+      ["keep@newsletter.test", "Keep Digest", "Newsletter", 2, 0, 0, "Old issue", "URL", "None", "2026-12-01", "2026-12-08", "Keep", "2026-12-08", "Favorite newsletter"],
+      // Row 8: Existing Pending sender (must update in place, preserving First Seen and Notes)
+      ["promo@store.test", "Big Store", "Promotions / Marketing", 1, 1, 1, "Old Sale", "URL", "None", "2026-12-05", "2026-12-08", "Pending", "", "Watch volume"],
+    ]);
+    const sheetRows = audit.rows;
 
     const threads = [
-      {
-        getLabels: () => [],
-        getMessages: () => [
-          makeMsg({
-            from: "Keep Digest <keep@newsletter.test>",
-            subject: "New issue",
-            unread: false,
-            date: "2026-12-14T10:00:00Z",
-            unsub: "<" + proto + "localhost/keep-unsub>",
-          }),
-          makeMsg({
-            from: "Big Store <promo@store.test>",
-            subject: "50% off today",
-            unread: true,
-            date: "2026-12-14T12:00:00Z",
-            unsub: "<" + proto + "localhost/store-unsub>",
-            unsubPost: "List-Unsubscribe=One-Click",
-          }),
-          makeMsg({
-            from: "Big Store <promo@store.test>",
-            subject: "Flash sale reminder",
-            unread: false,
-            date: "2026-12-15T09:00:00Z",
-            unsub: "<" + proto + "localhost/store-unsub>",
-            unsubPost: "List-Unsubscribe=One-Click",
-          }),
-          makeMsg({
-            from: "Nabu Casa <support@nabucasa.com>",
-            subject: "Monthly update",
-            unread: true,
-            date: "2026-12-15T11:00:00Z",
-            unsub: "<" + proto + "localhost/nabucasa-unsub>",
-          }),
-          // Non-subscription personal email (no List-Unsubscribe header)
-          makeMsg({
-            from: "Friend <friend@personal.test>",
-            subject: "Lunch?",
-            unread: true,
-            date: "2026-12-15T12:00:00Z",
-          }),
-        ],
-      },
+      makeSubscriptionThread([
+        makeSubscriptionMsg({
+          from: "Keep Digest <keep@newsletter.test>",
+          subject: "New issue",
+          unread: false,
+          date: "2026-12-14T10:00:00Z",
+          unsub: "<" + proto + "localhost/keep-unsub>",
+        }),
+        makeSubscriptionMsg({
+          from: "Big Store <promo@store.test>",
+          subject: "50% off today",
+          unread: true,
+          date: "2026-12-14T12:00:00Z",
+          unsub: "<" + proto + "localhost/store-unsub>",
+          unsubPost: "List-Unsubscribe=One-Click",
+        }),
+        makeSubscriptionMsg({
+          from: "Big Store <promo@store.test>",
+          subject: "Flash sale reminder",
+          unread: false,
+          date: "2026-12-15T09:00:00Z",
+          unsub: "<" + proto + "localhost/store-unsub>",
+          unsubPost: "List-Unsubscribe=One-Click",
+        }),
+        makeSubscriptionMsg({
+          from: "Nabu Casa <support@nabucasa.com>",
+          subject: "Monthly update",
+          unread: true,
+          date: "2026-12-15T11:00:00Z",
+          unsub: "<" + proto + "localhost/nabucasa-unsub>",
+        }),
+        // Non-subscription personal email (no List-Unsubscribe header)
+        makeSubscriptionMsg({
+          from: "Friend <friend@personal.test>",
+          subject: "Lunch?",
+          unread: true,
+          date: "2026-12-15T12:00:00Z",
+        }),
+      ]),
     ];
 
+    const { gmail } = makeGmailMock((offset) => (offset === 0 ? threads : []));
     const { context } = loadGtdContext({
-      SpreadsheetApp: { openById: () => mockSS },
-      GmailApp: {
-        search: (_q: string, offset: number) => (offset === 0 ? threads : []),
-      },
+      SpreadsheetApp: { openById: () => makeSubscriptionSS(audit.sheet) },
+      GmailApp: gmail,
     });
 
     const res = context.runWeeklySubscriptionAudit();
@@ -493,5 +568,71 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
     expect(sheetRows[2]![0]).toBe("support@nabucasa.com");
     expect(sheetRows[2]![8]).toBe("RUL-001 (Nabu Casa Renewal Alerts)");
     expect(sheetRows[2]![11]).toBe("Pending");
+  });
+
+  test("expands the Subscription_Audit grid with insertRowsAfter before appending past getMaxRows() (#15, #17)", () => {
+    const proto = "https" + "://";
+    // Header at row 6 + two data rows => grid is exactly full at maxRows = 8.
+    const audit = makeAuditSheet(
+      [auditRow("keep@newsletter.test", "Keep"), auditRow("gone@list.test", "Unsubscribed")],
+      8
+    );
+
+    const newSenders = ["a@one.test", "b@two.test", "c@three.test"];
+    const threads = [
+      makeSubscriptionThread(
+        newSenders.map((email, i) =>
+          makeSubscriptionMsg({
+            from: "Sender " + i + " <" + email + ">",
+            subject: "Issue " + i,
+            unread: i % 2 === 0,
+            date: "2026-12-1" + (i + 1) + "T10:00:00Z",
+            unsub: "<" + proto + "localhost/unsub-" + i + ">",
+          })
+        )
+      ),
+    ];
+
+    const { gmail } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+    const { context } = loadGtdContext({
+      SpreadsheetApp: { openById: () => makeSubscriptionSS(audit.sheet) },
+      GmailApp: gmail,
+    });
+
+    const res = context.runWeeklySubscriptionAudit();
+    expect(res.status).toBe("SUCCESS");
+    expect(res.inserted).toBe(3);
+
+    // Rows 9..11 needed; grid had 8 => insert 3 rows after row 8 before writing.
+    expect(audit.stats.insertRowsAfterCalls).toEqual([[8, 3]]);
+    expect(audit.stats.maxRows).toBe(11);
+    expect(audit.rows.slice(2).map((r) => r[0])).toEqual(newSenders);
+    expect(audit.rows.slice(2).every((r) => r[11] === "Pending")).toBe(true);
+  });
+
+  test("does not insert rows when the Subscription_Audit grid already has capacity", () => {
+    const proto = "https" + "://";
+    const audit = makeAuditSheet([], 50);
+    const threads = [
+      makeSubscriptionThread([
+        makeSubscriptionMsg({
+          from: "Digest <digest@news.test>",
+          subject: "Weekly digest",
+          unread: true,
+          date: "2026-12-14T10:00:00Z",
+          unsub: "<" + proto + "localhost/unsub>",
+        }),
+      ]),
+    ];
+    const { gmail } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+    const { context } = loadGtdContext({
+      SpreadsheetApp: { openById: () => makeSubscriptionSS(audit.sheet) },
+      GmailApp: gmail,
+    });
+
+    const res = context.runWeeklySubscriptionAudit();
+    expect(res.inserted).toBe(1);
+    expect(audit.stats.insertRowsAfterCalls).toEqual([]);
+    expect(audit.rows[0]![0]).toBe("digest@news.test");
   });
 });
