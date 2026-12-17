@@ -1091,3 +1091,203 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     expect(live(triggers).map((t) => t.handler)).not.toContain("continueBackfillScan");
   });
 });
+
+// ---------------------------------------------------------------------------
+// #10 Phase 2: revision-based co-authorship verification & 3-way routing
+// ---------------------------------------------------------------------------
+
+const ME = { me: true, emailAddress: OWNER, displayName: "Wryen Meek" };
+const OTHER = { me: false, emailAddress: "teammate@example.com", displayName: "Teammate" };
+
+interface DriveFileFixture {
+  meta?: Record<string, any> | Error;
+  revisions?: any[][] | Error; // pages of revisions
+}
+
+/** Drive v3 Advanced Service fake keyed by file ID; records every call. */
+function driveFake(fixtures: Record<string, DriveFileFixture>, calls: string[] = []) {
+  return {
+    Files: {
+      get: (id: string, opts: any) => {
+        calls.push(`Files.get:${id}`);
+        expect(opts.fields).toContain("modifiedByMeTime");
+        const f = fixtures[id]?.meta;
+        if (f instanceof Error) throw f;
+        return { id, ...(f || {}) };
+      },
+    },
+    Revisions: {
+      list: (id: string, opts: any) => {
+        const page = opts.pageToken ? Number(opts.pageToken) : 0;
+        calls.push(`Revisions.list:${id}:${page}`);
+        const pages = fixtures[id]?.revisions;
+        if (pages instanceof Error) throw pages;
+        const list = pages || [[]];
+        return {
+          revisions: (list[page] || []).map((u, i) => ({ id: `${page}-${i}`, lastModifyingUser: u })),
+          nextPageToken: page + 1 < list.length ? String(page + 1) : undefined,
+        };
+      },
+    },
+  };
+}
+
+describe("Writing Style Index — Phase 2 verifyAuthorship", () => {
+  function verify(fixture: DriveFileFixture, isOwned: boolean, opts: { editors?: number; drive?: boolean } = {}) {
+    const calls: string[] = [];
+    const mocks = opts.drive === false ? {} : { Drive: driveFake({ F: fixture }, calls) };
+    const { context } = loadWritingStyle({ mocks });
+    const config = vm.runInContext("DEFAULT_CONFIG", context);
+    const file = makeFile({ id: "F", name: "f", editors: opts.editors });
+    const res = JSON.parse(JSON.stringify(context.verifyAuthorship(file, config, isOwned)));
+    return { ...res, calls };
+  }
+
+  test("non-owned: modifiedByMeTime is enough and skips the revision call", () => {
+    const r = verify({ meta: { modifiedByMeTime: "2025-05-01T00:00:00Z", lastModifyingUser: OTHER } }, false);
+    expect(r.status).toBe("CO_AUTHORED");
+    expect(r.calls).toEqual(["Files.get:F"]);
+  });
+
+  test("non-owned: lastModifyingUser = Wryen counts as a Wryen revision", () => {
+    const r = verify({ meta: { lastModifyingUser: { me: false, emailAddress: "WryenMeek@gmail.com" } } }, false);
+    expect(r.status).toBe("CO_AUTHORED");
+    expect(r.calls).toEqual(["Files.get:F"]);
+  });
+
+  test("non-owned: a Wryen revision on a later page (display-name fallback) is found", () => {
+    const r = verify({ meta: { lastModifyingUser: OTHER }, revisions: [[OTHER, OTHER], [{ me: false, displayName: "Wryen Meek" }]] }, false);
+    expect(r.status).toBe("CO_AUTHORED");
+    expect(r.calls).toEqual(["Files.get:F", "Revisions.list:F:0", "Revisions.list:F:1"]);
+  });
+
+  test("non-owned: zero Wryen revisions is NOT_AUTHOR", () => {
+    const r = verify({ meta: { lastModifyingUser: OTHER }, revisions: [[OTHER, null]] }, false);
+    expect(r.status).toBe("NOT_AUTHOR");
+    expect(r.evidence).toBe("no Wryen revisions in 2 revision(s)");
+  });
+
+  test("non-owned: unavailable revision history falls back to NOT_AUTHOR (legacy Rule 2)", () => {
+    const denied = verify({ meta: new Error("403 insufficientFilePermissions"), revisions: new Error("403 insufficientFilePermissions") }, false);
+    expect(denied.status).toBe("NOT_AUTHOR");
+    expect(denied.evidence).toBe("revision history unavailable");
+    const noService = verify({}, false, { drive: false });
+    expect(noService.status).toBe("NOT_AUTHOR");
+  });
+
+  test("owned: every revision by Wryen is SOLE_AUTHOR even when the file has editors", () => {
+    const r = verify({ meta: { lastModifyingUser: ME }, revisions: [[ME, { me: true }]] }, true, { editors: 3 });
+    expect(r.status).toBe("SOLE_AUTHOR");
+  });
+
+  test("owned: another user's revision, or an unattributed one, is CO_AUTHORED", () => {
+    expect(verify({ meta: { lastModifyingUser: ME }, revisions: [[ME], [OTHER]] }, true).status).toBe("CO_AUTHORED");
+    expect(verify({ meta: { lastModifyingUser: ME }, revisions: [[ME, null]] }, true).status).toBe("CO_AUTHORED");
+  });
+
+  test("owned: lastModifyingUser = someone else short-circuits before listing revisions", () => {
+    const r = verify({ meta: { lastModifyingUser: OTHER } }, true);
+    expect(r.status).toBe("CO_AUTHORED");
+    expect(r.calls).toEqual(["Files.get:F"]);
+  });
+
+  test("owned: unavailable revision history falls back to the legacy editors check", () => {
+    const err = { meta: new Error("boom"), revisions: new Error("boom") };
+    expect(verify(err, true, { editors: 0 }).status).toBe("SOLE_AUTHOR");
+    const shared = verify(err, true, { editors: 2 });
+    expect(shared.status).toBe("CO_AUTHORED");
+    expect(shared.evidence).toBe("revision history unavailable; 2 editor(s)");
+    expect(verify({}, true, { drive: false, editors: 0 }).status).toBe("SOLE_AUTHOR");
+  });
+});
+
+describe("Writing Style Index — Phase 2 three-way routing", () => {
+  function runRouting() {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const specs: FakeFileSpec[] = [
+      { id: "OWNED_SOLE_0000000000000000000000", name: "Owned Sole", editors: 2, text: words(200) },
+      { id: "OWNED_COEDIT_000000000000000000000", name: "Owned Coedited", text: words(200) },
+      { id: "SHARED_WRYEN_000000000000000000000", name: "Shared With Wryen", owner: "partner@example.com", text: words(200) },
+      { id: "SHARED_NONE_0000000000000000000000", name: "Shared Untouched", owner: "partner@example.com", text: words(200) },
+      { id: "SHARED_AI_00000000000000000000000", name: "Shared AI Doc", owner: "partner@example.com", text: words(200),
+        description: "" },
+      { id: "OWNED_LOWCONF_00000000000000000000", name: "Owned Low Confidence", text: words(200) },
+    ];
+    const driveCalls: string[] = [];
+    const Drive = driveFake(
+      {
+        OWNED_SOLE_0000000000000000000000: { meta: { lastModifyingUser: ME }, revisions: [[ME, ME]] },
+        OWNED_COEDIT_000000000000000000000: { meta: { lastModifyingUser: ME }, revisions: [[ME, OTHER]] },
+        SHARED_WRYEN_000000000000000000000: { meta: { lastModifyingUser: OTHER }, revisions: [[OTHER, ME]] },
+        SHARED_NONE_0000000000000000000000: { meta: { lastModifyingUser: OTHER }, revisions: [[OTHER]] },
+        SHARED_AI_00000000000000000000000: { meta: { modifiedByMeTime: "2025-01-01T00:00:00Z" } },
+      },
+      driveCalls
+    );
+    const files = specs.map(makeFile);
+    const calls: string[] = [];
+    const loaded = loadWritingStyle({
+      ss,
+      files,
+      mocks: {
+        Drive,
+        UrlFetchApp: geminiFake(
+          {
+            "Shared AI Doc": classification({ isAiGenerated: true }),
+            "Owned Low Confidence": classification({ confidenceScore: 0.4 }),
+          },
+          calls
+        ),
+      },
+    });
+    loaded.context.scanAndIndexWritingSamples();
+    return { ss, contract, calls, driveCalls, files };
+  }
+
+  test("owned+sole auto-indexes, co-authored goes to Review_Queue, non-owned without Wryen revisions is rejected", () => {
+    const { ss, contract, calls } = runRouting();
+    expect(dataRows(ss, "Master Index", 2).map((r) => r[0])).toEqual(["Owned Sole"]);
+    expect(dataRows(ss, "Review_Queue", 1).map((r) => r[0]).sort()).toEqual(
+      ["Owned Coedited", "Owned Low Confidence", "Shared With Wryen"].sort()
+    );
+    const rejected = dataRows(ss, "Rejected Files", 1);
+    const untouched = rejected.find((r) => r[0] === "Shared Untouched")!;
+    expect(untouched.length).toBe(contract.REJECTED_LOG!.length);
+    expect(untouched[col(contract, "REJECTED_LOG", "Rejection Category") - 1]).toBe("Non-Wryen Author / Shared Document");
+    expect(untouched[col(contract, "REJECTED_LOG", "Detailed Rejection Reason") - 1]).toContain("no Wryen revisions");
+    expect(calls).not.toContain("Shared Untouched"); // rejected zero-token, before Gemini
+    expect(calls).toContain("Shared With Wryen");
+  });
+
+  test("Evals_Log marks co-authored queue entries and owned low-confidence files skip the revision lookup", () => {
+    const { ss, driveCalls } = runRouting();
+    const actions = Object.fromEntries(dataRows(ss, "Evals_Log", 1).map((r) => [r[1], r[5]]));
+    expect(actions["Owned Sole"]).toBe("AUTO_INDEXED");
+    expect(actions["Owned Coedited"]).toBe("QUEUED_CO_AUTHORED");
+    expect(actions["Shared With Wryen"]).toBe("QUEUED_CO_AUTHORED");
+    expect(actions["Owned Low Confidence"]).toBe("QUEUED_FOR_REVIEW");
+    expect(driveCalls.some((c) => c.includes("OWNED_LOWCONF"))).toBe(false);
+  });
+
+  test("AI-flagged co-authored files are rejected without writing metadata onto someone else's file", () => {
+    const { ss, files } = runRouting();
+    expect(dataRows(ss, "Rejected Files", 1).some((r) => r[0] === "Shared AI Doc")).toBe(true);
+    const sharedAi = files.find((f) => f.getId() === "SHARED_AI_00000000000000000000000")!;
+    expect(sharedAi.getDescription()).toBe("");
+  });
+
+  test("approving a co-authored queue row does not tag the other owner's file", () => {
+    const { ss, contract, files } = runRouting();
+    const queue = ss.sheet("Review_Queue");
+    const statusIdx = col(contract, "REVIEW_QUEUE", "Review Status") - 1;
+    for (const r of queue.rows.slice(1)) r[statusIdx] = "APPROVED";
+    const loaded = loadWritingStyle({ ss, files });
+    loaded.context.syncApprovedReviewsFromQueue();
+    expect(dataRows(ss, "Master Index", 2).length).toBe(4);
+    const desc = (id: string) => files.find((f) => f.getId() === id)!.getDescription();
+    expect(desc("SHARED_WRYEN_000000000000000000000")).toBe("");
+    expect(JSON.parse(desc("OWNED_COEDIT_000000000000000000000")).author_type).toBe("human");
+  });
+});
