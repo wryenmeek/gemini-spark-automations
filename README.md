@@ -123,3 +123,7 @@ python3 -m pytest tests/
 # Deploy all projects and shared library via clasp
 ./deploy.sh
 ```
+
+### Continuous deployment
+
+After **CI Pipeline** passes on a push to `main`, `.github/workflows/deploy-gas.yml` runs `clasp push --force` for the commit CI tested: `core/` (SparkCore) first when it changed, then each changed `projects/<name>/`. It can also be started by hand (**Actions → Deploy Apps Script → Run workflow**) for all targets, SparkCore only, or one project. It needs the `CLASPRC_JSON` repository secret; setup and the token rotation steps are in [`docs/GAS_Continuous_Deployment.md`](docs/GAS_Continuous_Deployment.md).
