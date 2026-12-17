@@ -234,6 +234,39 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
     expect(elRes.paymentMethod).toBe("Card ending in 5763");
   });
 
+  test("extractReceiptMetadata accepts 1-decimal and whole-dollar totals without matching Subtotal as TOTAL", () => {
+    const { context } = loadGasContext("receipts-ingestion");
+    const parse = (body: string, subject = "Your receipt") =>
+      context.extractReceiptMetadata({
+        getFrom: () => "Example Shop <receipts@example.com>",
+        getSubject: () => subject,
+        getPlainBody: () => body,
+        getDate: () => new Date("2026-12-15T12:00:00Z"),
+      }).amount;
+
+    // 1-decimal amounts on a label, a bare $ amount, and the subject line
+    expect(parse("Order #A1\nTotal Paid: 330.2 USD")).toBe(330.2);
+    expect(parse("Thanks for your order\nCharged $330.2 USD")).toBe(330.2);
+    expect(parse("Thanks for your order", "Receipt for $12.5")).toBe(12.5);
+
+    // Whole-dollar amounts on explicit total labels, with and without thousands separators
+    expect(parse("Order #A2\nTOTAL: $50")).toBe(50);
+    expect(parse("Order Total: 1,250 USD\nThanks!")).toBe(1250);
+    expect(parse("Amount Paid: $75.")).toBe(75);
+
+    // Two-decimal amounts with thousands separators still parse as before
+    expect(parse("Grand Total: $1,234.56")).toBe(1234.56);
+
+    // Subtotal must not be read as TOTAL (\b boundary), for decimal and whole-dollar amounts
+    expect(parse("Subtotal: $40.5\nTax: $2.4\nTOTAL: $42.9")).toBe(42.9);
+    expect(parse("Subtotal: $40\nTOTAL: $50")).toBe(50);
+    expect(parse("Subtotal: $40")).toBe(0);
+
+    // Whole-dollar fallback does not read item counts or dates as amounts
+    expect(parse("Total: 3 items\nCharged $45.99")).toBe(45.99);
+    expect(parse("Amount Paid 2026-12-14\nCharged $19.99")).toBe(19.99);
+  });
+
   test("archiveReceiptInDrive stamps Schema v1 metadata on both PDF attachments and native Google Docs (INC-002)", () => {
     const descriptions: Record<string, string> = {};
     const makeMockFile = (id: string, name: string) => ({
