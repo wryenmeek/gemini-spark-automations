@@ -12,9 +12,7 @@
   },
   "devDependencies": {
     "@google/clasp": "^3.4.1",
-    "@types/bun": "latest"
-  },
-  "peerDependencies": {
+    "@types/bun": "latest",
     "typescript": "^7"
   }
 }
