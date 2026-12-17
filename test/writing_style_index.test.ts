@@ -1072,6 +1072,42 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     expect(live(triggers)).toEqual([]);
   });
 
+  test("a file that keeps failing classification (non-quota) is rejected after MAX_CLASSIFICATION_ATTEMPTS so the delta cursor advances", () => {
+    const { ss, triggers } = setup();
+    const delta = essays("DELTA", 12);
+    const failing: Record<string, any> = {};
+    for (let i = 0; i < 12; i++) failing[`DELTA Essay ${i}`] = { status: 500, body: "Internal error" };
+    const start = "2026-12-01T00:00:00.000Z";
+
+    let props: Record<string, string> = { LAST_RUN_TIMESTAMP: start };
+    // Runs 1-2: the first batch fails every time; nothing is written and the window holds.
+    for (let run = 1; run <= 2; run++) {
+      const r = loadWritingStyle({ ss, files: delta, triggers, props: { ...props }, mocks: { UrlFetchApp: geminiFake(failing) } });
+      r.context.scanAndIndexWritingSamples();
+      props = { ...r.props };
+      expect(props.LAST_RUN_TIMESTAMP).toBe(start);
+      expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
+      expect(Object.values(JSON.parse(props.CLASSIFICATION_FAILURES!))).toEqual(new Array(10).fill(run));
+    }
+
+    // Run 3: the third failure rejects those ten files, which is progress, so a continuation is scheduled.
+    const run3 = loadWritingStyle({ ss, files: delta, triggers, props: { ...props }, mocks: { UrlFetchApp: geminiFake(failing) } });
+    run3.context.scanAndIndexWritingSamples();
+    props = { ...run3.props };
+    const rejected = dataRows(ss, "Rejected Files", 1);
+    expect(rejected.length).toBe(10);
+    expect(String(rejected[0]![8])).toContain("classification failed 3 times");
+    expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+    expect(props.LAST_RUN_TIMESTAMP).toBe(start);
+    expect(live(triggers).map((t) => t.handler)).toEqual(["continueBackfillScan"]);
+
+    // Continuation: the rejected files are skipped zero-token, the delta pass finishes, and the window advances.
+    const run4 = loadWritingStyle({ ss, files: delta, triggers, props: { ...props }, mocks: { UrlFetchApp: geminiFake(failing) } });
+    run4.context.continueBackfillScan();
+    expect(run4.props.LAST_RUN_TIMESTAMP).not.toBe(start);
+    expect(Object.keys(JSON.parse(run4.props.CLASSIFICATION_FAILURES!)).length).toBe(2);
+  });
+
   test("scanAndIndexWritingSamples skips when another scan holds the script lock", () => {
     const { ss } = setup();
     const { context, logs, searchQueries } = loadWritingStyle({
