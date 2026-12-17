@@ -276,6 +276,104 @@ var Harness = (function() {
   }
 
   /**
+   * Upserts an alert Google Task keyed by provenance marker `[Spark-Alert: <alertKey>]`.
+   * If an uncompleted task with the same marker already exists, updates its notes and timestamp
+   * in place instead of creating a duplicate task.
+   *
+   * With options.updateOnly, only an existing open task is updated: when none is found (or the
+   * Tasks API is unavailable) nothing is created and no fallback email is sent. Callers use this
+   * to keep refreshing an open alert after their own daily alert guard has already fired.
+   *
+   * @param {string} alertKey - Stable alert identifier (e.g. 'QUOTA_EXHAUSTED')
+   * @param {string} title - Task title
+   * @param {string} [notes] - Detailed alert notes
+   * @param {Object} [options] - { taskListId, dueDays, dueIsoString, fallbackEmail, updateOnly }
+   * @returns {Object|null} Created or updated task resource, or null on fallback / no-op
+   */
+  function upsertAlertTask(alertKey, title, notes, options) {
+    options = options || {};
+    const taskListId = options.taskListId || "@default";
+    const cleanKey = String(alertKey || "GENERAL").trim();
+    const marker = "[Spark-Alert: " + cleanKey + "]";
+    const timestamp = new Date().toISOString();
+    const rawNotes = String(notes || "").trim();
+    const baseNotes = rawNotes.indexOf(marker) !== -1
+      ? rawNotes
+      : (rawNotes ? marker + "\n" + rawNotes : marker);
+    const stampedNotes = baseNotes + "\n\nLast updated: " + timestamp;
+
+    try {
+      if (typeof Tasks !== "undefined" && Tasks.Tasks && typeof Tasks.Tasks.list === "function") {
+        let existing = null;
+        let pageToken = null;
+        let pageCount = 0;
+        const maxPages = 10;
+
+        while (pageCount < maxPages && !existing) {
+          const listParams = { showCompleted: false, maxResults: 100 };
+          if (pageToken) listParams.pageToken = pageToken;
+          const listed = Tasks.Tasks.list(taskListId, listParams);
+          const items = (listed && Array.isArray(listed.items)) ? listed.items : [];
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item && item.status !== "completed" && String(item.notes || "").indexOf(marker) !== -1) {
+              existing = item;
+              break;
+            }
+          }
+          pageCount++;
+          pageToken = (listed && listed.nextPageToken) ? listed.nextPageToken : null;
+          if (!pageToken) break;
+        }
+
+        if (existing && existing.id) {
+          const patchPayload = {
+            title: title || existing.title || "System Alert",
+            notes: stampedNotes
+          };
+          if (options.dueIsoString) {
+            patchPayload.due = options.dueIsoString;
+          } else if (typeof options.dueDays === "number") {
+            const d = new Date();
+            d.setDate(d.getDate() + options.dueDays);
+            patchPayload.due = d.toISOString();
+          }
+
+          let updated = null;
+          if (typeof Tasks.Tasks.patch === "function") {
+            updated = Tasks.Tasks.patch(patchPayload, taskListId, existing.id);
+          } else if (typeof Tasks.Tasks.update === "function") {
+            const merged = Object.assign({}, existing, patchPayload);
+            updated = Tasks.Tasks.update(merged, taskListId, existing.id);
+          } else {
+            existing.title = patchPayload.title;
+            existing.notes = patchPayload.notes;
+            updated = existing;
+          }
+
+          if (typeof Logger !== "undefined") {
+            Logger.log("[SUCCESS] Updated existing Google Task alert " + marker + ": " + patchPayload.title);
+          }
+          return updated || Object.assign({}, existing, patchPayload);
+        }
+      }
+    } catch (err) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[WARN] Google Tasks upsert check failed for " + marker + ": " + err.toString());
+      }
+    }
+
+    if (options.updateOnly) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[INFO] No open Google Task alert to update for " + marker + "; updateOnly set, nothing created.");
+      }
+      return null;
+    }
+
+    return createTaskAlert(title, stampedNotes, options);
+  }
+
+  /**
    * Sends an email digest via GmailApp or MailApp with robust error handling.
    *
    * @param {Object} options - { recipient, subject, body, htmlBody, cc, bcc, name }
@@ -318,6 +416,7 @@ var Harness = (function() {
     installIntervalTrigger: installIntervalTrigger,
     installWeeklyTrigger: installWeeklyTrigger,
     createTaskAlert: createTaskAlert,
+    upsertAlertTask: upsertAlertTask,
     sendEmailDigest: sendEmailDigest
   };
 })();

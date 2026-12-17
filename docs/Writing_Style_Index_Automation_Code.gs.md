@@ -1,4 +1,4 @@
-﻿Google Apps Script: Autonomous Writing Style & Tone Reference Index Architecture (Code.gs)
+Google Apps Script: Autonomous Writing Style & Tone Reference Index Architecture (Code.gs)
 System Location: Google Drive / gemini-spark
 Filename: Writing_Style_Index_Automation_Code.gs.md
 Live Apps Script Project: Writing-Style-Index-Automation (1yuepYNbNxeZmYvy7LfmNeN6k1XgKgn-jWNA3nNkHlWgAXdEPfbIzDIwu)
@@ -374,6 +374,28 @@ function scanAndIndexWritingSamples() {
       }
 
       const textContent = extractFileText(file, config.MAX_TEXT_LENGTH);
+
+      // Zero-Token AI-Generated Provenance Marker Gatekeeper (Rule 1)
+      if (hasAiProvenanceMarker(textContent)) {
+        try {
+          tagAsAiGenerated(fileId, 'gemini_spark', []);
+        } catch (_tagErr) {}
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Gemini / GenAI Agent',
+          'AI-Generated / GenAI Artifact',
+          'Self & Operations',
+          'AI-Generated Document',
+          'Automated / GenAI Output',
+          'Functional & Objective',
+          'Excluded by zero-token embedded provenance marker (Rule 1).',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        continue;
+      }
+
       const wordCount = countWords(textContent);
 
       // RULE 3: Substantiality & Quality Threshold (>= 150 words)
@@ -1141,48 +1163,57 @@ function logEvalRecord(ss, config, file, classification, actionType) {
 }
 
 /**
- * Error handler creating urgent Google Tasks and logging errors.
- * Delegates to SparkCore.Harness.createTaskAlert.
+ * Error handler creating or updating urgent Google Tasks and logging errors.
+ * Delegates to SparkCore.upsertAlertTask to deduplicate open alert tasks by provenance marker.
  */
 function handleScriptError(ss, config, contextMessage, error) {
   Logger.log('CRITICAL: ' + contextMessage + ' | ' + error.toString());
   try {
+    const alertCategory = contextMessage.includes('Quota')
+      ? 'QUOTA_EXHAUSTED'
+      : contextMessage.split(':')[0].trim().replace(/\s+/g, '_');
+    const alertTitle = 'URGENT System Alert: ' + contextMessage;
+    const alertBody = 'System error occurred during Writing Style Index pipeline execution:\n\n' + error.toString();
+    const alertOptions = {
+      dueIsoString: new Date().toISOString(),
+      fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
+    };
+
     const scriptProps = PropertiesService.getScriptProperties();
     const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-    const alertCategory = contextMessage.includes('Quota') ? 'QUOTA_EXHAUSTED' : contextMessage.split(':')[0].trim().replace(/\s+/g, '_');
     const alertMarker = '[Spark-Alert: ' + alertCategory + ']';
     const alertKey = 'LAST_ALERT_' + alertCategory;
-    const lastAlertDate = scriptProps.getProperty(alertKey);
+    const alertedToday = scriptProps.getProperty(alertKey) === today;
 
-    if (lastAlertDate === today) {
+    if (typeof SparkCore !== "undefined" && SparkCore.upsertAlertTask) {
+      if (alertedToday) {
+        // Daily guard: refresh an open alert task in place, but never create a new task or send
+        // the fallback email again today (a Tasks outage would otherwise email once per failure).
+        SparkCore.upsertAlertTask(alertCategory, alertTitle, alertBody, Object.assign({}, alertOptions, { updateOnly: true }));
+        Logger.log('Suppressed new alert Google Task / email for today (' + alertCategory + '): ' + contextMessage);
+        return;
+      }
+      SparkCore.upsertAlertTask(alertCategory, alertTitle, alertBody, alertOptions);
+      scriptProps.setProperty(alertKey, today);
+      return;
+    }
+
+    if (alertedToday) {
       Logger.log('Suppressed duplicate alert Google Task for today (' + alertCategory + '): ' + contextMessage);
       return;
     }
 
-    try {
-      const openTasks = Tasks.Tasks.list('@default', { showCompleted: false });
-      const items = (openTasks && openTasks.items) ? openTasks.items : [];
-      if (items.some(t => String(t.notes || '').includes(alertMarker))) {
-        Logger.log('Suppressed duplicate open alert Google Task (' + alertCategory + '): ' + contextMessage);
-        return;
-      }
-    } catch (_listErr) {}
-
-    const alertNotes = alertMarker + '\nSystem error occurred during Writing Style Index pipeline execution:\n\n' + error.toString();
-
+    const alertNotes = alertMarker + '\n' + alertBody;
     if (typeof SparkCore !== "undefined" && SparkCore.createTaskAlert) {
-      SparkCore.createTaskAlert('URGENT System Alert: ' + contextMessage, alertNotes, {
-        dueIsoString: new Date().toISOString(),
-        fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
-      });
+      SparkCore.createTaskAlert(alertTitle, alertNotes, alertOptions);
       scriptProps.setProperty(alertKey, today);
       return;
     }
 
     const task = Tasks.newTask();
-    task.title = 'URGENT System Alert: ' + contextMessage;
+    task.title = alertTitle;
     task.notes = alertNotes;
-    task.due = new Date().toISOString();
+    task.due = alertOptions.dueIsoString;
     Tasks.Tasks.insert(task, '@default');
     scriptProps.setProperty(alertKey, today);
   } catch (e) {
@@ -1405,6 +1436,17 @@ function tagAsHumanAuthored(file, classification) {
     meta.tags = tags.slice(0, 5);
     file.setDescription(JSON.stringify(meta).substring(0, 1024));
   }
+}
+
+/**
+ * Zero-token check for embedded AI-generated provenance markers in document text (Rule 1).
+ */
+function hasAiProvenanceMarker(textContent) {
+  if (!textContent) return false;
+  const sample = String(textContent);
+  if (/spark-provenance\s*:\s*ai_generated/i.test(sample)) return true;
+  if (/"author_type"\s*:\s*"ai_generated"/i.test(sample)) return true;
+  return false;
 }
 
 /**
