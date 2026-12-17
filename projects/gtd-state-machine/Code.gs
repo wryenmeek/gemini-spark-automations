@@ -696,6 +696,11 @@ function appendSubscriptionAuditRows_(sheet, startRow, rows) {
  * are not being updated keep their current contents (including any formulas or edits
  * made while the scan ran), then writes the merged block back with one setValues().
  *
+ * getValues() drops the leading apostrophe that SheetKit.sanitizeCellValue() adds, so a
+ * stored subject like '=IMPORTXML(...) reads back as =IMPORTXML(...) and would become a live
+ * formula if written back as-is. Every non-formula cell read back from rows that are not
+ * being updated is therefore passed through sanitizeCellValue() again before the write.
+ *
  * @param {Sheet} sheet - Subscription_Audit sheet
  * @param {Array<{rowIndex: number, values: Array<*>}>} updates - 1-based rows and 14-column values
  * @returns {number} Number of rows updated
@@ -713,6 +718,8 @@ function writeSubscriptionAuditUpdates_(sheet, updates) {
     for (var c = 0; c < block[r].length; c++) {
       if (formulas[r] && formulas[r][c]) {
         block[r][c] = formulas[r][c];
+      } else {
+        block[r][c] = SparkCore.SheetKit.sanitizeCellValue(block[r][c]);
       }
     }
   }

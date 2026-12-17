@@ -322,7 +322,9 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
 // ---------------------------------------------------------------------------
 // Subscription_Audit harness: an in-memory grid that behaves like an Apps Script
 // Sheet (rows start at 7, below the row-6 header) and throws when a range
-// extends past getMaxRows(), like the real service does.
+// extends past getMaxRows(), like the real service does. Cells hold what was written:
+// getValues() drops a leading apostrophe (text marker) and returns a placeholder for
+// formulas, and getFormulas() returns only cells that hold a formula, as Sheets does.
 // ---------------------------------------------------------------------------
 const SUBSCRIPTION_FIRST_DATA_ROW = 7;
 const SUBSCRIPTION_COLS = 14;
@@ -366,9 +368,17 @@ function makeAuditSheet(initialRows: any[][], initialMaxRows = 1000) {
         }
         return out;
       };
+      const isFormula = (c: any) => typeof c === "string" && c.charAt(0) === "=";
       return {
-        getValues: () => readBlock(),
-        getFormulas: () => readBlock().map((r) => r.map(() => "")),
+        getValues: () =>
+          readBlock().map((r) =>
+            r.map((c) => {
+              if (isFormula(c)) return "#COMPUTED";
+              if (typeof c === "string" && c.charAt(0) === "'") return c.slice(1);
+              return c;
+            })
+          ),
+        getFormulas: () => readBlock().map((r) => r.map((c) => (isFormula(c) ? c : ""))),
         setValues: (vals: any[][]) => {
           stats.setValuesCalls.push({ row, numRows: vals.length });
           for (let r = 0; r < vals.length; r++) {
@@ -787,6 +797,43 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     expect(row[12]).toBe("2026-12-12");
     expect(row[13]).toBe("Chat report 2026-W50");
   });
+  test("keeps sanitized text and formulas in untouched rows inside the batched update span as text (no formula injection)", () => {
+    const proto = "https" + "://";
+    const injected = "=IMPORTXML(\"" + proto + "evil.test\",\"//a\")";
+    const audit = makeAuditSheet([
+      auditRow("alpha@news.test", "Pending"), // row 7: updated
+      // row 8: skipped Keep row whose subject was stored sanitized, plus a sheet formula in Notes
+      auditRow("keep@news.test", "Keep", { 6: "'" + injected, 1: "'+Plus Sender", 13: "=LEN(G8)" }),
+      auditRow("beta@news.test", "Pending"), // row 9: updated
+    ]);
+
+    const msg = (email: string, subject: string) =>
+      makeSubscriptionMsg({ from: "N <" + email + ">", subject, unread: true, date: "2026-12-14T10:00:00Z", unsub: "<" + proto + "localhost/u>" });
+    const threads = [
+      makeSubscriptionThread([msg("alpha@news.test", "Alpha 2")]),
+      makeSubscriptionThread([msg("keep@news.test", "Keep 2")]),
+      makeSubscriptionThread([msg("beta@news.test", "-Beta minus")]),
+    ];
+
+    const { gmail } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+    const { context } = loadGtdContext({
+      SpreadsheetApp: { openById: () => makeSubscriptionSS(audit.sheet) },
+      GmailApp: gmail,
+    });
+
+    const res = context.runWeeklySubscriptionAudit();
+    expect(res.updated).toBe(2);
+    expect(audit.stats.setValuesCalls).toEqual([{ row: 7, numRows: 3 }]);
+
+    // The untouched row keeps its apostrophe text markers and its real formula.
+    expect(audit.rows[1]![6]).toBe("'" + injected);
+    expect(audit.rows[1]![1]).toBe("'+Plus Sender");
+    expect(audit.rows[1]![13]).toBe("=LEN(G8)");
+    // Updated rows are sanitized once, not twice.
+    expect(audit.rows[2]![6]).toBe("'-Beta minus");
+    expect(audit.rows[0]![6]).toBe("Alpha 2");
+  });
+
   describe("Run_Telemetry (Automation_Control_Plane) (#14)", () => {
     const AUTOMATION_CONTROL_PLANE_ID = "13XUywbF6EFQRCsFqTXvP9UzuSM-6601XDoM8FbG43G8";
     const GTD_CONTROL_PLANE_ID = "1g8rKl7G2ruW5NEHtD7gGEOy64dhs1nmcCyvO7q7v-Yk";
