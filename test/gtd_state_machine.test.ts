@@ -548,6 +548,7 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     expect(res.skipped).toBe(1);
     expect(res.updated).toBe(1);
     expect(res.inserted).toBe(1);
+    expect(res.budgetExpired).toBe(false);
 
     // Row 7 (Keep) untouched
     expect(sheetRows[0]![11]).toBe("Keep");
@@ -634,5 +635,156 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     expect(res.inserted).toBe(1);
     expect(audit.stats.insertRowsAfterCalls).toEqual([]);
     expect(audit.rows[0]![0]).toBe("digest@news.test");
+  });
+  test("batches Gmail reads with getMessagesForThreads and Pending row updates into one setValues (#16)", () => {
+    const proto = "https" + "://";
+    const audit = makeAuditSheet([
+      auditRow("alpha@news.test", "Pending"), // row 7: updated
+      auditRow("keep@news.test", "Keep", { 13: "Do not touch" }), // row 8: skipped, sits between updates
+      auditRow("beta@news.test", "Pending", { 13: "Beta notes" }), // row 9: updated
+      auditRow("gamma@news.test", "Pending"), // row 10: updated
+    ]);
+
+    const msg = (email: string, subject: string, date: string) =>
+      makeSubscriptionMsg({ from: "N <" + email + ">", subject, unread: true, date, unsub: "<" + proto + "localhost/u>" });
+
+    const noPerThreadReads = (messages: any[]) => {
+      const t = makeSubscriptionThread(messages);
+      t.getMessages = () => {
+        throw new Error("thread.getMessages() must not be called; use GmailApp.getMessagesForThreads");
+      };
+      return t;
+    };
+
+    const threads = [
+      noPerThreadReads([msg("alpha@news.test", "Alpha 2", "2026-12-14T10:00:00Z")]),
+      noPerThreadReads([msg("keep@news.test", "Keep 2", "2026-12-14T11:00:00Z")]),
+      noPerThreadReads([msg("beta@news.test", "Beta 2", "2026-12-14T12:00:00Z")]),
+      noPerThreadReads([msg("gamma@news.test", "Gamma 2", "2026-12-14T13:00:00Z")]),
+    ];
+
+    const { gmail, calls } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+    const { context } = loadGtdContext({
+      SpreadsheetApp: { openById: () => makeSubscriptionSS(audit.sheet) },
+      GmailApp: gmail,
+    });
+
+    const res = context.runWeeklySubscriptionAudit();
+    expect(res.status).toBe("SUCCESS");
+    expect(res.updated).toBe(3);
+    expect(res.skipped).toBe(1);
+    expect(res.inserted).toBe(0);
+
+    // One page (4 < batch size 100) => one search and one batched message read.
+    expect(calls.search.length).toBe(1);
+    expect(calls.getMessagesForThreads).toBe(1);
+
+    // All three in-place updates land in a single write spanning rows 7..10.
+    expect(audit.stats.setValuesCalls).toEqual([{ row: 7, numRows: 4 }]);
+    expect(audit.rows.map((r) => r[6])).toEqual(["Alpha 2", "Old subject", "Beta 2", "Gamma 2"]);
+
+    // The skipped Keep row inside the span is written back unchanged.
+    expect(audit.rows[1]).toEqual(auditRow("keep@news.test", "Keep", { 13: "Do not touch" }));
+    expect(audit.rows[2]![13]).toBe("Beta notes");
+  });
+
+  test("exits early without scanning Gmail or writing when SYSTEM_STATE_MACHINE is PAUSED (#16)", () => {
+    const audit = makeAuditSheet([auditRow("alpha@news.test", "Pending")]);
+    const { gmail, calls } = makeGmailMock(() => {
+      throw new Error("GmailApp.search must not be called while PAUSED");
+    });
+    const { context, logs } = loadGtdContext({
+      SpreadsheetApp: { openById: () => makeSubscriptionSS(audit.sheet, { systemState: "PAUSED" }) },
+      GmailApp: gmail,
+    });
+
+    const res = context.runWeeklySubscriptionAudit();
+    expect(res.status).toBe("PAUSED");
+    expect(calls.search.length).toBe(0);
+    expect(calls.getMessagesForThreads).toBe(0);
+    expect(audit.stats.setValuesCalls).toEqual([]);
+    expect(audit.stats.insertRowsAfterCalls).toEqual([]);
+    expect(logs.some((l) => l.includes("paused"))).toBe(true);
+  });
+
+  test("stops scanning when isBudgetExpired_() trips mid-run and still persists partial results (#16)", () => {
+    const proto = "https" + "://";
+    const audit = makeAuditSheet([]);
+    const threadFor = (email: string) =>
+      makeSubscriptionThread([
+        makeSubscriptionMsg({
+          from: "N <" + email + ">",
+          subject: "Hi " + email,
+          unread: false,
+          date: "2026-12-14T10:00:00Z",
+          unsub: "<" + proto + "localhost/u>",
+        }),
+      ]);
+    const threads = [threadFor("one@a.test"), threadFor("two@b.test"), threadFor("three@c.test")];
+
+    const { gmail, calls } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+    const { context, logs } = loadGtdContext({
+      SpreadsheetApp: { openById: () => makeSubscriptionSS(audit.sheet) },
+      GmailApp: gmail,
+    });
+
+    // Budget checks: #1 page guard, #2 thread 1, #3 thread 2, #4 thread 3 => expired.
+    let checks = 0;
+    context.Harness.createExecutionBudget = () => ({ isTimeExpiring: () => ++checks > 3 });
+
+    const res = context.runWeeklySubscriptionAudit();
+    expect(res.status).toBe("SUCCESS");
+    expect(res.scannedThreads).toBe(2);
+    expect(res.budgetExpired).toBe(true);
+    expect(res.inserted).toBe(2);
+    expect(calls.search.length).toBe(1);
+    expect(audit.rows.map((r) => r[0])).toEqual(["one@a.test", "two@b.test"]);
+    expect(logs.some((l) => l.includes("[BUDGET]"))).toBe(true);
+  });
+
+  test("preserves an existing Unsubscribe decision, decision date, and notes on re-scan (#16)", () => {
+    const proto = "https" + "://";
+    const audit = makeAuditSheet([
+      auditRow("loud@promo.test", "Unsubscribe", {
+        3: 4,
+        9: "2026-11-20",
+        12: "2026-12-12",
+        13: "Chat report 2026-W50",
+      }),
+    ]);
+
+    const threads = [
+      makeSubscriptionThread([
+        makeSubscriptionMsg({
+          from: "Loud Promo <loud@promo.test>",
+          subject: "Still here",
+          unread: true,
+          date: "2026-12-16T10:00:00Z",
+          unsub: "<" + proto + "localhost/u>",
+        }),
+      ]),
+    ];
+
+    const { gmail } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+    const { context } = loadGtdContext({
+      SpreadsheetApp: { openById: () => makeSubscriptionSS(audit.sheet) },
+      GmailApp: gmail,
+    });
+
+    const res = context.runWeeklySubscriptionAudit();
+    expect(res.updated).toBe(1);
+    expect(res.inserted).toBe(0);
+    expect(res.skipped).toBe(0);
+
+    // Still one row: refreshed counts/subject, decision fields untouched.
+    expect(audit.rows.length).toBe(1);
+    const row = audit.rows[0]!;
+    expect(row[0]).toBe("loud@promo.test");
+    expect(row[3]).toBe(1);
+    expect(row[6]).toBe("Still here");
+    expect(row[9]).toBe("2026-11-20");
+    expect(row[11]).toBe("Unsubscribe");
+    expect(row[12]).toBe("2026-12-12");
+    expect(row[13]).toBe("Chat report 2026-W50");
   });
 });

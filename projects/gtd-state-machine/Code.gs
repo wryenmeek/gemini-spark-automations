@@ -641,6 +641,40 @@ function appendSubscriptionAuditRows_(sheet, startRow, rows) {
 }
 
 /**
+ * Applies in-place Subscription_Audit row updates with a single batched write.
+ * Re-reads the spanned block (values + formulas) immediately before writing so rows that
+ * are not being updated keep their current contents (including any formulas or edits
+ * made while the scan ran), then writes the merged block back with one setValues().
+ *
+ * @param {Sheet} sheet - Subscription_Audit sheet
+ * @param {Array<{rowIndex: number, values: Array<*>}>} updates - 1-based rows and 14-column values
+ * @returns {number} Number of rows updated
+ */
+function writeSubscriptionAuditUpdates_(sheet, updates) {
+  if (!updates || updates.length === 0) return 0;
+  var sorted = updates.slice().sort(function(a, b) { return a.rowIndex - b.rowIndex; });
+  var firstRow = sorted[0].rowIndex;
+  var lastRow = sorted[sorted.length - 1].rowIndex;
+  var range = sheet.getRange(firstRow, 1, lastRow - firstRow + 1, 14);
+  var block = range.getValues();
+  var formulas = range.getFormulas();
+
+  for (var r = 0; r < block.length; r++) {
+    for (var c = 0; c < block[r].length; c++) {
+      if (formulas[r] && formulas[r][c]) {
+        block[r][c] = formulas[r][c];
+      }
+    }
+  }
+  for (var i = 0; i < sorted.length; i++) {
+    block[sorted[i].rowIndex - firstRow] = sorted[i].values;
+  }
+
+  range.setValues(block);
+  return sorted.length;
+}
+
+/**
  * Tier 1 zero-token weekly subscription audit scanner (Fridays ~3:00 PM EST).
  * Scans the past 7 days for List-Unsubscribe headers, cross-references Sender_Rules,
  * skips Keep/Unsubscribed/Filter Promoted senders, and upserts Pending rows into
@@ -669,10 +703,12 @@ function runWeeklySubscriptionAudit() {
 
     var aggregates = {};
     var scannedThreads = 0;
+    var budgetExpired = false;
     var query = 'newer_than:7d -in:spam -in:trash';
 
     for (var offset = 0; offset < GTD_CONFIG.SUBSCRIPTION_SCAN_MAX_THREADS; offset += GTD_CONFIG.SUBSCRIPTION_SCAN_BATCH_SIZE) {
       if (isBudgetExpired_(budget)) {
+        budgetExpired = true;
         Logger.log('[BUDGET] Subscription audit budget reached at offset ' + offset);
         break;
       }
@@ -683,16 +719,22 @@ function runWeeklySubscriptionAudit() {
       );
       var threads = GmailApp.search(query, offset, pageSize);
       if (!threads || threads.length === 0) break;
+      // One batched Gmail RPC per page instead of thread.getMessages() per thread.
+      var messagesByThread = GmailApp.getMessagesForThreads(threads) || [];
 
       for (var t = 0; t < threads.length; t++) {
-        if (isBudgetExpired_(budget)) break;
+        if (isBudgetExpired_(budget)) {
+          budgetExpired = true;
+          Logger.log('[BUDGET] Subscription audit budget reached after ' + scannedThreads + ' threads');
+          break;
+        }
         var thread = threads[t];
         scannedThreads++;
 
         var labelNames = (thread.getLabels ? thread.getLabels() : []).map(function(l) {
           return l.getName();
         });
-        var messages = thread.getMessages();
+        var messages = messagesByThread[t] || [];
 
         for (var m = 0; m < messages.length; m++) {
           var msg = messages[m];
@@ -748,13 +790,14 @@ function runWeeklySubscriptionAudit() {
         }
       }
 
-      if (threads.length < pageSize) break;
+      if (budgetExpired || threads.length < pageSize) break;
     }
 
     var inserted = 0;
     var updated = 0;
     var skipped = 0;
     var newRows = [];
+    var rowUpdates = [];
     var emails = Object.keys(aggregates).sort();
 
     for (var e = 0; e < emails.length; e++) {
@@ -785,7 +828,7 @@ function runWeeklySubscriptionAudit() {
           prev.decisionDate,
           prev.notes
         ];
-        auditSheet.getRange(prev.rowIndex, 1, 1, 14).setValues([updatedRow]);
+        rowUpdates.push({ rowIndex: prev.rowIndex, values: updatedRow });
         updated++;
       } else {
         newRows.push([
@@ -808,6 +851,7 @@ function runWeeklySubscriptionAudit() {
       }
     }
 
+    writeSubscriptionAuditUpdates_(auditSheet, rowUpdates);
     if (newRows.length > 0) {
       appendSubscriptionAuditRows_(auditSheet, existing.nextAppendRow, newRows);
     }
@@ -818,7 +862,8 @@ function runWeeklySubscriptionAudit() {
       detectedSenders: inserted + updated + skipped,
       inserted: inserted,
       updated: updated,
-      skipped: skipped
+      skipped: skipped,
+      budgetExpired: budgetExpired
     };
     Logger.log('[SUBSCRIPTION_AUDIT] ' + JSON.stringify(summary));
     return summary;
