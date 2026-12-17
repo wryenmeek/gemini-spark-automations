@@ -143,6 +143,7 @@ To support documents exceeding Google Apps Script limits (such as 100MB+ ruleboo
 ### 5.1 Multi-Project Clasp Deployment (`deploy.sh`)
 - **Uniform Project Structure:** All production pipelines (`projects/receipts-ingestion`, `projects/writing-style-index`, `projects/drive-tagging`, `projects/knowledge-graph-ingestion`) and the standalone library (`core/`) must deploy via standardized `deploy_bound_project` and `deploy_standalone_library` functions.
 - **Idempotent Push:** Verify `.clasp.json` configuration and execute clasp push with clear error reporting.
+- **Continuous Deployment:** `.github/workflows/deploy-gas.yml` pushes `core/` first, then changed `projects/*` directories, after CI passes on `main` (see [`GAS_Continuous_Deployment.md`](GAS_Continuous_Deployment.md)).
 
 ### 5.2 Least-Privilege OAuth Scopes (`appsscript.json`)
 - Standalone libraries and pipelines must request only required functional scopes (`drive`, `documents`, `spreadsheets`, `script.external_request`, `script.send_mail`).
