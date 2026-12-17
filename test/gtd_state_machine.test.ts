@@ -787,4 +787,185 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     expect(row[12]).toBe("2026-12-12");
     expect(row[13]).toBe("Chat report 2026-W50");
   });
+  describe("Run_Telemetry (Automation_Control_Plane) (#14)", () => {
+    const AUTOMATION_CONTROL_PLANE_ID = "13XUywbF6EFQRCsFqTXvP9UzuSM-6601XDoM8FbG43G8";
+    const GTD_CONTROL_PLANE_ID = "1g8rKl7G2ruW5NEHtD7gGEOy64dhs1nmcCyvO7q7v-Yk";
+
+    function makeTelemetrySheet() {
+      const rows: any[][] = [["Run Timestamp", "Pipeline Name", "Execution Engine", "Run Status", "Items Processed", "Items Queued / Flagged", "Tokens / Model Used", "Errors", "Output Link", "Run Summary"]];
+      let maxRows = 1;
+      const sheet = {
+        getLastRow: () => rows.length,
+        getMaxRows: () => maxRows,
+        insertRowsAfter: (_after: number, n: number) => {
+          maxRows += n;
+        },
+        getMaxColumns: () => 10,
+        insertColumnsAfter: () => {},
+        getRange: (row: number, _col: number, numRows: number, _numCols: number) => {
+          if (row + numRows - 1 > maxRows) throw new Error("Run_Telemetry range out of bounds");
+          return {
+            setValues: (vals: any[][]) => {
+              vals.forEach((v, i) => (rows[row - 1 + i] = v));
+            },
+          };
+        },
+      };
+      return { sheet, rows };
+    }
+
+    function openByIdRouter(gtdSS: any, telemetrySheet: any, opts: { failControlPlane?: boolean } = {}) {
+      const opened: string[] = [];
+      const openById = (id: string) => {
+        opened.push(id);
+        if (id === AUTOMATION_CONTROL_PLANE_ID) {
+          if (opts.failControlPlane) throw new Error("Service Spreadsheets timed out");
+          return { getSheetByName: (n: string) => (n === "Run_Telemetry" ? telemetrySheet : null) };
+        }
+        if (id === GTD_CONTROL_PLANE_ID) return gtdSS;
+        throw new Error("Unexpected spreadsheet id " + id);
+      };
+      return { openById, opened };
+    }
+
+    const proto = "https" + "://";
+    const subscriptionThreads = () => [
+      makeSubscriptionThread([
+        makeSubscriptionMsg({
+          from: "Digest <digest@news.test>",
+          subject: "Weekly digest",
+          unread: true,
+          date: "2026-12-14T10:00:00Z",
+          unsub: "<" + proto + "localhost/u>",
+        }),
+        makeSubscriptionMsg({
+          from: "Nabu Casa <support@nabucasa.com>",
+          subject: "Monthly update",
+          unread: false,
+          date: "2026-12-15T10:00:00Z",
+          unsub: "<" + proto + "localhost/n>",
+        }),
+        makeSubscriptionMsg({
+          from: "Old List <old@list.test>",
+          subject: "Still sending",
+          unread: false,
+          date: "2026-12-15T11:00:00Z",
+          unsub: "<" + proto + "localhost/o>",
+        }),
+      ]),
+    ];
+
+    test("appends a SUCCESS row with counts, 0 / N/A tokens, and the Subscription_Audit link", () => {
+      const audit = makeAuditSheet([auditRow("old@list.test", "Unsubscribe")]);
+      (audit.sheet as any).getSheetId = () => 424242;
+      const telemetry = makeTelemetrySheet();
+      const router = openByIdRouter(makeSubscriptionSS(audit.sheet), telemetry.sheet);
+      const { gmail } = makeGmailMock((offset) => (offset === 0 ? subscriptionThreads() : []));
+      const { context } = loadGtdContext({ SpreadsheetApp: { openById: router.openById }, GmailApp: gmail });
+
+      const res = context.runWeeklySubscriptionAudit();
+      expect(res.status).toBe("SUCCESS");
+      expect(res.inserted).toBe(2);
+      expect(res.updated).toBe(1);
+      expect(res.pendingQueued).toBe(2);
+      expect(res.ruleFlagged).toBe(1);
+
+      expect(router.opened).toContain(AUTOMATION_CONTROL_PLANE_ID);
+      expect(telemetry.rows.length).toBe(2);
+      const row = telemetry.rows[1]!;
+      expect(row.length).toBe(10);
+      expect(Number.isNaN(Date.parse(row[0]))).toBe(false);
+      expect(row.slice(1, 8)).toEqual([
+        "GTD-State-Machine-Automation",
+        "Apps Script",
+        "SUCCESS",
+        1, // threads scanned
+        2, // new Pending rows queued for the Tier 2 review (Unsubscribe row is not re-queued)
+        "0 / N/A",
+        "",
+      ]);
+      expect(row[8]).toBe(proto + "docs.google.com/spreadsheets/d/" + GTD_CONTROL_PLANE_ID + "/edit#gid=424242");
+      expect(row[9]).toContain("Scanned 1 threads; 3 subscription senders (2 inserted, 1 updated, 0 skipped)");
+      expect(row[9]).toContain("1 Sender_Rules matches");
+    });
+
+    test("logs a [WARN] and still completes the audit when Automation_Control_Plane is unavailable", () => {
+      const audit = makeAuditSheet([]);
+      const telemetry = makeTelemetrySheet();
+      const router = openByIdRouter(makeSubscriptionSS(audit.sheet), telemetry.sheet, { failControlPlane: true });
+      const { gmail } = makeGmailMock((offset) => (offset === 0 ? subscriptionThreads() : []));
+      const { context, logs } = loadGtdContext({ SpreadsheetApp: { openById: router.openById }, GmailApp: gmail });
+
+      const res = context.runWeeklySubscriptionAudit();
+      expect(res.status).toBe("SUCCESS");
+      expect(res.inserted).toBe(3);
+      expect(audit.rows.length).toBe(3);
+      expect(telemetry.rows.length).toBe(1);
+      expect(logs.some((l) => l.startsWith("[WARN] Run_Telemetry write skipped") && l.includes("timed out"))).toBe(true);
+    });
+
+    test("records PARTIAL when the execution budget expires mid-run", () => {
+      const audit = makeAuditSheet([]);
+      const telemetry = makeTelemetrySheet();
+      const router = openByIdRouter(makeSubscriptionSS(audit.sheet), telemetry.sheet);
+      const { gmail } = makeGmailMock((offset) => (offset === 0 ? subscriptionThreads() : []));
+      const { context } = loadGtdContext({ SpreadsheetApp: { openById: router.openById }, GmailApp: gmail });
+      context.Harness.createExecutionBudget = () => ({ isTimeExpiring: () => true });
+
+      const res = context.runWeeklySubscriptionAudit();
+      expect(res.budgetExpired).toBe(true);
+      expect(telemetry.rows[1]![3]).toBe("PARTIAL");
+      expect(telemetry.rows[1]![4]).toBe(0);
+      expect(telemetry.rows[1]![9]).toContain("stopped early at execution budget");
+    });
+
+    test("records PAUSED when SYSTEM_STATE_MACHINE is not ACTIVE", () => {
+      const audit = makeAuditSheet([]);
+      const telemetry = makeTelemetrySheet();
+      const router = openByIdRouter(makeSubscriptionSS(audit.sheet, { systemState: "PAUSED" }), telemetry.sheet);
+      const { gmail } = makeGmailMock(() => []);
+      const { context } = loadGtdContext({ SpreadsheetApp: { openById: router.openById }, GmailApp: gmail });
+
+      expect(context.runWeeklySubscriptionAudit().status).toBe("PAUSED");
+      expect(telemetry.rows.length).toBe(2);
+      expect(telemetry.rows[1]!.slice(1, 8)).toEqual([
+        "GTD-State-Machine-Automation",
+        "Apps Script",
+        "PAUSED",
+        0,
+        0,
+        "0 / N/A",
+        "",
+      ]);
+    });
+
+    test("records FAILED with the error, raises the task alert, and rethrows", () => {
+      const telemetry = makeTelemetrySheet();
+      const gtdSS = makeSubscriptionSS(null); // Subscription_Audit tab missing
+      const router = openByIdRouter(gtdSS, telemetry.sheet);
+      const alerts: any[] = [];
+      const { gmail } = makeGmailMock(() => []);
+      const { context } = loadGtdContext({
+        SpreadsheetApp: { openById: router.openById },
+        GmailApp: gmail,
+        Tasks: {
+          newTask: () => ({}),
+          Tasks: {
+            insert: (task: any) => {
+              alerts.push(task);
+              return task;
+            },
+          },
+        },
+      });
+
+      expect(() => context.runWeeklySubscriptionAudit()).toThrow("Missing tab: Subscription_Audit");
+      expect(alerts.length).toBe(1);
+      expect(alerts[0].title).toBe("URGENT: GTD Subscription Audit Failure");
+      expect(telemetry.rows.length).toBe(2);
+      expect(telemetry.rows[1]![3]).toBe("FAILED");
+      expect(telemetry.rows[1]![7]).toBe("Missing tab: Subscription_Audit");
+      expect(telemetry.rows[1]![8]).toBe(proto + "docs.google.com/spreadsheets/d/" + GTD_CONTROL_PLANE_ID + "/edit");
+    });
+  });
 });
