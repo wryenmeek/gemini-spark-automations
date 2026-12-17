@@ -107,6 +107,32 @@ const DEFAULT_CONFIG = {
 };
 
 /**
+ * Column contract for the tabs this pipeline writes rows into.
+ * Every row builder, header writer, and 1-based column index in this file must agree with these lists;
+ * test/writing_style_index.test.ts enforces it. Master Index has a banner in row 1 and these headers in row 2.
+ */
+const SHEET_COLUMNS = {
+  MASTER_INDEX: [
+    'Document Title', 'Year/Date', 'Target Audience', 'Primary Topic',
+    'Style Characteristics', 'Tone Markers', 'Key Excerpts / Quotes',
+    'Source URL', 'Strategic Notes'
+  ],
+  REVIEW_QUEUE: [
+    'Document Title', 'File URL', 'File ID', 'Year/Date',
+    'AI Suggested Target Audience', 'AI Suggested Primary Topic',
+    'AI Suggested Style Characteristics', 'AI Suggested Tone Markers',
+    'AI Suggested Key Quotes', 'AI Suggested Strategic Notes',
+    'AI Confidence', 'Review Status'
+  ],
+  REJECTED_LOG: [
+    'File Title', 'Date Assessed', 'Author / Generator', 'Rejection Category',
+    'Target Audience', 'Primary Topic', 'Style Characteristics', 'Tone Markers',
+    'Detailed Rejection Reason', 'File ID / URL', 'Notes'
+  ],
+  TAXONOMY_PROPOSALS: ['Category', 'Proposed Consolidated Term', 'Terms to Merge', 'Status']
+};
+
+/**
  * Installs all recurring triggers (Daily Scan, Daily Approval Sync, Weekly Task, Monthly Clustering)
  */
 function setupAllTriggers() {
@@ -215,13 +241,7 @@ function ensureAuxiliaryTabsExist(ss, config) {
   let queueSheet = ss.getSheetByName(config.SHEETS.REVIEW_QUEUE);
   if (!queueSheet) {
     queueSheet = ss.insertSheet(config.SHEETS.REVIEW_QUEUE);
-    const headers = [
-      'Document Title', 'File URL', 'File ID', 'Year/Date',
-      'AI Suggested Target Audience', 'AI Suggested Primary Topic',
-      'AI Suggested Style Characteristics', 'AI Suggested Tone Markers',
-      'AI Suggested Key Quotes', 'AI Suggested Strategic Notes',
-      'AI Confidence', 'Review Status'
-    ];
+    const headers = SHEET_COLUMNS.REVIEW_QUEUE.slice();
     queueSheet.appendRow(headers);
     queueSheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
     queueSheet.setFrozenRows(1);
@@ -237,7 +257,7 @@ function ensureAuxiliaryTabsExist(ss, config) {
   let proposalsSheet = ss.getSheetByName(config.SHEETS.TAXONOMY_PROPOSALS);
   if (!proposalsSheet) {
     proposalsSheet = ss.insertSheet(config.SHEETS.TAXONOMY_PROPOSALS);
-    proposalsSheet.appendRow(['Category', 'Proposed Consolidated Term', 'Terms to Merge', 'Status']);
+    proposalsSheet.appendRow(SHEET_COLUMNS.TAXONOMY_PROPOSALS.slice());
     proposalsSheet.getRange(1, 1, 1, 4).setFontWeight('bold');
     proposalsSheet.setFrozenRows(1);
   }
@@ -374,6 +394,28 @@ function scanAndIndexWritingSamples() {
       }
 
       const textContent = extractFileText(file, config.MAX_TEXT_LENGTH);
+
+      // Zero-Token AI-Generated Provenance Marker Gatekeeper (Rule 1)
+      if (hasAiProvenanceMarker(textContent)) {
+        try {
+          tagAsAiGenerated(fileId, 'gemini_spark', []);
+        } catch (_tagErr) {}
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Gemini / GenAI Agent',
+          'AI-Generated / GenAI Artifact',
+          'Self & Operations',
+          'AI-Generated Document',
+          'Automated / GenAI Output',
+          'Functional & Objective',
+          'Excluded by zero-token embedded provenance marker (Rule 1).',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        continue;
+      }
+
       const wordCount = countWords(textContent);
 
       // RULE 3: Substantiality & Quality Threshold (>= 150 words)
@@ -1220,7 +1262,48 @@ function testDryRun() {
   } catch (e) {
     Logger.log('[FAIL] Dry run error: ' + e.toString());
   }
+  probeReadOnlyServiceAccess(DEFAULT_CONFIG.SPREADSHEET_ID);
   Logger.log('--- DRY RUN COMPLETE ---');
+}
+
+/**
+ * Read-only probes for the services the corpus phases depend on: Drive v3 Advanced Service
+ * (Revisions, Comments) and GmailApp. Each probe reads at most one item and never writes.
+ * A failing probe logs [FAIL] and does not stop the others. Returns { service: boolean }.
+ */
+function probeReadOnlyServiceAccess(fileId) {
+  const results = {};
+  const probe = function(service, fn) {
+    try {
+      const detail = fn();
+      results[service] = true;
+      Logger.log('[PASS] ' + service + ' read-only access verified' + (detail ? ' (' + detail + ').' : '.'));
+    } catch (e) {
+      results[service] = false;
+      Logger.log('[FAIL] ' + service + ' read-only access failed: ' + e.toString());
+    }
+  };
+  const requireDrive = function(resource) {
+    if (typeof Drive === 'undefined' || !Drive[resource]) {
+      throw new Error('Drive Advanced Service (v3) is not enabled; add it under Services (+) as "Drive".');
+    }
+  };
+
+  probe('Drive.Revisions.list', function() {
+    requireDrive('Revisions');
+    const res = Drive.Revisions.list(fileId, { pageSize: 1, fields: 'revisions(id, modifiedTime)' });
+    return ((res && res.revisions) || []).length + ' revision(s) returned';
+  });
+  probe('Drive.Comments.list', function() {
+    requireDrive('Comments');
+    const res = Drive.Comments.list(fileId, { pageSize: 1, includeDeleted: false, fields: 'comments(id)' });
+    return ((res && res.comments) || []).length + ' comment(s) returned';
+  });
+  probe('GmailApp.search', function() {
+    const threads = GmailApp.search('in:sent', 0, 1);
+    return (threads || []).length + ' sent thread(s) returned';
+  });
+  return results;
 }
 
 /**
@@ -1405,6 +1488,17 @@ function tagAsHumanAuthored(file, classification) {
     meta.tags = tags.slice(0, 5);
     file.setDescription(JSON.stringify(meta).substring(0, 1024));
   }
+}
+
+/**
+ * Zero-token check for embedded AI-generated provenance markers in document text (Rule 1).
+ */
+function hasAiProvenanceMarker(textContent) {
+  if (!textContent) return false;
+  const sample = String(textContent);
+  if (/spark-provenance\s*:\s*ai_generated/i.test(sample)) return true;
+  if (/"author_type"\s*:\s*"ai_generated"/i.test(sample)) return true;
+  return false;
 }
 
 /**
