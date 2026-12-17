@@ -47,6 +47,9 @@ const DEFAULT_CONFIG = {
   CONTINUATION_DELAY_MS: 60 * 1000,
   // Display-name fallback when Drive omits me/emailAddress on a revision or comment author
   AUTHOR_DISPLAY_NAMES: ['Wryen Meek'],
+  // A file whose Gemini classification fails (non-quota) this many times is logged to Rejected Files and
+  // skipped, so a persistently failing file cannot hold the delta cursor (LAST_RUN_TIMESTAMP) back forever.
+  MAX_CLASSIFICATION_ATTEMPTS: 3,
   SHEETS: {
     MASTER_INDEX: 'Master Index',
     REVIEW_QUEUE: 'Review_Queue',
@@ -263,7 +266,9 @@ function continueBackfillScan() {
  * One scan batch over Drive files (with Rule 0 historical backfill).
  * The delta window only advances once the delta pass is exhausted, and the historical pass resumes from a
  * PropertiesService cursor (BACKFILL_CONTINUATION_TOKEN). While work remains, a 1-minute continuation
- * trigger is scheduled; a 429/quota failure halts the chain without advancing either cursor.
+ * trigger is scheduled; a 429/quota failure halts the chain without advancing either cursor. A file whose
+ * classification fails for another reason MAX_CLASSIFICATION_ATTEMPTS times is logged to Rejected Files and
+ * skipped, so it cannot keep the delta pass from finishing.
  */
 function runScanBatch() {
   const ss = SpreadsheetApp.openById(DEFAULT_CONFIG.SPREADSHEET_ID);
@@ -305,6 +310,9 @@ function runScanBatch() {
   const budget = typeof SparkCore !== "undefined" && SparkCore.createExecutionBudget
     ? SparkCore.createExecutionBudget(config.MAX_RUN_TIME_MS || 240000)
     : null;
+
+  const maxClassificationAttempts = config.MAX_CLASSIFICATION_ATTEMPTS || DEFAULT_CONFIG.MAX_CLASSIFICATION_ATTEMPTS;
+  const classificationFailures = loadClassificationFailures(scriptProps);
 
   function processFileIterator(files) {
     while (files.hasNext() && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
@@ -518,6 +526,7 @@ function runScanBatch() {
           logEvalRecord(ss, config, file, classification,
             authorship && authorship.status === AUTHORSHIP.CO_AUTHORED ? 'QUEUED_CO_AUTHORED' : 'QUEUED_FOR_REVIEW');
         }
+        delete classificationFailures[fileId];
         if (!budget || !budget.isTimeExpiring()) {
           Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
         }
@@ -538,6 +547,26 @@ function runScanBatch() {
           break;
         } else {
           handleScriptError(ss, config, 'Classification failure: ' + fileName, classifyErr);
+          const attempts = (classificationFailures[fileId] || 0) + 1;
+          if (attempts >= maxClassificationAttempts) {
+            delete classificationFailures[fileId];
+            rejectedRows.push([
+              fileName,
+              todayStr,
+              'Wryen Meek (' + ownerEmail + ')',
+              'Classification Failed Repeatedly',
+              'Self & Operations',
+              'Unclassified Document',
+              'Unclassified',
+              'Neutral & Informational',
+              'Gemini classification failed ' + attempts + ' times (last error: ' + errStr.slice(0, 200) +
+                '); skipped so the scan can advance. Delete this row to retry the file.',
+              fileUrl,
+              'Excluded [FolderID:' + parentId + ']'
+            ]);
+          } else {
+            classificationFailures[fileId] = attempts;
+          }
         }
       }
     }
@@ -562,6 +591,7 @@ function runScanBatch() {
     if (queueRows.length > 0) {
       appendRowsInBatch(ss.getSheetByName(config.SHEETS.REVIEW_QUEUE), queueRows);
     }
+    saveClassificationFailures(scriptProps, classificationFailures);
 
     // Cursors advance only after this batch's rows are written, and never past a quota failure.
     if (deltaExhausted) {
@@ -585,6 +615,38 @@ function runScanBatch() {
   } catch (err) {
     handleScriptError(ss, config, 'Drive search pipeline failed', err);
   }
+}
+
+/**
+ * Reads the per-file count of non-quota Gemini classification failures (CLASSIFICATION_FAILURES, JSON).
+ */
+function loadClassificationFailures(scriptProps) {
+  try {
+    const parsed = JSON.parse(scriptProps.getProperty('CLASSIFICATION_FAILURES') || '{}');
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+/**
+ * Persists the per-file failure counts, dropping the oldest entries if the JSON nears the 9 KB property limit.
+ */
+function saveClassificationFailures(scriptProps, failures) {
+  const ids = Object.keys(failures || {});
+  if (ids.length === 0) {
+    scriptProps.deleteProperty('CLASSIFICATION_FAILURES');
+    return;
+  }
+  let kept = ids;
+  let serialized = JSON.stringify(failures);
+  while (serialized.length > 8500 && kept.length > 0) {
+    kept = kept.slice(1);
+    const trimmed = {};
+    kept.forEach(id => { trimmed[id] = failures[id]; });
+    serialized = JSON.stringify(trimmed);
+  }
+  scriptProps.setProperty('CLASSIFICATION_FAILURES', serialized);
 }
 
 /**
