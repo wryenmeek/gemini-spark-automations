@@ -1141,6 +1141,39 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
     expect(openTasks.length).toBe(1);
     expect(openTasks[0]!.notes).toContain("429 RPD limit #2");
   });
+
+  test("handleScriptError applies the daily LAST_ALERT guard on the SparkCore path so a Tasks outage emails once per day", () => {
+    const emails: string[] = [];
+    let insertCalls = 0;
+
+    const { context } = loadGasContext("writing-style-index", {
+      Tasks: {
+        newTask: () => ({}),
+        Tasks: {
+          list: () => {
+            throw new Error("Tasks API 503");
+          },
+          insert: () => {
+            insertCalls++;
+            throw new Error("Tasks API 503");
+          },
+        },
+      },
+      GmailApp: {
+        sendEmail: (_to: string, subject: string) => {
+          emails.push(subject);
+        },
+      },
+    });
+
+    for (let i = 1; i <= 3; i++) {
+      context.handleScriptError(null, {}, "Processing Failed: file_" + i, new Error("boom " + i));
+    }
+
+    expect(insertCalls).toBe(1);
+    expect(emails.length).toBe(1);
+    expect(emails[0]).toContain("Processing Failed: file_1");
+  });
 });
 
 describe("3. Drive Tagging Automation (Code.gs)", () => {

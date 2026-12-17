@@ -417,8 +417,27 @@ var SheetKit = (function() {
     const incomingRows = Array.isArray(rows) ? rows.filter(Array.isArray) : [];
     const seenKeys = new Set();
     const combinedRows = [];
+    // Normalizes a cell the same way whether it comes from a caller's row, the spool (JSON), or
+    // sheet.getValues(): getValues() returns Date objects for timestamps and drops the leading
+    // apostrophe that sanitizeCellValue() adds, so both sides are reduced to the same form.
+    const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
+    const normalizeCellForCompare = function(v) {
+      if (v === null || v === undefined) return "";
+      if (Object.prototype.toString.call(v) === "[object Date]") {
+        return isNaN(v.getTime()) ? String(v) : v.toISOString();
+      }
+      if (typeof v === "string") {
+        const s = v.charAt(0) === "'" ? v.slice(1) : v;
+        if (ISO_TIMESTAMP_RE.test(s)) {
+          const parsed = new Date(s);
+          if (!isNaN(parsed.getTime())) return parsed.toISOString();
+        }
+        return s;
+      }
+      return String(v);
+    };
     const rowSignature = function(r) {
-      return JSON.stringify(r.map(function(v) { return String(sanitizeCellValue(v)); }));
+      return JSON.stringify(r.map(normalizeCellForCompare));
     };
 
     spooledRows.concat(incomingRows).forEach(function(r) {
@@ -434,6 +453,10 @@ var SheetKit = (function() {
     }
 
     let lastError = null;
+    // Rows chosen for this call (after tail dedupe) and how many of them already landed.
+    // A retry resumes after the last chunk that was written instead of re-appending it.
+    let pendingRows = null;
+    let writtenSoFar = 0;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
         const ss = typeof spreadsheetId === "string"
@@ -447,8 +470,8 @@ var SheetKit = (function() {
           throw new Error('Sheet tab "' + tabName + '" not found in spreadsheet ' + ssIdStr);
         }
 
-        let rowsToWrite = combinedRows;
-        if (spooledRows.length > 0 && typeof sheet.getLastRow === "function" && typeof sheet.getRange === "function") {
+        let rowsToWrite = pendingRows || combinedRows;
+        if (pendingRows === null && spooledRows.length > 0 && typeof sheet.getLastRow === "function" && typeof sheet.getRange === "function") {
           const lastRow = sheet.getLastRow();
           const numCols = combinedRows[0] ? combinedRows[0].length : 0;
           const maxCols = typeof sheet.getMaxColumns === "function" ? sheet.getMaxColumns() : numCols;
@@ -473,10 +496,12 @@ var SheetKit = (function() {
           }
         }
 
-        let written = 0;
-        if (rowsToWrite.length > 0) {
-          written = batchAppendRows(sheet, rowsToWrite, chunkSize);
+        pendingRows = rowsToWrite;
+        while (writtenSoFar < pendingRows.length) {
+          const chunk = pendingRows.slice(writtenSoFar, writtenSoFar + chunkSize);
+          writtenSoFar += batchAppendRows(sheet, chunk, chunkSize);
         }
+        const written = writtenSoFar;
 
         if (scriptProps && spooledRows.length > 0 && typeof scriptProps.deleteProperty === "function") {
           scriptProps.deleteProperty(spoolKey);
@@ -501,8 +526,8 @@ var SheetKit = (function() {
       }
     }
 
-    // All retries failed: spool pending rows into PropertiesService for next run
-    let persistedRows = combinedRows.slice();
+    // All retries failed: spool only the rows that have not landed yet into PropertiesService
+    let persistedRows = (pendingRows || combinedRows).slice(writtenSoFar);
     let spooledCount = 0;
     if (scriptProps && typeof scriptProps.setProperty === "function") {
       try {
@@ -522,12 +547,12 @@ var SheetKit = (function() {
     }
 
     if (typeof Logger !== "undefined") {
-      Logger.log('[WARN] appendRowsWithRetry failed after ' + maxRetries + ' attempts for "' + tabName + '"; spooled ' + spooledCount + ' row(s). Error: ' + String(lastError));
+      Logger.log('[WARN] appendRowsWithRetry failed after ' + maxRetries + ' attempts for "' + tabName + '"; wrote ' + writtenSoFar + ' row(s), spooled ' + spooledCount + ' row(s). Error: ' + String(lastError));
     }
 
     return {
       ok: false,
-      written: 0,
+      written: writtenSoFar,
       flushedFromSpool: 0,
       spooled: spooledCount,
       attempts: maxRetries,

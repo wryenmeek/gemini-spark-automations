@@ -1124,16 +1124,26 @@ function handleScriptError(ss, config, contextMessage, error) {
       fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
     };
 
-    if (typeof SparkCore !== "undefined" && SparkCore.upsertAlertTask) {
-      SparkCore.upsertAlertTask(alertCategory, alertTitle, alertBody, alertOptions);
-      return;
-    }
-
     const scriptProps = PropertiesService.getScriptProperties();
     const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
     const alertMarker = '[Spark-Alert: ' + alertCategory + ']';
     const alertKey = 'LAST_ALERT_' + alertCategory;
-    if (scriptProps.getProperty(alertKey) === today) {
+    const alertedToday = scriptProps.getProperty(alertKey) === today;
+
+    if (typeof SparkCore !== "undefined" && SparkCore.upsertAlertTask) {
+      if (alertedToday) {
+        // Daily guard: refresh an open alert task in place, but never create a new task or send
+        // the fallback email again today (a Tasks outage would otherwise email once per failure).
+        SparkCore.upsertAlertTask(alertCategory, alertTitle, alertBody, Object.assign({}, alertOptions, { updateOnly: true }));
+        Logger.log('Suppressed new alert Google Task / email for today (' + alertCategory + '): ' + contextMessage);
+        return;
+      }
+      SparkCore.upsertAlertTask(alertCategory, alertTitle, alertBody, alertOptions);
+      scriptProps.setProperty(alertKey, today);
+      return;
+    }
+
+    if (alertedToday) {
       Logger.log('Suppressed duplicate alert Google Task for today (' + alertCategory + '): ' + contextMessage);
       return;
     }

@@ -1882,6 +1882,96 @@ describe("SparkCore — Shared Library Test Suite", () => {
       ]);
     });
 
+    test("SheetKit.appendRowsWithRetry resumes after the last written chunk on retry and spools only unwritten rows", () => {
+      const sheetRows: any[][] = [["H1", "H2"]];
+      let setValuesCalls = 0;
+      let failOnCall: (n: number) => boolean = () => false;
+
+      const mockSheet = {
+        getLastRow: () => sheetRows.length,
+        getMaxRows: () => 1000,
+        getMaxColumns: () => 10,
+        getRange: () => ({
+          getValues: () => [],
+          setValues: (vals: any[][]) => {
+            setValuesCalls++;
+            if (failOnCall(setValuesCalls)) throw new Error("transient 503");
+            for (const row of vals) sheetRows.push(row);
+          },
+        }),
+      };
+
+      const { context, scriptPropsStore } = loadCoreContext({
+        SpreadsheetApp: {
+          openById: () => ({ getId: () => "ss_chunks", getSheetByName: () => mockSheet }),
+        },
+      });
+
+      const rows = [["a", 1], ["b", 2], ["c", 3], ["d", 4], ["e", 5]];
+
+      // Chunk 2 (call #2) fails once; the retry must not re-append chunk 1.
+      failOnCall = (n) => n === 2;
+      const res = context.appendRowsWithRetry("ss_chunks", "Logs", rows, { chunkSize: 2, maxRetries: 3, backoffMs: 0 });
+      expect(res.ok).toBe(true);
+      expect(res.written).toBe(5);
+      expect(res.attempts).toBe(2);
+      expect(sheetRows.slice(1)).toEqual(rows);
+
+      // Every attempt fails after chunk 1: only the unwritten rows are spooled.
+      sheetRows.length = 1;
+      setValuesCalls = 0;
+      failOnCall = (n) => n >= 2;
+      const failed = context.appendRowsWithRetry("ss_chunks", "Logs", rows, { chunkSize: 2, maxRetries: 2, backoffMs: 0 });
+      expect(failed.ok).toBe(false);
+      expect(failed.written).toBe(2);
+      expect(failed.spooled).toBe(3);
+      expect(sheetRows.slice(1)).toEqual([["a", 1], ["b", 2]]);
+      expect(JSON.parse(scriptPropsStore["SPARK_SPOOL_ss_chunks_Logs"]!)).toEqual([["c", 3], ["d", 4], ["e", 5]]);
+    });
+
+    test("SheetKit.appendRowsWithRetry spool dedupe matches rows read back as Dates and without the sanitizing apostrophe", () => {
+      const ts = "2026-12-15T14:03:22.123Z";
+      // What getValues() returns for rows that already landed: a Date for the timestamp and the
+      // formula-looking text without the leading apostrophe that sanitizeCellValue added.
+      const sheetValues: any[][] = [
+        ["Run Timestamp", "Summary"],
+        [new Date(ts), "=SUM(1,2) payload"],
+      ];
+      const appended: any[][] = [];
+
+      const mockSheet = {
+        getLastRow: () => sheetValues.length,
+        getMaxRows: () => 100,
+        getMaxColumns: () => 10,
+        getRange: (startRow: number, _c: number, numRows: number, numCols: number) => ({
+          getValues: () => sheetValues.slice(startRow - 1, startRow - 1 + numRows).map((r) => r.slice(0, numCols)),
+          setValues: (vals: any[][]) => {
+            for (const row of vals) {
+              appended.push(row);
+              sheetValues.push(row);
+            }
+          },
+        }),
+      };
+
+      const { context, scriptPropsStore } = loadCoreContext({
+        SpreadsheetApp: {
+          openById: () => ({ getId: () => "ss_dedupe", getSheetByName: () => mockSheet }),
+        },
+      });
+
+      scriptPropsStore["SPARK_SPOOL_ss_dedupe_Logs"] = JSON.stringify([
+        [ts, "=SUM(1,2) payload"], // already in the sheet
+        ["2026-12-15T15:00:00.000Z", "new row"],
+      ]);
+
+      const res = context.appendRowsWithRetry("ss_dedupe", "Logs", [], { maxRetries: 1, backoffMs: 0 });
+      expect(res.ok).toBe(true);
+      expect(res.flushedFromSpool).toBe(2);
+      expect(res.written).toBe(1);
+      expect(appended).toEqual([["2026-12-15T15:00:00.000Z", "new row"]]);
+    });
+
     test("Harness.upsertAlertTask inserts once and updates existing uncompleted task in place on repeat alertKey", () => {
       const openTasks: Array<{ id: string; title: string; notes: string; status: string; due?: string }> = [];
       let insertCount = 0;

@@ -280,11 +280,15 @@ var Harness = (function() {
    * If an uncompleted task with the same marker already exists, updates its notes and timestamp
    * in place instead of creating a duplicate task.
    *
+   * With options.updateOnly, only an existing open task is updated: when none is found (or the
+   * Tasks API is unavailable) nothing is created and no fallback email is sent. Callers use this
+   * to keep refreshing an open alert after their own daily alert guard has already fired.
+   *
    * @param {string} alertKey - Stable alert identifier (e.g. 'QUOTA_EXHAUSTED')
    * @param {string} title - Task title
    * @param {string} [notes] - Detailed alert notes
-   * @param {Object} [options] - { taskListId, dueDays, dueIsoString, fallbackEmail }
-   * @returns {Object|null} Created or updated task resource, or null on fallback
+   * @param {Object} [options] - { taskListId, dueDays, dueIsoString, fallbackEmail, updateOnly }
+   * @returns {Object|null} Created or updated task resource, or null on fallback / no-op
    */
   function upsertAlertTask(alertKey, title, notes, options) {
     options = options || {};
@@ -357,6 +361,13 @@ var Harness = (function() {
       if (typeof Logger !== "undefined") {
         Logger.log("[WARN] Google Tasks upsert check failed for " + marker + ": " + err.toString());
       }
+    }
+
+    if (options.updateOnly) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[INFO] No open Google Task alert to update for " + marker + "; updateOnly set, nothing created.");
+      }
+      return null;
     }
 
     return createTaskAlert(title, stampedNotes, options);
