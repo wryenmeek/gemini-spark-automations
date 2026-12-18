@@ -14,6 +14,13 @@
 #       An empty/unknown/unrelated base falls back to head's first parent.
 #       If head is already contained in base (a newer commit was deployed),
 #       nothing is printed so an older commit never overwrites a newer one.
+#   gates <head-sha>
+#       Quality gate: succeed only when every check run and commit status on
+#       <head-sha> has passed (success, neutral or skipped). Fails at once on
+#       any failed, cancelled or timed-out check; waits while checks are still
+#       running, up to GATES_TIMEOUT seconds. The deploy job's own check run is
+#       ignored by name (GATES_IGNORE_CHECK). Needs REPO and gh with a token
+#       that can read checks and statuses.
 #   push <target>...
 #       Run `clasp push --force` for each target in order and append a status
 #       table to $GITHUB_STEP_SUMMARY. If SparkCore fails, consumer projects
@@ -23,6 +30,10 @@
 #   CLASP             clasp binary (default: <repo>/node_modules/.bin/clasp)
 #   GAS_DEPLOY_ROOT   repository root (default: parent of this script)
 #   DEPLOY_MODE, DEPLOY_BASE, DEPLOY_HEAD  shown in the summary header only
+#   GH                gh binary for `gates` (default: gh)
+#   REPO              owner/name for `gates`
+#   GATES_IGNORE_CHECK  check run name to ignore in `gates` (the deploy job)
+#   GATES_TIMEOUT, GATES_INTERVAL  seconds to wait for running checks (600, 20)
 set -euo pipefail
 
 ROOT_DIR="${GAS_DEPLOY_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -115,6 +126,72 @@ cmd_targets() {
   done < <(grep -E '^projects/[^/]+/' <<<"$changed" | cut -d/ -f2 | sort -u)
 }
 
+# Prints one line per check run and commit status: "<kind>\t<name>\t<state>",
+# where state is pass, pending or fail.
+collect_gates() {
+  local sha="$1" gh="${GH:-gh}"
+  "$gh" api "repos/$REPO/commits/$sha/check-runs?filter=latest&per_page=100" --paginate \
+    --jq '.check_runs[] | ["check", .name, (if .status != "completed" then "pending"
+          elif (.conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped") then "pass"
+          else "fail" end)] | @tsv' || return 1
+  "$gh" api "repos/$REPO/commits/$sha/status?per_page=100" \
+    --jq '.statuses[] | ["status", .context, (if .state == "success" then "pass"
+          elif .state == "pending" then "pending" else "fail" end)] | @tsv' || return 1
+}
+
+cmd_gates() {
+  local sha="${1:-}" timeout="${GATES_TIMEOUT:-600}" interval="${GATES_INTERVAL:-20}"
+  local ignore="${GATES_IGNORE_CHECK:-}" started="$SECONDS" lines kind name state
+  if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    log "::error::gates needs a full 40-character commit SHA, got '$sha'."
+    return 2
+  fi
+  if [ -z "${REPO:-}" ]; then
+    log "::error::gates needs REPO (owner/name)."
+    return 2
+  fi
+
+  while :; do
+    if ! lines="$(collect_gates "$sha")"; then
+      log "::error::Could not read the checks for $sha; refusing to deploy."
+      return 1
+    fi
+    local passed=0 pending=() failed=()
+    while IFS=$'\t' read -r kind name state; do
+      [ -n "$kind" ] || continue
+      if [ "$kind" = check ] && [ -n "$ignore" ] && [ "$name" = "$ignore" ]; then
+        continue
+      fi
+      case "$state" in
+        pass) passed=$((passed + 1)) ;;
+        pending) pending+=("$kind: $name") ;;
+        *) failed+=("$kind: $name") ;;
+      esac
+    done <<<"$lines"
+
+    if [ "${#failed[@]}" -gt 0 ]; then
+      log "::error::Not deploying $sha: ${#failed[@]} quality gate(s) did not pass."
+      printf '  failed  %s\n' "${failed[@]}" >&2
+      return 1
+    fi
+    if [ "${#pending[@]}" -eq 0 ]; then
+      if [ "$passed" -eq 0 ]; then
+        log "::error::Not deploying $sha: no checks or statuses were reported for it."
+        return 1
+      fi
+      log "All $passed quality gate(s) on $sha passed."
+      return 0
+    fi
+    if [ $((SECONDS - started)) -ge "$timeout" ]; then
+      log "::error::Not deploying $sha: ${#pending[@]} quality gate(s) still running after ${timeout}s."
+      printf '  running %s\n' "${pending[@]}" >&2
+      return 1
+    fi
+    log "Waiting for ${#pending[@]} quality gate(s) on $sha: ${pending[*]}"
+    sleep "$interval"
+  done
+}
+
 has_script_id() {
   grep -Eq '"scriptId"[[:space:]]*:[[:space:]]*"[^"]+"' "$1/.clasp.json" 2>/dev/null
 }
@@ -191,9 +268,10 @@ main() {
   shift || true
   case "$cmd" in
     targets) cmd_targets "$@" ;;
+    gates) cmd_gates "$@" ;;
     push) cmd_push "$@" ;;
     *)
-      log "usage: $0 targets <base> <head> [selection] | push <target>..."
+      log "usage: $0 targets <base> <head> [selection] | gates <head-sha> | push <target>..."
       return 2
       ;;
   esac

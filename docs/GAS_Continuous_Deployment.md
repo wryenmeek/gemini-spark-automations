@@ -9,7 +9,17 @@
 | **CI Pipeline** finishes with `success` for a **push to `main`** (`workflow_run`) | The exact commit CI tested (`workflow_run.head_sha`), limited to directories changed since the previous deployed commit |
 | **Run workflow** button (`workflow_dispatch`) on `main` | `all` (default), `core` (SparkCore only) or one `projects/<name>` directory, at the tip of `main`. Refused unless a CI run for that commit has passed |
 
-CI runs for pull requests, other branches, `repository_dispatch` or manual CI runs never deploy. Only one deploy runs at a time (`concurrency: deploy-gas`); a queued deploy waits instead of cancelling the running one.
+CI runs for pull requests, other branches, `repository_dispatch` or manual CI runs never deploy.
+
+### Quality gates
+
+Nothing is pushed unless every quality gate on the commit has passed. Before it reads any secret, the job checks every check run (latest attempt of each) and every commit status on the commit through the API (`checks: read`, `statuses: read`):
+
+- Each must end as `success`, `neutral` or `skipped`. A `failure`, `cancelled`, `timed_out`, `action_required` or any other result stops the deploy.
+- Checks that are still running (for example another workflow, or a check from an app) are awaited for up to 10 minutes; if they have not finished by then, the deploy stops.
+- The deploy job's own check run is ignored. If no checks were reported, or the API cannot be read, the deploy stops.
+
+This covers every job in **CI Pipeline** and any other workflow or app check added later, not only the run that triggered the deploy. Re-run the deploy after fixing or re-running a failed check. Only one deploy runs at a time (`concurrency: deploy-gas`); a queued deploy waits instead of cancelling the running one.
 
 ### How changed directories are detected
 
@@ -25,7 +35,7 @@ The workflow names each deploy run `Deploy GAS @ <sha>`. On the next CI success 
 
 The job writes a per-target table (pushed, failed, skipped) to the run's summary page and fails if any target failed.
 
-The logic lives in `scripts/gas_deploy_ci.sh` (`targets` and `push` subcommands) and is covered by `test/deploy_workflow.test.ts`.
+The logic lives in `scripts/gas_deploy_ci.sh` (`gates`, `targets` and `push` subcommands) and is covered by `test/deploy_workflow.test.ts`.
 
 ## One-time setup: the `CLASPRC_JSON` secret
 

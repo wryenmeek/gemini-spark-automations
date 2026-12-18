@@ -9,7 +9,7 @@ const ciPath = path.join(repoRoot, ".github", "workflows", "ci.yml");
 const scriptPath = path.join(repoRoot, "scripts", "gas_deploy_ci.sh");
 
 type Step = { name?: string; uses?: string; run?: string; if?: string; with?: Record<string, any>; env?: Record<string, string> };
-type Job = { if?: string; permissions?: Record<string, string>; steps: Step[]; env?: Record<string, string> };
+type Job = { name?: string; if?: string; permissions?: Record<string, string>; steps: Step[]; env?: Record<string, string> };
 type Workflow = {
   name: string;
   "run-name"?: string;
@@ -61,7 +61,32 @@ describe("deploy-gas.yml workflow safety properties", () => {
 
   test("uses least-privilege, read-only permissions", () => {
     expect(wf.permissions).toEqual({});
-    expect(job.permissions).toEqual({ contents: "read", actions: "read" });
+    expect(job.permissions).toEqual({ contents: "read", actions: "read", checks: "read", statuses: "read" });
+  });
+
+  test("gives the GitHub token only to the steps that call the API", () => {
+    expect(job.env!.GH_TOKEN).toBeUndefined();
+    for (const step of job.steps) {
+      const usesApi = (step.run ?? "").includes("gh api") || (step.run ?? "").includes("gas_deploy_ci.sh gates");
+      if (usesApi) {
+        expect(step.env?.GH_TOKEN).toBe("${{ github.token }}");
+      } else {
+        expect(step.env?.GH_TOKEN).toBeUndefined();
+      }
+    }
+  });
+
+  test("deploys only after every quality gate on the commit passes, for both triggers", () => {
+    const idx = job.steps.findIndex((s) => s.run?.includes("gas_deploy_ci.sh gates"));
+    expect(idx).toBeGreaterThan(0);
+    const gate = job.steps[idx]!;
+    expect(gate.if).toBeUndefined();
+    expect(gate.run).toBe('bash scripts/gas_deploy_ci.sh gates "$HEAD_SHA"');
+    expect(gate.env!.GATES_IGNORE_CHECK).toBe(job.name);
+    const firstSecretOrPush = job.steps.findIndex((s) => s.env?.CLASPRC_JSON || s.run?.includes("gas_deploy_ci.sh push"));
+    const firstBun = job.steps.findIndex((s) => s.uses?.startsWith("oven-sh/setup-bun@"));
+    expect(idx).toBeLessThan(firstSecretOrPush);
+    expect(idx).toBeLessThan(firstBun);
   });
 
   test("never runs two deploys at once and never cancels a running deploy", () => {
@@ -110,11 +135,16 @@ describe("deploy-gas.yml workflow safety properties", () => {
     expect(gate.run).toContain("head_sha=$HEAD_SHA&status=success");
   });
 
-  test("pins actions and Bun like ci.yml and installs clasp from bun.lock", () => {
+  test("pins actions to full commit SHAs of the ci.yml versions, Bun like ci.yml, and installs clasp from bun.lock", () => {
     const ciUses = new Set(Object.values(ci.jobs).flatMap((j) => j.steps.map((s) => s.uses).filter(Boolean)));
+    const raw = fs.readFileSync(workflowPath, "utf8");
     for (const step of job.steps) {
       if (step.uses) {
-        expect(ciUses.has(step.uses)).toBe(true);
+        const [action, ref] = step.uses.split("@");
+        expect(ref).toMatch(/^[0-9a-f]{40}$/);
+        const major = raw.match(new RegExp(`uses: ${action}@${ref} # (v\\d+)\\.`))?.[1];
+        expect(major).toBeDefined();
+        expect(ciUses.has(`${action}@${major}`)).toBe(true);
       }
     }
     const ciBun = Object.values(ci.jobs)
@@ -305,6 +335,133 @@ describe("scripts/gas_deploy_ci.sh", () => {
     } finally {
       write("projects/beta/.clasp.json", clasp("beta-id"));
     }
+  });
+
+  describe("gates", () => {
+    const sha = "a".repeat(40);
+    const own = "clasp push (core first, then changed projects)";
+    let fakeGh: string;
+
+    const run = (name: string, status: string, conclusion: string | null) => ({ name, status, conclusion });
+    const ciPass = [
+      run("Security & Hygiene Gates", "completed", "success"),
+      run("Apps Script & SparkCore Suite", "completed", "success"),
+      run("Python Lint & Wheel Depot Bridge", "completed", "success"),
+    ];
+
+    // Each call to the fake gh reads the next fixture for that endpoint (the last one repeats).
+    function gates(checkPages: object[][], statuses: object[] = [], env: Record<string, string> = {}, arg = sha) {
+      const dir = fs.mkdtempSync(path.join(tmp, "gates-"));
+      const checkFiles = checkPages.map((runs, i) => {
+        const f = path.join(dir, `checks-${i}.json`);
+        fs.writeFileSync(f, JSON.stringify({ total_count: runs.length, check_runs: runs }));
+        return f;
+      });
+      const statusFile = path.join(dir, "status.json");
+      fs.writeFileSync(statusFile, JSON.stringify({ state: "success", total_count: statuses.length, statuses }));
+      return sh(["bash", scriptPath, "gates", arg], repo, {
+        GAS_DEPLOY_ROOT: repo,
+        GH: fakeGh,
+        REPO: "owner/repo",
+        GATES_IGNORE_CHECK: own,
+        GATES_INTERVAL: "0",
+        FAKE_CHECKS: checkFiles.join(":"),
+        FAKE_STATUS: statusFile,
+        FAKE_STATE: path.join(dir, "calls"),
+        ...env,
+      });
+    }
+
+    beforeAll(() => {
+      fakeGh = path.join(tmp, "fake-gh.sh");
+      fs.writeFileSync(
+        fakeGh,
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          '[ -z "${FAKE_GH_FAIL:-}" ] || exit 1',
+          'url="$2"; filter=""',
+          'while [ "$#" -gt 0 ]; do if [ "$1" = --jq ]; then filter="$2"; fi; shift; done',
+          'echo "$url" >> "$FAKE_STATE.urls"',
+          'case "$url" in',
+          '  */check-runs*)',
+          '    n=$(cat "$FAKE_STATE" 2>/dev/null || echo 0); echo $((n + 1)) > "$FAKE_STATE"',
+          '    IFS=: read -ra files <<<"$FAKE_CHECKS"',
+          '    i=$(( n < ${#files[@]} ? n : ${#files[@]} - 1 ))',
+          '    jq -r "$filter" "${files[$i]}" ;;',
+          '  */status*) jq -r "$filter" "$FAKE_STATUS" ;;',
+          "  *) exit 1 ;;",
+          "esac",
+        ].join("\n") + "\n",
+        { mode: 0o755 }
+      );
+    });
+
+    test("passes when every check run and status passed, ignoring the deploy job's own run", () => {
+      const r = gates([[...ciPass, run("CodeQL", "completed", "neutral"), run("optional", "completed", "skipped"), run(own, "in_progress", null)]], [
+        { context: "ci/external", state: "success" },
+      ]);
+      expect(r.code).toBe(0);
+      expect(r.err).toContain("All 6 quality gate(s)");
+    });
+
+    test("asks for the latest attempt of each check on the exact commit", () => {
+      const dir = fs.mkdtempSync(path.join(tmp, "urls-"));
+      gates([ciPass], [], { FAKE_STATE: path.join(dir, "calls") });
+      const urls = fs.readFileSync(path.join(dir, "calls.urls"), "utf8");
+      expect(urls).toContain(`repos/owner/repo/commits/${sha}/check-runs?filter=latest`);
+      expect(urls).toContain(`repos/owner/repo/commits/${sha}/status`);
+    });
+
+    for (const conclusion of ["failure", "cancelled", "timed_out", "action_required", "stale", "startup_failure"]) {
+      test(`refuses to deploy when a check ended as ${conclusion}`, () => {
+        const r = gates([[...ciPass, run("Some gate", "completed", conclusion)]]);
+        expect(r.code).toBe(1);
+        expect(r.err).toContain("did not pass");
+        expect(r.err).toContain("check: Some gate");
+      });
+    }
+
+    test("refuses to deploy when a commit status failed or errored", () => {
+      for (const state of ["failure", "error"]) {
+        const r = gates([ciPass], [{ context: "ext/gate", state }]);
+        expect(r.code).toBe(1);
+        expect(r.err).toContain("status: ext/gate");
+      }
+    });
+
+    test("waits for running checks, then deploys once they pass", () => {
+      const r = gates([[...ciPass, run("Slow gate", "in_progress", null)], [...ciPass, run("Slow gate", "completed", "success")]]);
+      expect(r.code).toBe(0);
+      expect(r.err).toContain("Waiting for 1 quality gate(s)");
+    });
+
+    test("waits for running checks, then refuses if one fails", () => {
+      const r = gates([[...ciPass, run("Slow gate", "queued", null)], [...ciPass, run("Slow gate", "completed", "failure")]]);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("check: Slow gate");
+    });
+
+    test("gives up when checks are still running at the timeout", () => {
+      const r = gates([[...ciPass, run("Stuck gate", "in_progress", null)]], [{ context: "ext/slow", state: "pending" }], { GATES_TIMEOUT: "0" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("still running");
+      expect(r.err).toContain("check: Stuck gate");
+      expect(r.err).toContain("status: ext/slow");
+    });
+
+    test("refuses when no checks were reported or the API cannot be read", () => {
+      expect(gates([[run(own, "in_progress", null)]]).code).toBe(1);
+      const r = gates([ciPass], [], { FAKE_GH_FAIL: "1" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("Could not read the checks");
+    });
+
+    test("rejects anything but a full commit SHA", () => {
+      for (const bad of ["", "abc123", "A".repeat(40), `${sha};id`]) {
+        expect(gates([ciPass], [], {}, bad).code).toBe(2);
+      }
+    });
   });
 
   test("an empty target list writes a nothing-to-deploy summary", () => {

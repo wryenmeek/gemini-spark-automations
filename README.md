@@ -126,4 +126,4 @@ python3 -m pytest tests/
 
 ### Continuous deployment
 
-After **CI Pipeline** passes on a push to `main`, `.github/workflows/deploy-gas.yml` runs `clasp push --force` for the commit CI tested: `core/` (SparkCore) first when it changed, then each changed `projects/<name>/`. It can also be started by hand (**Actions → Deploy Apps Script → Run workflow**) for all targets, SparkCore only, or one project. It needs the `CLASPRC_JSON` repository secret; setup and the token rotation steps are in [`docs/GAS_Continuous_Deployment.md`](docs/GAS_Continuous_Deployment.md).
+After **CI Pipeline** passes on a push to `main`, and only once every other check on that commit has passed too, `.github/workflows/deploy-gas.yml` runs `clasp push --force` for the commit CI tested: `core/` (SparkCore) first when it changed, then each changed `projects/<name>/`. It can also be started by hand (**Actions → Deploy Apps Script → Run workflow**) for all targets, SparkCore only, or one project. It needs the `CLASPRC_JSON` repository secret; setup and the token rotation steps are in [`docs/GAS_Continuous_Deployment.md`](docs/GAS_Continuous_Deployment.md).
