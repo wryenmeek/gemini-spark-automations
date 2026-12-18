@@ -622,10 +622,14 @@ describe("Writing Style Index — manifest & read-only service probes", () => {
       expect(has("Tasks", "tasks", "v1")).toBe(true);
       expect(scopes).toContain("https://www.googleapis.com/auth/tasks");
     }
-    if (/\bGmailApp\./.test(codeSource)) {
-      // Google's GmailApp reference lists https://mail.google.com/ as the scope for its methods.
-      expect(scopes).toContain("https://mail.google.com/");
+    if (/\bGmail\.Users\b/.test(codeSource)) {
+      expect(has("Gmail", "gmail", "v1")).toBe(true);
+      expect(scopes).toContain("https://www.googleapis.com/auth/gmail.readonly");
     }
+    // Gmail access stays read-only: no full-mailbox scope and no GmailApp calls (GmailApp needs mail.google.com).
+    expect(scopes).not.toContain("https://mail.google.com/");
+    expect(scopes.filter((s) => s.includes("/auth/gmail.") && !s.endsWith("gmail.readonly"))).toEqual([]);
+    expect(codeSource).not.toMatch(/\bGmailApp\./);
     if (/\bDocumentApp\.openById\b/.test(codeSource)) {
       expect(scopes.some((s) => s.startsWith("https://www.googleapis.com/auth/documents"))).toBe(true);
     }
@@ -634,7 +638,7 @@ describe("Writing Style Index — manifest & read-only service probes", () => {
     }
   });
 
-  test("probeReadOnlyServiceAccess calls only read methods on Drive.Revisions, Drive.Comments, and GmailApp", () => {
+  test("probeReadOnlyServiceAccess calls only read methods on Drive.Revisions, Drive.Comments, and Gmail.Users.Messages", () => {
     const reads: string[] = [];
     const forbid = (name: string) => () => {
       throw new Error("write attempted: " + name);
@@ -658,40 +662,63 @@ describe("Writing Style Index — manifest & read-only service probes", () => {
         delete: forbid("Comments.delete"),
       },
     };
-    const GmailApp = {
-      search: (q: string, start: number, max: number) => {
-        reads.push(`GmailApp.search:${q}:${start}:${max}`);
-        return [{}];
+    const Gmail = {
+      Users: {
+        Messages: {
+          list: (userId: string, opts: any) => {
+            reads.push(`Gmail.Users.Messages.list:${userId}:${opts.q}:${opts.maxResults}:${opts.fields}`);
+            return { messages: [{ id: "m1" }] };
+          },
+          send: forbid("Gmail.Users.Messages.send"),
+          modify: forbid("Gmail.Users.Messages.modify"),
+          trash: forbid("Gmail.Users.Messages.trash"),
+        },
+        Drafts: { create: forbid("Gmail.Users.Drafts.create") },
       },
-      sendEmail: forbid("GmailApp.sendEmail"),
-      createDraft: forbid("GmailApp.createDraft"),
     };
-    const { context, logs } = loadWritingStyle({ mocks: { Drive, GmailApp } });
+    const { context, logs } = loadWritingStyle({ mocks: { Drive, Gmail } });
     const results = context.probeReadOnlyServiceAccess("FILE_ID_0000000000000000000000");
     expect(JSON.parse(JSON.stringify(results))).toEqual({
       "Drive.Revisions.list": true,
       "Drive.Comments.list": true,
-      "GmailApp.search": true,
+      "Gmail.Users.Messages.list": true,
     });
     expect(reads).toEqual([
       "Revisions.list:FILE_ID_0000000000000000000000:1",
       "Comments.list:FILE_ID_0000000000000000000000:1:comments(id)",
-      "GmailApp.search:in:sent:0:1",
+      "Gmail.Users.Messages.list:me:in:sent:1:messages(id)",
     ]);
     expect(logs.filter((l) => l.startsWith("[PASS]")).length).toBe(3);
   });
 
   test("probeReadOnlyServiceAccess reports each missing service without stopping the others", () => {
-    const GmailApp = {
-      search: () => {
-        throw new Error("Required permissions: https://mail.google.com/");
+    const { context, logs } = loadWritingStyle({ mocks: {} });
+    const results = JSON.parse(JSON.stringify(context.probeReadOnlyServiceAccess("FILE_ID")));
+    expect(results).toEqual({
+      "Drive.Revisions.list": false,
+      "Drive.Comments.list": false,
+      "Gmail.Users.Messages.list": false,
+    });
+    expect(logs.some((l) => l.includes("[FAIL] Drive.Revisions.list") && l.includes("Drive Advanced Service (v3) is not enabled"))).toBe(true);
+    expect(
+      logs.some((l) => l.includes("[FAIL] Gmail.Users.Messages.list") && l.includes("Gmail Advanced Service (v1) is not enabled")),
+    ).toBe(true);
+  });
+
+  test("probeReadOnlyServiceAccess reports a Gmail permission error from the read-only call", () => {
+    const Gmail = {
+      Users: {
+        Messages: {
+          list: () => {
+            throw new Error("Request had insufficient authentication scopes.");
+          },
+        },
       },
     };
-    const { context, logs } = loadWritingStyle({ mocks: { GmailApp } });
+    const { context, logs } = loadWritingStyle({ mocks: { Gmail } });
     const results = JSON.parse(JSON.stringify(context.probeReadOnlyServiceAccess("FILE_ID")));
-    expect(results).toEqual({ "Drive.Revisions.list": false, "Drive.Comments.list": false, "GmailApp.search": false });
-    expect(logs.some((l) => l.includes("[FAIL] Drive.Revisions.list") && l.includes("Drive Advanced Service (v3) is not enabled"))).toBe(true);
-    expect(logs.some((l) => l.includes("[FAIL] GmailApp.search") && l.includes("mail.google.com"))).toBe(true);
+    expect(results["Gmail.Users.Messages.list"]).toBe(false);
+    expect(logs.some((l) => l.includes("[FAIL] Gmail.Users.Messages.list") && l.includes("insufficient authentication scopes"))).toBe(true);
   });
 
   test("testDryRun runs the read-only probes even when an earlier check fails", () => {
@@ -700,11 +727,11 @@ describe("Writing Style Index — manifest & read-only service probes", () => {
       Revisions: { list: () => (reads.push("rev"), { revisions: [] }) },
       Comments: { list: () => (reads.push("com"), { comments: [] }) },
     };
-    const GmailApp = { search: () => (reads.push("gmail"), []) };
+    const Gmail = { Users: { Messages: { list: () => (reads.push("gmail"), { messages: [] }) } } };
     const { context, logs } = loadWritingStyle({
       mocks: {
         Drive,
-        GmailApp,
+        Gmail,
         SpreadsheetApp: {
           openById: () => {
             throw new Error("spreadsheet unavailable");
