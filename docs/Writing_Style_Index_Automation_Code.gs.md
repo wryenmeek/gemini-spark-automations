@@ -1527,7 +1527,8 @@ function testDryRun() {
 
 /**
  * Read-only probes for the services the corpus phases depend on: Drive v3 Advanced Service
- * (Revisions, Comments) and GmailApp. Each probe reads at most one item and never writes.
+ * (Revisions, Comments) and the Gmail v1 Advanced Service (read-only scope). Each probe reads at
+ * most one item and never writes.
  * A failing probe logs [FAIL] and does not stop the others. Returns { service: boolean }.
  */
 function probeReadOnlyServiceAccess(fileId) {
@@ -1558,9 +1559,12 @@ function probeReadOnlyServiceAccess(fileId) {
     const res = Drive.Comments.list(fileId, { pageSize: 1, includeDeleted: false, fields: 'comments(id)' });
     return ((res && res.comments) || []).length + ' comment(s) returned';
   });
-  probe('GmailApp.search', function() {
-    const threads = GmailApp.search('in:sent', 0, 1);
-    return (threads || []).length + ' sent thread(s) returned';
+  probe('Gmail.Users.Messages.list', function() {
+    if (typeof Gmail === 'undefined' || !Gmail.Users || !Gmail.Users.Messages) {
+      throw new Error('Gmail Advanced Service (v1) is not enabled; add it under Services (+) as "Gmail".');
+    }
+    const res = Gmail.Users.Messages.list('me', { q: 'in:sent', maxResults: 1, fields: 'messages(id)' });
+    return ((res && res.messages) || []).length + ' sent message(s) returned';
   });
   return results;
 }
