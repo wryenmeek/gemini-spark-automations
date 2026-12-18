@@ -10,6 +10,10 @@ name: Deploy Apps Script
 #   ("Deploy GAS @ <sha>"), falling back to head's first parent.
 # - workflow_dispatch: redeploy main (all targets, SparkCore only, or one
 #   project). Refuses to run unless CI already passed for that commit.
+# - Either way, nothing is pushed unless every quality gate on the commit has
+#   passed: every check run and commit status must be success, neutral or
+#   skipped (scripts/gas_deploy_ci.sh gates). A failed, cancelled or timed-out
+#   check stops the deploy; running checks are awaited for up to 10 minutes.
 #
 # Setup and token rotation: docs/GAS_Continuous_Deployment.md
 
@@ -60,18 +64,19 @@ jobs:
         && github.event.workflow_run.head_repository.full_name == github.repository)
       || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
+      checks: read
+      statuses: read
     env:
       HEAD_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
       SELECTION: ${{ inputs.project }}
       REPO: ${{ github.repository }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout the commit CI tested
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
@@ -79,6 +84,8 @@ jobs:
 
       - name: Require a passing CI run for this commit (manual dispatch)
         if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           passed="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&status=success&per_page=1" --jq '.total_count')"
@@ -87,9 +94,17 @@ jobs:
             exit 1
           fi
 
+      - name: Require every quality gate on this commit to pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATES_IGNORE_CHECK: clasp push (core first, then changed projects)
+        run: bash scripts/gas_deploy_ci.sh gates "$HEAD_SHA"
+
       - name: Resolve previous deployed commit
         id: base
         if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           base=""
@@ -122,7 +137,7 @@ jobs:
 
       - name: Setup Bun Runtime
         if: steps.plan.outputs.count != '0'
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
 
