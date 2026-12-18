@@ -336,8 +336,9 @@ function runScanBatch() {
       const ownerEmail = file.getOwner() ? file.getOwner().getEmail() : 'Unknown';
       const parentId = getPrimaryParentId(file);
 
-      // Ownership gates RULE 2 (below) and every description tag write.
+      // Ownership gates RULE 2 (below) and, through canTagFile, every description tag write.
       const isOwned = ownerEmail.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase();
+      recordFileOwnership(fileId, isOwned);
       let authorship = null;
 
       // Zero-Token Self-Referential Style Artifact & Calendar Auto-Reply Gatekeeper
@@ -422,8 +423,10 @@ function runScanBatch() {
       // Zero-Token AI-Generated Provenance Marker Gatekeeper (Rule 1)
       if (hasAiProvenanceMarker(textContent)) {
         try {
-          if (isOwned) tagAsAiGenerated(fileId, 'gemini_spark', []);
-        } catch (_tagErr) {}
+          tagAsAiGenerated(fileId, 'gemini_spark', []);
+        } catch (_tagErr) {
+          Logger.log('[WARN] tagAsAiGenerated failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+        }
         rejectedRows.push([
           fileName,
           todayStr,
@@ -447,7 +450,7 @@ function runScanBatch() {
         rejectedRows.push([
           fileName,
           todayStr,
-          'Wryen Meek (' + ownerEmail + ')',
+          isOwned ? 'Wryen Meek (' + ownerEmail + ')' : ownerEmail,
           'Below Minimum Length / Non-Substantive',
           'Self',
           'Working Notes / Short Fragment',
@@ -469,8 +472,10 @@ function runScanBatch() {
         // RULE 1: GenAI & Automated Output Disambiguation
         if (classification.isAiGenerated) {
           try {
-            if (isOwned) tagAsAiGenerated(fileId, 'gemini_classifier', [classification.topic]);
-          } catch (_tagErr) {}
+            tagAsAiGenerated(fileId, 'gemini_classifier', [classification.topic]);
+          } catch (_tagErr) {
+            Logger.log('[WARN] tagAsAiGenerated failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+          }
           rejectedRows.push([
             fileName,
             todayStr,
@@ -562,7 +567,7 @@ function runScanBatch() {
             rejectedRows.push([
               fileName,
               todayStr,
-              'Wryen Meek (' + ownerEmail + ')',
+              isOwned ? 'Wryen Meek (' + ownerEmail + ')' : ownerEmail,
               'Classification Failed Repeatedly',
               'Self & Operations',
               'Unclassified Document',
@@ -912,8 +917,9 @@ function syncApprovedReviewsFromQueue() {
         try {
           const approvedFile = DriveApp.getFileById(fileId);
           const approvedOwner = approvedFile.getOwner() ? approvedFile.getOwner().getEmail() : '';
-          // Never stamp metadata onto a co-authored file someone else owns.
-          if (approvedOwner.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase()) tagAsHumanAuthored(approvedFile, {
+          // Never stamp metadata onto a co-authored file someone else owns (canTagFile enforces it).
+          recordFileOwnership(approvedFile.getId(), approvedOwner.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase());
+          tagAsHumanAuthored(approvedFile, {
             topic: classification.topic,
             style: classification.style,
             confidenceScore: Number(row[10] || 1)
@@ -1809,10 +1815,29 @@ function callGeminiAPI(payload, apiKey, modelOrLadder, options) {
 }
 
 /**
+ * Ownership of each file seen in this execution, recorded where its owner is read. Every description tag write
+ * (tagAsAiGenerated, tagAsHumanAuthored) checks canTagFile, so no tagging path, including one added later, can
+ * stamp a file Wryen does not own or whose owner this run never checked.
+ */
+const FILE_OWNERSHIP = new Map();
+
+function recordFileOwnership(fileId, isOwned) {
+  FILE_OWNERSHIP.set(fileId, !!isOwned);
+}
+
+function canTagFile(fileId) {
+  if (FILE_OWNERSHIP.get(fileId) === true) return true;
+  Logger.log('[SKIP_TAG] Not tagging ' + fileId + ': ' +
+    (FILE_OWNERSHIP.has(fileId) ? 'not owned by the primary user' : 'owner not checked in this run'));
+  return false;
+}
+
+/**
  * Stamps a Drive file as AI-generated in its Schema v1 JSONL description (preserving existing metadata).
- * Delegates to SparkCore.tagAsAiGenerated if available.
+ * Delegates to SparkCore.tagAsAiGenerated if available. Files Wryen does not own are never tagged (canTagFile).
  */
 function tagAsAiGenerated(fileId, generatorName, extraTags) {
+  if (!canTagFile(fileId)) return null;
   if (typeof SparkCore !== "undefined" && SparkCore.tagAsAiGenerated) {
     return SparkCore.tagAsAiGenerated(fileId, generatorName, extraTags);
   }
@@ -1842,6 +1867,7 @@ function tagAsAiGenerated(fileId, generatorName, extraTags) {
  * Delegates to SparkCore.updateFileMetadata if available.
  */
 function tagAsHumanAuthored(file, classification) {
+  if (!canTagFile(file.getId())) return null;
   const extraTags = [classification && classification.topic, classification && classification.style].filter(Boolean);
   const updates = {
     schema_v: 1,

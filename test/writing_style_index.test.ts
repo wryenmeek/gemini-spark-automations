@@ -1499,6 +1499,71 @@ describe("Writing Style Index — Phase 2 three-way routing", () => {
     expect(driveCalls.some((c) => c.includes("SHARED_PLAIN"))).toBe(true);
   });
 
+  test("the provenance-marker tag path stamps owned files only", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const ss = seededSpreadsheet(readContract(boot.context));
+    const marked = words(200) + " spark-provenance: ai_generated";
+    const files = [
+      makeFile({ id: "OWNED_MARKED_000000000000000000000", name: "Owned Marked", text: marked }),
+      makeFile({ id: "SHARED_MARKED_00000000000000000000", name: "Shared Marked", owner: "partner@example.com", text: marked }),
+    ];
+    const Drive = driveFake({ SHARED_MARKED_00000000000000000000: { meta: { modifiedByMeTime: "2025-01-01T00:00:00Z" } } }, []);
+    const { context, logs } = loadWritingStyle({ ss, files, mocks: { Drive, UrlFetchApp: geminiFake({}) } });
+    context.scanAndIndexWritingSamples();
+    expect(dataRows(ss, "Rejected Files", 1).map((r) => r[0]).sort()).toEqual(["Owned Marked", "Shared Marked"]);
+    expect(JSON.parse(files[0]!.getDescription()).author_type).toBe("ai_generated");
+    expect(files[1]!.getDescription()).toBe("");
+    expect(logs.some((l) => l.startsWith("[SKIP_TAG] Not tagging SHARED_MARKED") && l.includes("not owned"))).toBe(true);
+  });
+
+  test("every tag write goes through canTagFile: unchecked or non-owned files are never tagged, whatever the call site", () => {
+    const owned = makeFile({ id: "OWNED_DIRECT_000000000000000000000", name: "Owned Direct" });
+    const shared = makeFile({ id: "SHARED_DIRECT_00000000000000000000", name: "Shared Direct", owner: "partner@example.com" });
+    const unchecked = makeFile({ id: "UNCHECKED_DIRECT_00000000000000000", name: "Unchecked Direct" });
+    const { context } = loadWritingStyle({ files: [owned, shared, unchecked] });
+    context.recordFileOwnership(owned.getId(), true);
+    context.recordFileOwnership(shared.getId(), false);
+    for (const f of [owned, shared, unchecked]) {
+      // e.g. a later pre-screen call such as tagAsAiGenerated(fileId, 'gemini_decision', [])
+      context.tagAsAiGenerated(f.getId(), "gemini_decision", []);
+    }
+    expect(JSON.parse(owned.getDescription()).author_type).toBe("ai_generated");
+    expect(shared.getDescription()).toBe("");
+    expect(unchecked.getDescription()).toBe("");
+    context.tagAsHumanAuthored(shared, classification());
+    context.tagAsHumanAuthored(unchecked, classification());
+    expect(shared.getDescription()).toBe("");
+    expect(unchecked.getDescription()).toBe("");
+  });
+
+  test("Rejected Files rows for co-authored files someone else owns do not carry Wryen's author label", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const files = [
+      makeFile({ id: "SHARED_SHORT_000000000000000000000", name: "Shared Short", owner: "partner@example.com", text: words(20) }),
+      makeFile({ id: "SHARED_FAILS_000000000000000000000", name: "Shared Fails", owner: "partner@example.com", text: words(200) }),
+      makeFile({ id: "OWNED_FAILS_0000000000000000000000", name: "Owned Fails", text: words(200) }),
+    ];
+    const Drive = driveFake({
+      SHARED_SHORT_000000000000000000000: { meta: { modifiedByMeTime: "2025-01-01T00:00:00Z" } },
+      SHARED_FAILS_000000000000000000000: { meta: { modifiedByMeTime: "2025-01-01T00:00:00Z" } },
+    }, []);
+    const noCandidate = { status: 200, body: JSON.stringify({ candidates: [{ finishReason: "OTHER" }] }) };
+    const { context } = loadWritingStyle({
+      ss, files,
+      mocks: { Drive, UrlFetchApp: geminiFake({ "Shared Fails": noCandidate, "Owned Fails": noCandidate }) },
+    });
+    // One attempt is enough to reject; the config value comes from DEFAULT_CONFIG, so lower it for this run.
+    vm.runInContext("DEFAULT_CONFIG.MAX_CLASSIFICATION_ATTEMPTS = 1", context);
+    context.scanAndIndexWritingSamples();
+    const authorIdx = 2;
+    const byName = Object.fromEntries(dataRows(ss, "Rejected Files", 1).map((r) => [r[0], r[authorIdx]]));
+    expect(byName["Shared Short"]).toBe("partner@example.com");
+    expect(byName["Shared Fails"]).toBe("partner@example.com");
+    expect(byName["Owned Fails"]).toBe(`Wryen Meek (${OWNER})`);
+  });
+
   test("approving a co-authored queue row does not tag the other owner's file", () => {
     const { ss, contract, files } = runRouting();
     const queue = ss.sheet("Review_Queue");
