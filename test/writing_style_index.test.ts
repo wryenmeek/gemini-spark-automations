@@ -954,6 +954,9 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
 
   const live = (t: TriggerEntry[]) => t.filter((x) => !x.deleted);
 
+  // A 200 answer with no candidate text is a failure specific to this file's content.
+  const NO_CANDIDATE = { status: 200, body: JSON.stringify({ candidates: [{ finishReason: "OTHER" }] }) };
+
   test("historical backfill saves a cursor, schedules a 1-minute continuation, and resumes from it", () => {
     const { ss, triggers } = setup();
     const historical = essays("HIST", 12);
@@ -1087,10 +1090,10 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     expect(props.BACKFILL_LAST_COMPLETED).toBeDefined();
   });
 
-  test("no continuation is scheduled when a batch makes no progress (non-quota failures)", () => {
+  test("no continuation is scheduled when a batch makes no progress (file-specific failures)", () => {
     const { ss, triggers } = setup();
     const failing: Record<string, any> = {};
-    for (let i = 0; i < 12; i++) failing[`HIST Essay ${i}`] = { status: 500, body: "Internal error" };
+    for (let i = 0; i < 12; i++) failing[`HIST Essay ${i}`] = NO_CANDIDATE;
     const { context, props } = loadWritingStyle({
       ss, historicalFiles: essays("HIST", 12), triggers, mocks: { UrlFetchApp: geminiFake(failing) },
     });
@@ -1099,11 +1102,11 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     expect(live(triggers)).toEqual([]);
   });
 
-  test("a file that keeps failing classification (non-quota) is rejected after MAX_CLASSIFICATION_ATTEMPTS so the delta cursor advances", () => {
+  test("a file that keeps failing classification (file-specific) is rejected after MAX_CLASSIFICATION_ATTEMPTS so the delta cursor advances", () => {
     const { ss, triggers } = setup();
     const delta = essays("DELTA", 12);
     const failing: Record<string, any> = {};
-    for (let i = 0; i < 12; i++) failing[`DELTA Essay ${i}`] = { status: 500, body: "Internal error" };
+    for (let i = 0; i < 12; i++) failing[`DELTA Essay ${i}`] = NO_CANDIDATE;
     const start = "2026-12-01T00:00:00.000Z";
 
     let props: Record<string, string> = { LAST_RUN_TIMESTAMP: start };
@@ -1133,6 +1136,135 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     run4.context.continueBackfillScan();
     expect(run4.props.LAST_RUN_TIMESTAMP).not.toBe(start);
     expect(Object.keys(JSON.parse(run4.props.CLASSIFICATION_FAILURES!)).length).toBe(2);
+  });
+
+  /** Runs the same failing delta batch `runs` times and returns the final props and the logs of the last run. */
+  function runRepeatedly(answer: any, runs: number, opts: { mocks?: Record<string, any> } = {}) {
+    const { ss, triggers } = setup();
+    const start = "2026-12-01T00:00:00.000Z";
+    const delta = essays("DELTA", 3);
+    let props: Record<string, string> = { LAST_RUN_TIMESTAMP: start };
+    let logs: string[] = [];
+    let calls: string[] = [];
+    for (let run = 1; run <= runs; run++) {
+      calls = [];
+      const r = loadWritingStyle({
+        ss, files: delta, historicalFiles: essays("HIST", 2), triggers, props: { ...props },
+        mocks: { UrlFetchApp: geminiFake({ "DELTA Essay 1": answer }, calls), ...(opts.mocks || {}) },
+      });
+      r.context.scanAndIndexWritingSamples();
+      props = { ...r.props };
+      logs = r.logs;
+    }
+    return { ss, triggers, props, logs, calls, start };
+  }
+
+  for (const [label, answer] of [
+    ["HTTP 401", { status: 401, body: JSON.stringify({ error: { code: 401, status: "UNAUTHENTICATED" } }) }],
+    ["HTTP 403", { status: 403, body: JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED" } }) }],
+    ["HTTP 400 invalid API key", {
+      status: 400,
+      body: JSON.stringify({ error: { code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT", details: [{ reason: "API_KEY_INVALID" }] } }),
+    }],
+  ] as const) {
+    test(`a Gemini key/auth error (${label}) halts the run like quota and never counts against the file`, () => {
+      const { ss, triggers, props, logs, calls, start } = runRepeatedly(answer, 4);
+      expect(calls).toEqual(["DELTA Essay 1"]); // last run: halted at the failing file; Essay 2 never reached
+      expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
+      expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+      expect(props.LAST_RUN_TIMESTAMP).toBe(start);
+      expect(live(triggers)).toEqual([]);
+      expect(logs.some((l) => l.startsWith("[HALT] Gemini API key/auth error"))).toBe(true);
+      expect(logs.some((l) => l.includes("Gemini API Key or Auth Error (Pipeline Paused)"))).toBe(true);
+    });
+  }
+
+  test("a missing GEMINI_API_KEY halts the run without counting against any file", () => {
+    const { ss, triggers } = setup();
+    const { context, props, logs } = loadWritingStyle({
+      ss, files: essays("DELTA", 3), triggers, props: { GEMINI_API_KEY: "", LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" },
+      mocks: { UrlFetchApp: geminiFake({}) },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+    expect(props.LAST_RUN_TIMESTAMP).toBe("2026-12-01T00:00:00.000Z");
+    expect(logs.some((l) => l.startsWith("[HALT] Gemini API key/auth error"))).toBe(true);
+  });
+
+  for (const [label, answer] of [
+    ["HTTP 500", { status: 500, body: "Internal error" }],
+    ["HTTP 502", { status: 502, body: "Bad gateway" }],
+    ["HTTP 504", { status: 504, body: "Gateway timeout" }],
+  ] as const) {
+    test(`a transient Gemini error (${label}) halts the batch, keeps the cursors and never counts against the file`, () => {
+      const { ss, props, logs, calls, start } = runRepeatedly(answer, 4);
+      expect(calls).toEqual(["DELTA Essay 1"]); // last run: halted at the failing file; Essay 2 never reached
+      expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
+      expect(dataRows(ss, "Master Index", 2).map((r) => r[0])).toEqual(["DELTA Essay 0"]);
+      expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+      expect(props.LAST_RUN_TIMESTAMP).toBe(start);
+      expect(logs.some((l) => l.includes("Gemini API Transient Error (Batch Halted)"))).toBe(true);
+    });
+  }
+
+  test("a network exception from UrlFetchApp is transient and never counts against the file", () => {
+    let n = 0;
+    const fetch = (_url: string, opts: any) => {
+      n++;
+      if (n === 2) throw new Error("Exception: Address unavailable: https://generativelanguage.googleapis.com");
+      return geminiFake({}).fetch(_url, opts);
+    };
+    const { ss, triggers } = setup();
+    const { context, props, logs } = loadWritingStyle({
+      ss, files: essays("DELTA", 3), triggers, props: { LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" },
+      mocks: { UrlFetchApp: { fetch } },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+    expect(props.LAST_RUN_TIMESTAMP).toBe("2026-12-01T00:00:00.000Z");
+    expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
+    expect(logs.some((l) => l.includes("Gemini API Transient Error (Batch Halted)"))).toBe(true);
+  });
+
+  test("a transient halt in the historical pass keeps the backfill cursor before the failing file", () => {
+    const { ss, triggers } = setup();
+    const { context, props } = loadWritingStyle({
+      ss, historicalFiles: essays("HIST", 5), triggers, props: { BACKFILL_CONTINUATION_TOKEN: "HIST:1" },
+      mocks: { UrlFetchApp: geminiFake({ "HIST Essay 2": { status: 500, body: "Internal error" } }) },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(props.BACKFILL_CONTINUATION_TOKEN).toBe("HIST:1");
+    expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+    expect(live(triggers).map((t) => t.handler)).toEqual(["continueBackfillScan"]); // retried soon, progress was made
+  });
+
+  test("a file-specific failure (no candidate text, non-key HTTP 400) counts toward MAX_CLASSIFICATION_ATTEMPTS", () => {
+    const badRequest = { status: 400, body: JSON.stringify({ error: { code: 400, message: "Request contains an invalid argument.", status: "INVALID_ARGUMENT" } }) };
+    for (const answer of [NO_CANDIDATE, badRequest]) {
+      const one = runRepeatedly(answer, 1);
+      expect(JSON.parse(one.props.CLASSIFICATION_FAILURES!)).toEqual({ [`DELTA_${"1".padStart(28, "0")}`]: 1 });
+      const three = runRepeatedly(answer, 3);
+      expect(dataRows(three.ss, "Rejected Files", 1).map((r) => r[3])).toEqual(["Classification Failed Repeatedly"]);
+      expect(three.props.CLASSIFICATION_FAILURES).toBeUndefined();
+    }
+  });
+
+  test("classifyGeminiFailure sorts error strings by kind", () => {
+    const { context } = loadWritingStyle();
+    const kind = (m: string) => context.classifyGeminiFailure("Error: " + m);
+    expect(kind('Gemini API client error on "m" (HTTP 401): x')).toBe("auth");
+    expect(kind('Gemini API client error on "m" (HTTP 403): x')).toBe("auth");
+    expect(kind('Gemini API client error on "m" (HTTP 400): {"reason":"API_KEY_INVALID"}')).toBe("auth");
+    expect(kind("GEMINI_API_KEY script property missing")).toBe("auth");
+    expect(kind('Model "m" hit daily quota limit (HTTP 429): x')).toBe("quota");
+    expect(kind('Model "m" quota/throttle exhausted (HTTP 503): x')).toBe("quota");
+    expect(kind("All Gemini models in dynamic ladder failed or exhausted quota")).toBe("quota");
+    expect(kind('Model "m" returned HTTP 500: x')).toBe("transient");
+    expect(kind('Model "m" returned HTTP 408: x')).toBe("transient");
+    expect(kind('Exception calling model "m": Exception: Address unavailable')).toBe("transient");
+    expect(kind('Model "m" returned no candidate text.')).toBe("file");
+    expect(kind('Gemini API client error on "m" (HTTP 400): Request contains an invalid argument.')).toBe("file");
+    expect(kind('Model "m" returned HTTP 404: not found')).toBe("file");
   });
 
   test("scanAndIndexWritingSamples skips when another scan holds the script lock", () => {

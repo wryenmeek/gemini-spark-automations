@@ -100,7 +100,8 @@ const DEFAULT_CONFIG = {
     'Accepted:', 'Declined:', 'Tentative:', 'Updated invitation:', 'Canceled event:'
   ],
   CONTINUATION_DELAY_MS: 60 * 1000,
-  // A file whose Gemini classification fails (non-quota) this many times is logged to Rejected Files and
+  // A file whose Gemini classification fails for a file-specific reason (not quota, API key/auth or a transient
+  // 5xx/network error) this many times is logged to Rejected Files and
   // skipped, so a persistently failing file cannot hold the delta cursor (LAST_RUN_TIMESTAMP) back forever.
   MAX_CLASSIFICATION_ATTEMPTS: 3,
   SHEETS: {
@@ -319,9 +320,11 @@ function continueBackfillScan() {
  * One scan batch over Drive files (with Rule 0 historical backfill).
  * The delta window only advances once the delta pass is exhausted, and the historical pass resumes from a
  * PropertiesService cursor (BACKFILL_CONTINUATION_TOKEN). While work remains, a 1-minute continuation
- * trigger is scheduled; a 429/quota failure halts the chain without advancing either cursor. A file whose
- * classification fails for another reason MAX_CLASSIFICATION_ATTEMPTS times is logged to Rejected Files and
- * skipped, so it cannot keep the delta pass from finishing.
+ * trigger is scheduled; a 429/quota failure halts the chain without advancing either cursor. A Gemini API
+ * key/auth failure halts the same way, and a transient failure (5xx, network) halts the batch with both cursors
+ * kept; neither counts against the file. A file whose classification fails for a file-specific reason
+ * MAX_CLASSIFICATION_ATTEMPTS times is logged to Rejected Files and skipped, so it cannot keep the delta pass
+ * from finishing.
  */
 function runScanBatch() {
   const ss = SpreadsheetApp.openById(DEFAULT_CONFIG.SPREADSHEET_ID);
@@ -357,7 +360,7 @@ function runScanBatch() {
   const todayStr = Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyy-MM-dd');
   let geminiEvaluatedCount = 0;
   let scannedCount = 0;
-  let haltReason = null; // 'budget' | 'quota' | null
+  let haltReason = null; // 'budget' | 'quota' | 'auth' | 'transient' | null
   const zeroTokenScanLimit = Math.max(50, config.BATCH_SIZE * 5);
 
   const budget = typeof SparkCore !== "undefined" && SparkCore.createExecutionBudget
@@ -573,18 +576,24 @@ function runScanBatch() {
         }
       } catch (classifyErr) {
         const errStr = classifyErr.toString();
-        const isQuotaFailure =
-          errStr.includes('exhausted quota') ||
-          errStr.includes('daily quota') ||
-          errStr.includes('quota/throttle exhausted') ||
-          errStr.includes('QUOTA') ||
-          errStr.includes('quota') ||
-          errStr.includes('429');
-        if (isQuotaFailure) {
+        const failureKind = classifyGeminiFailure(errStr);
+        if (failureKind === 'auth') {
+          // A bad, expired or missing API key fails every file the same way: halt, and never count it against the file.
+          handleScriptError(ss, config, 'Gemini API Key or Auth Error (Pipeline Paused)', classifyErr);
+          Logger.log('Breaking out of file processing loop due to a Gemini API key/auth error.');
+          haltReason = 'auth';
+          break;
+        } else if (failureKind === 'quota') {
           handleScriptError(ss, config, 'Gemini API Quota Exhausted (Pipeline Paused)', classifyErr);
           Logger.log('Breaking out of file processing loop due to Gemini API quota exhaustion.');
           // callGeminiAPI also gives up (with a quota-worded error) when the run's time budget expires
           haltReason = (budget && budget.isTimeExpiring()) ? 'budget' : 'quota';
+          break;
+        } else if (failureKind === 'transient') {
+          // A 5xx or network failure is an outage, not a problem with this file: stop the batch, keep the cursors.
+          handleScriptError(ss, config, 'Gemini API Transient Error (Batch Halted)', classifyErr);
+          Logger.log('Breaking out of file processing loop due to a transient Gemini API error; the file is retried next run.');
+          haltReason = (budget && budget.isTimeExpiring()) ? 'budget' : 'transient';
           break;
         } else {
           handleScriptError(ss, config, 'Classification failure: ' + fileName, classifyErr);
@@ -638,13 +647,18 @@ function runScanBatch() {
     if (deltaExhausted) {
       scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
     }
-    const backfillRemaining = historicalFiles && haltReason !== 'quota'
-      ? saveBackfillCursor(scriptProps, historicalFiles)
+    // A quota, auth or transient halt leaves the backfill cursor before the file it stopped on, so that file is retried.
+    const keepBackfillCursor = haltReason === 'quota' || haltReason === 'auth' || haltReason === 'transient';
+    const backfillRemaining = historicalFiles
+      ? (keepBackfillCursor ? true : saveBackfillCursor(scriptProps, historicalFiles))
       : false;
     const madeProgress = rejectedRows.length + masterRows.length + queueRows.length > 0;
     if (haltReason === 'quota') {
       clearBackfillContinuationTriggers();
       Logger.log('[HALT] Gemini quota exhausted; continuation chain stopped. Cursors kept for the next scheduled run.');
+    } else if (haltReason === 'auth') {
+      clearBackfillContinuationTriggers();
+      Logger.log('[HALT] Gemini API key/auth error; continuation chain stopped. Cursors kept for the next scheduled run.');
     } else if ((!deltaExhausted || backfillRemaining) && madeProgress) {
       scheduleBackfillContinuation(config.CONTINUATION_DELAY_MS || 60 * 1000);
     } else {
@@ -659,7 +673,38 @@ function runScanBatch() {
 }
 
 /**
- * Reads the per-file count of non-quota Gemini classification failures (CLASSIFICATION_FAILURES, JSON).
+ * Sorts a classification error into 'auth' (missing, invalid or expired API key; HTTP 401/403), 'quota'
+ * (429 / quota-worded, including callGeminiAPI's time-budget give-up), 'transient' (HTTP 5xx or 408, or a
+ * fetch/network exception) or 'file' (anything else, such as no candidate text or a non-key HTTP 400).
+ * Only 'file' failures count toward MAX_CLASSIFICATION_ATTEMPTS.
+ */
+function classifyGeminiFailure(errStr) {
+  const msg = String(errStr || '');
+  if (
+    msg.includes('GEMINI_API_KEY script property missing') ||
+    /\(HTTP 40[13]\)/.test(msg) ||
+    (/\(HTTP 400\)/.test(msg) && /API[_ ]?KEY/i.test(msg))
+  ) {
+    return 'auth';
+  }
+  if (
+    msg.includes('exhausted quota') ||
+    msg.includes('daily quota') ||
+    msg.includes('quota/throttle exhausted') ||
+    msg.includes('QUOTA') ||
+    msg.includes('quota') ||
+    msg.includes('429')
+  ) {
+    return 'quota';
+  }
+  if (/returned HTTP (5\d\d|408)\b/.test(msg) || msg.includes('Exception calling model')) {
+    return 'transient';
+  }
+  return 'file';
+}
+
+/**
+ * Reads the per-file count of file-specific Gemini classification failures (CLASSIFICATION_FAILURES, JSON).
  */
 function loadClassificationFailures(scriptProps) {
   try {
