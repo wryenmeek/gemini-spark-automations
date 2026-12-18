@@ -92,6 +92,18 @@ const DEFAULT_CONFIG = {
     'receipt', 'invoice', 'outline', 'draft_temp', 'expense', 'billing',
     'raw_transcript', 'cleaned_transcript', 'statblock', 'code.gs'
   ],
+  // Title prefixes for self-referential style artifacts and calendar auto-replies (never Wryen's prose samples)
+  EXCLUDED_TITLE_PREFIXES: [
+    'Writing Style Guide - Voice Card',
+    '2017–2026 Workspace Corpus Sample',
+    '2017-2026 Workspace Corpus Sample',
+    'Accepted:', 'Declined:', 'Tentative:', 'Updated invitation:', 'Canceled event:'
+  ],
+  CONTINUATION_DELAY_MS: 60 * 1000,
+  // A file whose Gemini classification fails for a file-specific reason (not quota, API key/auth or a transient
+  // 5xx/network error) this many times is logged to Rejected Files and
+  // skipped, so a persistently failing file cannot hold the delta cursor (LAST_RUN_TIMESTAMP) back forever.
+  MAX_CLASSIFICATION_ATTEMPTS: 3,
   SHEETS: {
     MASTER_INDEX: 'Master Index',
     REVIEW_QUEUE: 'Review_Queue',
@@ -141,7 +153,8 @@ function setupAllTriggers() {
     'syncApprovedReviewsFromQueue',
     'syncWeeklyReviewTasks',
     'runMonthlyTaxonomyClustering',
-    'dailyStyleIndexUpdate'
+    'dailyStyleIndexUpdate',
+    'continueBackfillScan'
   ];
 
   if (typeof SparkCore !== "undefined" && SparkCore.clearTriggers) {
@@ -279,9 +292,41 @@ function ensureAuxiliaryTabsExist(ss, config) {
 }
 
 /**
- * Main daily pipeline for searching and processing Drive files (with Rule 0 historical backfill).
+ * Main daily pipeline entry point. Holds the script lock so the daily trigger and a backfill
+ * continuation trigger never scan at the same time.
  */
 function scanAndIndexWritingSamples() {
+  const lock = (typeof LockService !== 'undefined') ? LockService.getScriptLock() : null;
+  if (lock && !lock.tryLock(1000)) {
+    Logger.log('[LOCKED] Another Writing Style Index scan is running; skipping this invocation.');
+    return;
+  }
+  try {
+    runScanBatch();
+  } finally {
+    if (lock) lock.releaseLock();
+  }
+}
+
+/**
+ * Handler for the one-shot continuation trigger installed by scheduleBackfillContinuation().
+ * Kept separate from scanAndIndexWritingSamples so clearing continuation triggers never removes the daily trigger.
+ */
+function continueBackfillScan() {
+  scanAndIndexWritingSamples();
+}
+
+/**
+ * One scan batch over Drive files (with Rule 0 historical backfill).
+ * The delta window only advances once the delta pass is exhausted, and the historical pass resumes from a
+ * PropertiesService cursor (BACKFILL_CONTINUATION_TOKEN). While work remains, a 1-minute continuation
+ * trigger is scheduled; a 429/quota failure halts the chain without advancing either cursor. A Gemini API
+ * key/auth failure halts the same way, and a transient failure (5xx, network) halts the batch with both cursors
+ * kept; neither counts against the file. A file whose classification fails for a file-specific reason
+ * MAX_CLASSIFICATION_ATTEMPTS times is logged to Rejected Files and skipped, so it cannot keep the delta pass
+ * from finishing.
+ */
+function runScanBatch() {
   const ss = SpreadsheetApp.openById(DEFAULT_CONFIG.SPREADSHEET_ID);
   const config = loadSystemConfig(ss);
   const existingFileIds = getIndexedFileIds(ss, config);
@@ -315,16 +360,21 @@ function scanAndIndexWritingSamples() {
   const todayStr = Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyy-MM-dd');
   let geminiEvaluatedCount = 0;
   let scannedCount = 0;
+  let haltReason = null; // 'budget' | 'quota' | 'auth' | 'transient' | null
   const zeroTokenScanLimit = Math.max(50, config.BATCH_SIZE * 5);
 
   const budget = typeof SparkCore !== "undefined" && SparkCore.createExecutionBudget
     ? SparkCore.createExecutionBudget(config.MAX_RUN_TIME_MS || 240000)
     : null;
 
+  const maxClassificationAttempts = config.MAX_CLASSIFICATION_ATTEMPTS || DEFAULT_CONFIG.MAX_CLASSIFICATION_ATTEMPTS;
+  const classificationFailures = loadClassificationFailures(scriptProps);
+
   function processFileIterator(files) {
     while (files.hasNext() && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       if (budget && budget.isTimeExpiring()) {
         Logger.log('[BUDGET_EXPIRED] Execution runtime budget limit reached (' + (budget.getElapsedMs() / 1000).toFixed(1) + 's). Halting scan safely.');
+        haltReason = 'budget';
         break;
       }
       const file = files.next();
@@ -351,6 +401,24 @@ function scanAndIndexWritingSamples() {
           'Collaborator Document',
           'Neutral & Informational',
           'Owned by ' + ownerEmail + '; fails Rule 2 (requires Wryen authorship).',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        continue;
+      }
+
+      // Zero-Token Self-Referential Style Artifact & Calendar Auto-Reply Gatekeeper
+      if (isExcludedTitlePrefix(fileName, config.EXCLUDED_TITLE_PREFIXES)) {
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Wryen Meek / Automated System',
+          'Zero-Token Gatekeeper Filter',
+          'Self & Operations',
+          'Self-Referential Style Artifact / Calendar Auto-Reply',
+          'Structured Reference / Template',
+          'Functional & Objective',
+          'Excluded by title prefix (self-referential style guide, corpus sample, or calendar auto-reply).',
           fileUrl,
           'Excluded [FolderID:' + parentId + ']'
         ]);
@@ -502,33 +570,66 @@ function scanAndIndexWritingSamples() {
           ]);
           logEvalRecord(ss, config, file, classification, 'QUEUED_FOR_REVIEW');
         }
+        delete classificationFailures[fileId];
         if (!budget || !budget.isTimeExpiring()) {
           Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
         }
       } catch (classifyErr) {
         const errStr = classifyErr.toString();
-        const isQuotaFailure =
-          errStr.includes('exhausted quota') ||
-          errStr.includes('daily quota') ||
-          errStr.includes('quota/throttle exhausted') ||
-          errStr.includes('QUOTA') ||
-          errStr.includes('quota') ||
-          errStr.includes('429');
-        if (isQuotaFailure) {
+        const failureKind = classifyGeminiFailure(errStr);
+        if (failureKind === 'auth') {
+          // A bad, expired or missing API key fails every file the same way: halt, and never count it against the file.
+          handleScriptError(ss, config, 'Gemini API Key or Auth Error (Pipeline Paused)', classifyErr);
+          Logger.log('Breaking out of file processing loop due to a Gemini API key/auth error.');
+          haltReason = 'auth';
+          break;
+        } else if (failureKind === 'quota') {
           handleScriptError(ss, config, 'Gemini API Quota Exhausted (Pipeline Paused)', classifyErr);
           Logger.log('Breaking out of file processing loop due to Gemini API quota exhaustion.');
+          // callGeminiAPI also gives up (with a quota-worded error) when the run's time budget expires
+          haltReason = (budget && budget.isTimeExpiring()) ? 'budget' : 'quota';
+          break;
+        } else if (failureKind === 'transient') {
+          // A 5xx or network failure is an outage, not a problem with this file: stop the batch, keep the cursors.
+          handleScriptError(ss, config, 'Gemini API Transient Error (Batch Halted)', classifyErr);
+          Logger.log('Breaking out of file processing loop due to a transient Gemini API error; the file is retried next run.');
+          haltReason = (budget && budget.isTimeExpiring()) ? 'budget' : 'transient';
           break;
         } else {
           handleScriptError(ss, config, 'Classification failure: ' + fileName, classifyErr);
+          const attempts = (classificationFailures[fileId] || 0) + 1;
+          if (attempts >= maxClassificationAttempts) {
+            delete classificationFailures[fileId];
+            rejectedRows.push([
+              fileName,
+              todayStr,
+              'Wryen Meek (' + ownerEmail + ')',
+              'Classification Failed Repeatedly',
+              'Self & Operations',
+              'Unclassified Document',
+              'Unclassified',
+              'Neutral & Informational',
+              'Gemini classification failed ' + attempts + ' times (last error: ' + errStr.slice(0, 200) +
+                '); skipped so the scan can advance. Delete this row to retry the file.',
+              fileUrl,
+              'Excluded [FolderID:' + parentId + ']'
+            ]);
+          } else {
+            classificationFailures[fileId] = attempts;
+          }
         }
       }
     }
   }
 
   try {
-    processFileIterator(DriveApp.searchFiles(deltaQuery));
-    if (geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
-      processFileIterator(DriveApp.searchFiles(historicalQuery));
+    const deltaFiles = DriveApp.searchFiles(deltaQuery);
+    processFileIterator(deltaFiles);
+    const deltaExhausted = !haltReason && !deltaFiles.hasNext();
+    let historicalFiles = null;
+    if (deltaExhausted && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
+      historicalFiles = openBackfillIterator(scriptProps, historicalQuery);
+      processFileIterator(historicalFiles);
     }
 
     if (rejectedRows.length > 0) {
@@ -540,14 +641,160 @@ function scanAndIndexWritingSamples() {
     if (queueRows.length > 0) {
       appendRowsInBatch(ss.getSheetByName(config.SHEETS.REVIEW_QUEUE), queueRows);
     }
+    saveClassificationFailures(scriptProps, classificationFailures);
 
-    scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
+    // Cursors advance only after this batch's rows are written, and never past a quota failure.
+    if (deltaExhausted) {
+      scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
+    }
+    // A quota, auth or transient halt leaves the backfill cursor before the file it stopped on, so that file is retried.
+    const keepBackfillCursor = haltReason === 'quota' || haltReason === 'auth' || haltReason === 'transient';
+    const backfillRemaining = historicalFiles
+      ? (keepBackfillCursor ? true : saveBackfillCursor(scriptProps, historicalFiles))
+      : false;
+    const madeProgress = rejectedRows.length + masterRows.length + queueRows.length > 0;
+    if (haltReason === 'quota') {
+      clearBackfillContinuationTriggers();
+      Logger.log('[HALT] Gemini quota exhausted; continuation chain stopped. Cursors kept for the next scheduled run.');
+    } else if (haltReason === 'auth') {
+      clearBackfillContinuationTriggers();
+      Logger.log('[HALT] Gemini API key/auth error; continuation chain stopped. Cursors kept for the next scheduled run.');
+    } else if ((!deltaExhausted || backfillRemaining) && madeProgress) {
+      scheduleBackfillContinuation(config.CONTINUATION_DELAY_MS || 60 * 1000);
+    } else {
+      clearBackfillContinuationTriggers();
+    }
     Logger.log(
       `Completed scanAndIndexWritingSamples. Scanned: ${scannedCount}, GeminiEvaluated: ${geminiEvaluatedCount}, Master: ${masterRows.length}, Queued: ${queueRows.length}, Rejected: ${rejectedRows.length}`
     );
   } catch (err) {
     handleScriptError(ss, config, 'Drive search pipeline failed', err);
   }
+}
+
+/**
+ * Sorts a classification error into 'auth' (missing, invalid or expired API key; HTTP 401/403), 'quota'
+ * (429 / quota-worded, including callGeminiAPI's time-budget give-up), 'transient' (HTTP 5xx or 408, or a
+ * fetch/network exception) or 'file' (anything else, such as no candidate text or a non-key HTTP 400).
+ * Only 'file' failures count toward MAX_CLASSIFICATION_ATTEMPTS.
+ */
+function classifyGeminiFailure(errStr) {
+  const msg = String(errStr || '');
+  if (
+    msg.includes('GEMINI_API_KEY script property missing') ||
+    /\(HTTP 40[13]\)/.test(msg) ||
+    (/\(HTTP 400\)/.test(msg) && /API[_ ]?KEY/i.test(msg))
+  ) {
+    return 'auth';
+  }
+  if (
+    msg.includes('exhausted quota') ||
+    msg.includes('daily quota') ||
+    msg.includes('quota/throttle exhausted') ||
+    msg.includes('QUOTA') ||
+    msg.includes('quota') ||
+    msg.includes('429')
+  ) {
+    return 'quota';
+  }
+  if (/returned HTTP (5\d\d|408)\b/.test(msg) || msg.includes('Exception calling model')) {
+    return 'transient';
+  }
+  return 'file';
+}
+
+/**
+ * Reads the per-file count of file-specific Gemini classification failures (CLASSIFICATION_FAILURES, JSON).
+ */
+function loadClassificationFailures(scriptProps) {
+  try {
+    const parsed = JSON.parse(scriptProps.getProperty('CLASSIFICATION_FAILURES') || '{}');
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+/**
+ * Persists the per-file failure counts, dropping the oldest entries if the JSON nears the 9 KB property limit.
+ */
+function saveClassificationFailures(scriptProps, failures) {
+  const ids = Object.keys(failures || {});
+  if (ids.length === 0) {
+    scriptProps.deleteProperty('CLASSIFICATION_FAILURES');
+    return;
+  }
+  let kept = ids;
+  let serialized = JSON.stringify(failures);
+  while (serialized.length > 8500 && kept.length > 0) {
+    kept = kept.slice(1);
+    const trimmed = {};
+    kept.forEach(id => { trimmed[id] = failures[id]; });
+    serialized = JSON.stringify(trimmed);
+  }
+  scriptProps.setProperty('CLASSIFICATION_FAILURES', serialized);
+}
+
+/**
+ * Opens the Rule 0 historical iterator, resuming from the saved DriveApp continuation token when present.
+ * A stale or invalid token is discarded and the search starts again from the beginning.
+ */
+function openBackfillIterator(scriptProps, historicalQuery) {
+  const token = scriptProps.getProperty('BACKFILL_CONTINUATION_TOKEN');
+  if (token) {
+    try {
+      return DriveApp.continueFileIterator(token);
+    } catch (e) {
+      Logger.log('[BACKFILL] Saved continuation token rejected (' + e.toString() + '); restarting historical scan.');
+      scriptProps.deleteProperty('BACKFILL_CONTINUATION_TOKEN');
+    }
+  }
+  return DriveApp.searchFiles(historicalQuery);
+}
+
+/**
+ * Persists the historical iterator position. Returns true while files remain. Once the corpus is
+ * exhausted the token is cleared (the next scheduled run walks it again from the start, skipping indexed
+ * files zero-token and retrying any that failed classification) and BACKFILL_LAST_COMPLETED is stamped.
+ */
+function saveBackfillCursor(scriptProps, files) {
+  if (files.hasNext()) {
+    scriptProps.setProperty('BACKFILL_CONTINUATION_TOKEN', files.getContinuationToken());
+    return true;
+  }
+  scriptProps.deleteProperty('BACKFILL_CONTINUATION_TOKEN');
+  scriptProps.setProperty('BACKFILL_LAST_COMPLETED', new Date().toISOString());
+  Logger.log('[BACKFILL] Historical corpus walk finished; cursor cleared.');
+  return false;
+}
+
+/**
+ * Replaces any pending continuation trigger with one that fires after delayMs (default 1 minute).
+ */
+function scheduleBackfillContinuation(delayMs) {
+  clearBackfillContinuationTriggers();
+  ScriptApp.newTrigger('continueBackfillScan').timeBased().after(delayMs || 60 * 1000).create();
+  Logger.log('[BACKFILL] Work remains; continuation scheduled in ' + Math.round((delayMs || 60 * 1000) / 1000) + 's.');
+}
+
+function clearBackfillContinuationTriggers() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'continueBackfillScan') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+}
+
+/**
+ * Zero-token check for self-referential style artifacts and calendar auto-replies by title prefix.
+ */
+function isExcludedTitlePrefix(title, prefixes) {
+  const normalized = String(title || '').trim().toLowerCase();
+  if (!normalized || !prefixes || prefixes.length === 0) return false;
+  return prefixes.some(p => {
+    const prefix = String(p || '').trim().toLowerCase();
+    return prefix && normalized.indexOf(prefix) === 0;
+  });
 }
 
 /**
@@ -817,17 +1064,20 @@ function normalizeYearOrDateCell(val, fullDate) {
 }
 
 /**
- * Batch row appender.
+ * Batch row appender. Target cells are formatted as plain text ('@') before values are written so
+ * IDs, years ('2025'), and leading '=', '+', '-' never get coerced into numbers, dates, or formulas.
  * Delegates to SparkCore.SheetKit.batchAppendRows.
  */
 function appendRowsInBatch(sheet, rows) {
   if (typeof SparkCore !== "undefined" && SparkCore.batchAppendRows) {
-    return SparkCore.batchAppendRows(sheet, rows);
+    return SparkCore.batchAppendRows(sheet, rows, undefined, { numberFormat: '@' });
   }
   if (!sheet || rows.length === 0) return;
   const lastRow = sheet.getLastRow();
   const numCols = rows[0].length;
-  sheet.getRange(lastRow + 1, 1, rows.length, numCols).setValues(rows);
+  const range = sheet.getRange(lastRow + 1, 1, rows.length, numCols);
+  range.setNumberFormat('@');
+  range.setValues(rows);
 }
 
 /**
@@ -904,21 +1154,17 @@ function isTitleExcluded(title, keywords) {
 }
 
 /**
- * Extracts raw prose from Google Docs, Slides, or plain text/markdown files up to character limit
+ * Extracts raw prose from Google Docs (all tabs), Slides (shapes, tables, speaker notes),
+ * or plain text/markdown files up to character limit
  */
 function extractFileText(file, maxLength) {
   try {
     const mime = file.getMimeType();
     let text = '';
     if (mime === MimeType.GOOGLE_DOCS || mime === 'application/vnd.google-apps.document') {
-      text = DocumentApp.openById(file.getId()).getBody().getText();
+      text = extractDocText(DocumentApp.openById(file.getId()));
     } else if (mime === MimeType.GOOGLE_SLIDES || mime === 'application/vnd.google-apps.presentation') {
-      const pres = SlidesApp.openById(file.getId());
-      pres.getSlides().forEach(slide => {
-        slide.getShapes().forEach(shape => {
-          if (shape.getText()) text += shape.getText().asString() + '\n';
-        });
-      });
+      text = extractSlidesText(SlidesApp.openById(file.getId()));
     } else {
       text = file.getBlob().getDataAsString();
     }
@@ -927,6 +1173,64 @@ function extractFileText(file, maxLength) {
     Logger.log('Error extracting text for ' + file.getName() + ': ' + err.toString());
     return '';
   }
+}
+
+/**
+ * Joins the body text of every document tab (child tabs included, depth-first).
+ * Falls back to getBody().getText() when the tabs API is unavailable or every tab is empty.
+ */
+function extractDocText(doc) {
+  if (typeof doc.getTabs === 'function') {
+    const tabBlocks = [];
+    const collectTabs = (tabs) => {
+      (tabs || []).forEach(tab => {
+        const docTab = tab.asDocumentTab();
+        if (docTab) {
+          const txt = docTab.getBody().getText().trim();
+          if (txt) tabBlocks.push(txt);
+        }
+        if (typeof tab.getChildTabs === 'function') collectTabs(tab.getChildTabs());
+      });
+    };
+    collectTabs(doc.getTabs());
+    if (tabBlocks.length > 0) return tabBlocks.join('\n\n');
+  }
+  return doc.getBody().getText();
+}
+
+/**
+ * Extracts per-slide text from shapes and table cells, plus speaker notes as `[Speaker Notes]: ...`.
+ */
+function extractSlidesText(pres) {
+  const blocks = [];
+  pres.getSlides().forEach((slide, idx) => {
+    const slideLines = [];
+    slide.getPageElements().forEach(el => {
+      const type = el.getPageElementType();
+      if (type === SlidesApp.PageElementType.SHAPE) {
+        const txt = el.asShape().getText().asString().trim();
+        if (txt) slideLines.push(txt);
+      } else if (type === SlidesApp.PageElementType.TABLE) {
+        const table = el.asTable();
+        for (let r = 0; r < table.getNumRows(); r++) {
+          const rowCells = [];
+          for (let c = 0; c < table.getNumColumns(); c++) {
+            const cellTxt = table.getCell(r, c).getText().asString().trim();
+            if (cellTxt) rowCells.push(cellTxt);
+          }
+          if (rowCells.length > 0) slideLines.push(rowCells.join(' | '));
+        }
+      }
+    });
+    const notesShape = slide.getNotesPage().getSpeakerNotesShape();
+    const notesTxt = notesShape ? notesShape.getText().asString().trim() : '';
+    if (slideLines.length > 0 || notesTxt) {
+      let block = '[Slide ' + (idx + 1) + ']\n' + slideLines.join('\n');
+      if (notesTxt) block += '\n[Speaker Notes]: ' + notesTxt;
+      blocks.push(block);
+    }
+  });
+  return blocks.join('\n\n');
 }
 
 /**
