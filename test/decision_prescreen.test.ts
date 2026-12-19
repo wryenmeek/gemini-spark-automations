@@ -349,7 +349,7 @@ function makeSpreadsheet(initial: Record<string, any[][]>) {
 describe("writing-style-index scanAndIndexWritingSamples with the Rule 1 pre-screen", () => {
   const prose = (seed: string) => Array.from({ length: 200 }, (_, i) => `${seed}${i % 7}`).join(" ");
 
-  function runScan(decide: (title: string) => { code: number; body: any }) {
+  function runScan(decide: (title: string) => { code: number; body: any }, extraSheets: Record<string, any[][]> = {}) {
     const owner = "owner@example.invalid";
     const files = [
       { id: "1AiAiAiAiAiAiAiAiAiAiAiAiAiAiAi", name: "Generated Spec", text: prose("spec") },
@@ -374,6 +374,7 @@ describe("writing-style-index scanAndIndexWritingSamples with the Rule 1 pre-scr
     const { ss, sheets, chain } = makeSpreadsheet({
       "Master Index": [["Title"], ["Header row 2"]],
       "Rejected Files": [["Title"]],
+      ...extraSheets,
     });
     let searchCount = 0;
     const loaded = loadContext(
@@ -459,6 +460,24 @@ describe("writing-style-index scanAndIndexWritingSamples with the Rule 1 pre-scr
     expect(ungated.length).toBe(src.match(/if \(isOwned\) \{\s*try \{\s*tagAsAiGenerated\(fileId, 'gemini_decision'/g)!.length);
   });
 
+  test("the scan's rejection cut-off comes from AI_REJECTION_CONFIDENCE_THRESHOLD, not CONFIDENCE_THRESHOLD", () => {
+    const header = ["Setting Key", "Value", "Description"];
+    const decide = (title: string) =>
+      title === "Generated Spec" ? decideResponse("ai_generated", 0.8) : decideResponse("human_authored", 0.95);
+
+    // A lowered auto-index bar with no AI_REJECTION row: the 0.90 default keeps the 0.80 answer.
+    const lowered = runScan(decide, { System_Config: [header, ["CONFIDENCE_THRESHOLD", "0.5", ""]] });
+    expect(lowered.sheets["Rejected Files"]!.slice(1)).toEqual([]);
+    expect(lowered.generateCalls).toBe(2);
+
+    // An AI_REJECTION row at 0.75 rejects the same answer.
+    const tuned = runScan(decide, {
+      System_Config: [header, ["CONFIDENCE_THRESHOLD", "0.9", ""], ["AI_REJECTION_CONFIDENCE_THRESHOLD", "0.75", ""]],
+    });
+    expect(tuned.sheets["Rejected Files"]!.slice(1).map((r) => r[0])).toEqual(["Generated Spec"]);
+    expect(tuned.generateCalls).toBe(1);
+  });
+
   test("when the Decisions API fails, every sample falls back to full extraction", () => {
     const run = runScan(() => ({ code: 500, body: "internal" }));
     expect(run.decideCalls).toBe(2);
@@ -466,5 +485,77 @@ describe("writing-style-index scanAndIndexWritingSamples with the Rule 1 pre-scr
     expect(run.sheets["Rejected Files"]!.slice(1)).toEqual([]);
     expect(run.sheets["Master Index"]!.slice(2).map((r) => r[0])).toEqual(["Generated Spec", "Field Notes Essay"]);
     expect(run.logs.some((l) => l.includes("[RULE1_PRESCREEN] Skipped") && l.includes("HTTP_500"))).toBe(true);
+  });
+});
+
+// The AI-rejection cut-off is its own System_Config setting, so lowering CONFIDENCE_THRESHOLD
+// (auto-index bar) does not also reject human writing at lower pre-screen confidence.
+describe("writing-style-index AI_REJECTION_CONFIDENCE_THRESHOLD", () => {
+  const header = ["Setting Key", "Value", "Description"];
+
+  function loadConfig(rows: any[][] | null) {
+    const loaded = loadContext(() => ({ code: 404, body: "" }), { withPipeline: true });
+    const { ss, sheets, chain } = makeSpreadsheet(rows ? { System_Config: [header, ...rows] } : {});
+    loaded.context.SpreadsheetApp = { newDataValidation: () => chain };
+    return { config: loaded.context.loadSystemConfig(ss), sheets, context: loaded.context };
+  }
+
+  test("defaults to the current CONFIDENCE_THRESHOLD default", () => {
+    const { context } = loadConfig(null);
+    const defaults = vm.runInContext("DEFAULT_CONFIG", context);
+    expect(defaults.AI_REJECTION_CONFIDENCE_THRESHOLD).toBe(0.9);
+    expect(defaults.AI_REJECTION_CONFIDENCE_THRESHOLD).toBe(defaults.CONFIDENCE_THRESHOLD);
+  });
+
+  test("a new System_Config tab is seeded with the setting at its default", () => {
+    const { config, sheets } = loadConfig(null);
+    const row = sheets["System_Config"]!.find((r) => r[0] === "AI_REJECTION_CONFIDENCE_THRESHOLD");
+    expect(row?.[1]).toBe("0.9");
+    expect(config.AI_REJECTION_CONFIDENCE_THRESHOLD).toBe(0.9);
+  });
+
+  test("a live sheet without the row falls back to the default, even when CONFIDENCE_THRESHOLD is edited", () => {
+    const { config } = loadConfig([["CONFIDENCE_THRESHOLD", "0.6", ""]]);
+    expect(config.CONFIDENCE_THRESHOLD).toBe(0.6);
+    expect(config.AI_REJECTION_CONFIDENCE_THRESHOLD).toBe(0.9);
+  });
+
+  test("a valid sheet value is used and leaves CONFIDENCE_THRESHOLD alone", () => {
+    const { config } = loadConfig([
+      ["CONFIDENCE_THRESHOLD", "0.9", ""],
+      ["AI_REJECTION_CONFIDENCE_THRESHOLD", "0.97", ""],
+    ]);
+    expect(config.AI_REJECTION_CONFIDENCE_THRESHOLD).toBe(0.97);
+    expect(config.CONFIDENCE_THRESHOLD).toBe(0.9);
+    expect(loadConfig([["AI_REJECTION_CONFIDENCE_THRESHOLD", 0.75, ""]]).config.AI_REJECTION_CONFIDENCE_THRESHOLD).toBe(0.75);
+    expect(loadConfig([["AI_REJECTION_CONFIDENCE_THRESHOLD", "1", ""]]).config.AI_REJECTION_CONFIDENCE_THRESHOLD).toBe(1);
+  });
+
+  test("blank, non-numeric, or out-of-range values fall back to the default", () => {
+    for (const bad of ["", "  ", "high", "1.5", "-0.1", "90", "NaN", "0.8x"]) {
+      expect(loadConfig([["AI_REJECTION_CONFIDENCE_THRESHOLD", bad, ""]]).config.AI_REJECTION_CONFIDENCE_THRESHOLD).toBe(0.9);
+    }
+  });
+
+  test("prescreenRule1WithDecisions rejects by the new setting, not CONFIDENCE_THRESHOLD", () => {
+    function verdict(confidence: number, config: Record<string, number>) {
+      const loaded = loadContext(() => decideResponse("ai_generated", confidence), { withPipeline: true });
+      loaded.props["GEMINI_API_KEY"] = "k";
+      return loaded.context.prescreenRule1WithDecisions("Some text", "Doc", config);
+    }
+    // Lowering the auto-index bar does not lower the rejection bar.
+    expect(verdict(0.8, { CONFIDENCE_THRESHOLD: 0.5, AI_REJECTION_CONFIDENCE_THRESHOLD: 0.95 })).toEqual(
+      expect.objectContaining({ isAiGenerated: false, hasAmbiguity: true })
+    );
+    // Raising the auto-index bar does not raise the rejection bar.
+    expect(verdict(0.85, { CONFIDENCE_THRESHOLD: 0.99, AI_REJECTION_CONFIDENCE_THRESHOLD: 0.8 })).toEqual(
+      expect.objectContaining({ isAiGenerated: true, hasAmbiguity: false })
+    );
+    // A config without the key (or with a bad value) uses the 0.90 default.
+    expect(verdict(0.85, { CONFIDENCE_THRESHOLD: 0.5 })).toEqual(expect.objectContaining({ isAiGenerated: false }));
+    expect(verdict(0.92, { CONFIDENCE_THRESHOLD: 0.99 })).toEqual(expect.objectContaining({ isAiGenerated: true }));
+    expect(verdict(0.85, { CONFIDENCE_THRESHOLD: 0.5, AI_REJECTION_CONFIDENCE_THRESHOLD: 7 })).toEqual(
+      expect.objectContaining({ isAiGenerated: false })
+    );
   });
 });
