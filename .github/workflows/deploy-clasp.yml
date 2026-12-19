@@ -1,0 +1,137 @@
+name: Deploy Apps Script (clasp)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "core/**"
+      - "projects/**"
+      - ".github/workflows/deploy-clasp.yml"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Project path to deploy (all, core, or projects/<name>)"
+        required: true
+        default: "all"
+      run_deploy:
+        description: "Run clasp deploy (create versioned deployment) after push"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: deploy-clasp-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Run tests before deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Install dependencies (if lockfile exists)
+        run: |
+          if [ -f "package.json" ]; then
+            bun install --frozen-lockfile || bun install
+          fi
+      - name: Run bun test
+        run: bun test
+
+  deploy:
+    name: Push and deploy via clasp
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install clasp
+        run: npm install -g @google/clasp
+      - name: Write ~/.clasprc.json from secret
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+        run: |
+          if [ -z "$CLASPRC_JSON" ]; then
+            echo "::error::Missing CLASPRC_JSON repository secret."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$CLASPRC_JSON" > "$HOME/.clasprc.json"
+      - name: Detect clasp projects to deploy
+        id: targets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          PROJECTS=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_TARGET" != "all" ]; then
+            if [ ! -f "$INPUT_TARGET/.clasp.json" ]; then
+              echo "::error::No .clasp.json found in $INPUT_TARGET"
+              exit 1
+            fi
+            PROJECTS+=("$INPUT_TARGET")
+          else
+            ALL_CLASP=$(find core projects -maxdepth 2 -name ".clasp.json" -exec dirname {} \; 2>/dev/null | sort -u)
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              while IFS= read -r dir; do
+                [ -n "$dir" ] && PROJECTS+=("$dir")
+              done <<< "$ALL_CLASP"
+            else
+              CHANGED=$(git diff --name-only HEAD~1 HEAD)
+              while IFS= read -r dir; do
+                [ -z "$dir" ] && continue
+                if echo "$CHANGED" | grep -q "^${dir}/"; then
+                  PROJECTS+=("$dir")
+                elif echo "$CHANGED" | grep -q "^\.github/workflows/deploy-clasp\.yml$"; then
+                  PROJECTS+=("$dir")
+                fi
+              done <<< "$ALL_CLASP"
+            fi
+          fi
+          if [ "${#PROJECTS[@]}" -eq 0 ]; then
+            echo "list=" >> "$GITHUB_OUTPUT"
+          else
+            LIST=$(printf '%s ' "${PROJECTS[@]}")
+            echo "list=${LIST% }" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push and deploy each project
+        if: steps.targets.outputs.list != ''
+        env:
+          TARGET_LIST: ${{ steps.targets.outputs.list }}
+          RUN_DEPLOY: ${{ github.event_name == 'push' || inputs.run_deploy }}
+          DEPLOY_DESC: "main@${{ github.sha }}"
+        run: |
+          set -euo pipefail
+          for dir in $TARGET_LIST; do
+            echo "::group::Deploying $dir"
+            (
+              cd "$dir"
+              clasp push --force
+              if [ "$RUN_DEPLOY" = "true" ]; then
+                if [ -f ".clasp-deployment-id" ]; then
+                  DEP_ID=$(tr -d '[:space:]' < .clasp-deployment-id)
+                  clasp deploy --deploymentId "$DEP_ID" --description "$DEPLOY_DESC"
+                else
+                  clasp deploy --description "$DEPLOY_DESC"
+                fi
+              fi
+            )
+            echo "::endgroup::"
+          done
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$HOME/.clasprc.json"
