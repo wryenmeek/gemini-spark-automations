@@ -22,6 +22,7 @@ const DEFAULT_CONFIG = {
         "gemini-pro-latest"
       ],
   CONFIDENCE_THRESHOLD: 0.90,
+  AI_REJECTION_CONFIDENCE_THRESHOLD: 0.90,
   MIN_WORD_COUNT: 150,
   MAX_TEXT_LENGTH: 8000,
   BATCH_SIZE: 10,
@@ -101,6 +102,16 @@ function setupAllTriggers() {
 }
 
 /**
+ * Parses a 0.0 - 1.0 System_Config value; blank, non-numeric, or out-of-range input returns fallback.
+ */
+function parseUnitIntervalSetting(val, fallback) {
+  const s = String(val === undefined || val === null ? '' : val).trim();
+  if (s === '') return fallback;
+  const n = Number(s);
+  return (isFinite(n) && n >= 0 && n <= 1) ? n : fallback;
+}
+
+/**
  * Loads dynamic runtime settings from System_Config tab (creating auxiliary tabs if absent).
  */
 function loadSystemConfig(ss) {
@@ -112,6 +123,7 @@ function loadSystemConfig(ss) {
     sheet.appendRow(['EXCLUDED_FOLDER_IDS', DEFAULT_CONFIG.EXCLUDED_FOLDER_IDS.join(','), 'Comma-separated Google Drive folder IDs']);
     sheet.appendRow(['EXCLUDED_TITLE_KEYWORDS', DEFAULT_CONFIG.EXCLUDED_TITLE_KEYWORDS.join(','), 'Comma-separated lower-case title triggers']);
     sheet.appendRow(['CONFIDENCE_THRESHOLD', String(DEFAULT_CONFIG.CONFIDENCE_THRESHOLD), 'Min score for auto-indexing (0.0 - 1.0)']);
+    sheet.appendRow(['AI_REJECTION_CONFIDENCE_THRESHOLD', String(DEFAULT_CONFIG.AI_REJECTION_CONFIDENCE_THRESHOLD), 'Min Rule 1 pre-screen confidence to reject a file as AI-generated (0.0 - 1.0)']);
     sheet.appendRow(['GEMINI_MODEL', DEFAULT_CONFIG.GEMINI_MODEL, 'Gemini Model endpoint name']);
     sheet.appendRow(['GEMINI_MODEL_LADDER', DEFAULT_CONFIG.MODEL_LADDER.join(','), 'Comma-separated Gemini model rotation ladder']);
     sheet.appendRow(['SCAN_WINDOW_DAYS', String(DEFAULT_CONFIG.SCAN_WINDOW_DAYS), 'Lookback window for updated Drive files']);
@@ -129,6 +141,8 @@ function loadSystemConfig(ss) {
         config.EXCLUDED_TITLE_KEYWORDS = val ? val.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : [];
       } else if (key === 'CONFIDENCE_THRESHOLD') {
         config.CONFIDENCE_THRESHOLD = parseFloat(val) || DEFAULT_CONFIG.CONFIDENCE_THRESHOLD;
+      } else if (key === 'AI_REJECTION_CONFIDENCE_THRESHOLD') {
+        config.AI_REJECTION_CONFIDENCE_THRESHOLD = parseUnitIntervalSetting(val, DEFAULT_CONFIG.AI_REJECTION_CONFIDENCE_THRESHOLD);
       } else if (key === 'GEMINI_MODEL') {
         config.GEMINI_MODEL = val || DEFAULT_CONFIG.GEMINI_MODEL;
       } else if (key === 'GEMINI_MODEL_LADDER') {
@@ -1000,7 +1014,8 @@ function classifySampleWithGemini(textContent, documentTitle, config, budget) {
  * Returns { isAiGenerated, hasAmbiguity, selected, confidence } or null when the pre-screen is
  * off (script property RULE1_DECISIONS_PRESCREEN = 'off'), unavailable, or fails, in which
  * case the caller runs the full classifySampleWithGemini path unchanged.
- * Only a confident 'ai_generated' answer skips extraction; low-confidence AI or 'ambiguous'
+ * Only an 'ai_generated' answer at or above AI_REJECTION_CONFIDENCE_THRESHOLD (System_Config,
+ * independent of CONFIDENCE_THRESHOLD) skips extraction; lower-confidence AI or 'ambiguous'
  * answers set hasAmbiguity so the sample still gets extracted but routes to Review_Queue.
  */
 function prescreenRule1WithDecisions(textContent, documentTitle, config) {
@@ -1030,7 +1045,9 @@ function prescreenRule1WithDecisions(textContent, documentTitle, config) {
       Logger.log('[RULE1_PRESCREEN] Skipped for "' + documentTitle + '" (' + (res && res.reason ? res.reason : 'NO_ANSWER') + '); using full extraction.');
       return null;
     }
-    const threshold = (config && config.CONFIDENCE_THRESHOLD) || DEFAULT_CONFIG.CONFIDENCE_THRESHOLD;
+    // Separate from CONFIDENCE_THRESHOLD so lowering the auto-index bar does not also reject
+    // human writing at lower AI confidence (a rejection sticks through the file's description tag).
+    const threshold = parseUnitIntervalSetting(config && config.AI_REJECTION_CONFIDENCE_THRESHOLD, DEFAULT_CONFIG.AI_REJECTION_CONFIDENCE_THRESHOLD);
     const isAi = answer.selectedOptionId === 'ai_generated';
     const verdict = {
       isAiGenerated: isAi && answer.confidence >= threshold,
