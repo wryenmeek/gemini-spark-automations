@@ -451,6 +451,14 @@ describe("writing-style-index scanAndIndexWritingSamples with the Rule 1 pre-scr
     expect(run.sheets["Review_Queue"]!.slice(1).map((r) => r[0])).toEqual(["Field Notes Essay"]);
   });
 
+  test("the pre-screen tag write is gated on file ownership", () => {
+    const src = wsiCode.replace(/\r\n/g, "\n");
+    expect(src).toMatch(/const isOwned = ownerEmail\.toLowerCase\(\) === config\.PRIMARY_USER_EMAIL\.toLowerCase\(\);/);
+    expect(src).toMatch(/if \(isOwned\) \{\s*try \{\s*tagAsAiGenerated\(fileId, 'gemini_decision', \[\]\);/);
+    const ungated = src.match(/\n\s*try \{\s*tagAsAiGenerated\(fileId, 'gemini_decision'/g) ?? [];
+    expect(ungated.length).toBe(src.match(/if \(isOwned\) \{\s*try \{\s*tagAsAiGenerated\(fileId, 'gemini_decision'/g)!.length);
+  });
+
   test("when the Decisions API fails, every sample falls back to full extraction", () => {
     const run = runScan(() => ({ code: 500, body: "internal" }));
     expect(run.decideCalls).toBe(2);

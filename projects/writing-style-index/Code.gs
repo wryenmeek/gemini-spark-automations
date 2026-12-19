@@ -358,7 +358,6 @@ function runScanBatch() {
       const fileUrl = file.getUrl();
       const ownerEmail = file.getOwner() ? file.getOwner().getEmail() : 'Unknown';
       const parentId = getPrimaryParentId(file);
-
       // Ownership gates RULE 2 (below) and, through canTagFile, every description tag write.
       const isOwned = ownerEmail.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase();
       recordFileOwnership(fileId, isOwned);
@@ -494,9 +493,12 @@ function runScanBatch() {
       // RULE 1 pre-screen via gemini-decision-1 (0 output tokens); null falls through to full extraction
       const prescreen = prescreenRule1WithDecisions(textContent, fileName, config);
       if (prescreen && prescreen.isAiGenerated) {
-        try {
-          tagAsAiGenerated(fileId, 'gemini_decision', []);
-        } catch (_tagErr) {}
+        // Never stamp metadata onto a file someone else owns.
+        if (isOwned) {
+          try {
+            tagAsAiGenerated(fileId, 'gemini_decision', []);
+          } catch (_tagErr) {}
+        }
         rejectedRows.push([
           fileName,
           todayStr,
