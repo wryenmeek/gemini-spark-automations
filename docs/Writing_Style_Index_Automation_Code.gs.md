@@ -34,7 +34,7 @@ The master Google Sheet (1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8) uses the 
 * Topics, Styles, Tones: (Term, Description)
 * Rejected Files: (File Title, Date Assessed, Author / Generator, Rejection Category, Target Audience, Primary Topic, Style Characteristics, Tone Markers, Detailed Rejection Reason, File ID / URL, Notes)
 * Review_Queue: (Document Title, File URL, File ID, Year/Date, AI Suggested Target Audience, AI Suggested Primary Topic, AI Suggested Style Characteristics, AI Suggested Tone Markers, AI Suggested Key Quotes, AI Suggested Strategic Notes, AI Confidence, Review Status)
-* System_Config: Manages dynamic runtime settings including EXCLUDED_FOLDER_IDS (including Campaign Generated Documents 10tPOp6kaCSb99sDpwUqdgX3tiCEQ3oS7) and RATE_LIMIT_DELAY_MS (12,500 ms delay between Gemini calls to enforce <5 RPM on Free Tier quota). Auto-created with Taxonomy_Proposals and Evals_Log by loadSystemConfig(ss) if absent.
+* System_Config: Manages dynamic runtime settings including EXCLUDED_FOLDER_IDS (including Campaign Generated Documents 10tPOp6kaCSb99sDpwUqdgX3tiCEQ3oS7) RATE_LIMIT_DELAY_MS (12,500 ms delay between Gemini calls to enforce <5 RPM on Free Tier quota), CONFIDENCE_THRESHOLD (min Gemini confidence to auto-index; default 0.90), and AI_REJECTION_CONFIDENCE_THRESHOLD (min gemini-decision-1 Rule 1 pre-screen confidence to reject a file as AI-generated; default 0.90, validated to 0.0 - 1.0, independent of CONFIDENCE_THRESHOLD; a missing row uses the default). Auto-created with Taxonomy_Proposals and Evals_Log by loadSystemConfig(ss) if absent.
 
 
 ________________
@@ -77,6 +77,7 @@ const DEFAULT_CONFIG = {
         "gemini-pro-latest"
       ],
   CONFIDENCE_THRESHOLD: 0.90,
+  AI_REJECTION_CONFIDENCE_THRESHOLD: 0.90,
   MIN_WORD_COUNT: 150,
   MAX_TEXT_LENGTH: 8000,
   BATCH_SIZE: 10,
@@ -156,6 +157,16 @@ function setupAllTriggers() {
 }
 
 /**
+ * Parses a 0.0 - 1.0 System_Config value; blank, non-numeric, or out-of-range input returns fallback.
+ */
+function parseUnitIntervalSetting(val, fallback) {
+  const s = String(val === undefined || val === null ? '' : val).trim();
+  if (s === '') return fallback;
+  const n = Number(s);
+  return (isFinite(n) && n >= 0 && n <= 1) ? n : fallback;
+}
+
+/**
  * Loads dynamic runtime settings from System_Config tab (creating auxiliary tabs if absent).
  */
 function loadSystemConfig(ss) {
@@ -167,6 +178,7 @@ function loadSystemConfig(ss) {
     sheet.appendRow(['EXCLUDED_FOLDER_IDS', DEFAULT_CONFIG.EXCLUDED_FOLDER_IDS.join(','), 'Comma-separated Google Drive folder IDs']);
     sheet.appendRow(['EXCLUDED_TITLE_KEYWORDS', DEFAULT_CONFIG.EXCLUDED_TITLE_KEYWORDS.join(','), 'Comma-separated lower-case title triggers']);
     sheet.appendRow(['CONFIDENCE_THRESHOLD', String(DEFAULT_CONFIG.CONFIDENCE_THRESHOLD), 'Min score for auto-indexing (0.0 - 1.0)']);
+    sheet.appendRow(['AI_REJECTION_CONFIDENCE_THRESHOLD', String(DEFAULT_CONFIG.AI_REJECTION_CONFIDENCE_THRESHOLD), 'Min Rule 1 pre-screen confidence to reject a file as AI-generated (0.0 - 1.0)']);
     sheet.appendRow(['GEMINI_MODEL', DEFAULT_CONFIG.GEMINI_MODEL, 'Gemini Model endpoint name']);
     sheet.appendRow(['GEMINI_MODEL_LADDER', DEFAULT_CONFIG.MODEL_LADDER.join(','), 'Comma-separated Gemini model rotation ladder']);
     sheet.appendRow(['SCAN_WINDOW_DAYS', String(DEFAULT_CONFIG.SCAN_WINDOW_DAYS), 'Lookback window for updated Drive files']);
@@ -184,6 +196,8 @@ function loadSystemConfig(ss) {
         config.EXCLUDED_TITLE_KEYWORDS = val ? val.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : [];
       } else if (key === 'CONFIDENCE_THRESHOLD') {
         config.CONFIDENCE_THRESHOLD = parseFloat(val) || DEFAULT_CONFIG.CONFIDENCE_THRESHOLD;
+      } else if (key === 'AI_REJECTION_CONFIDENCE_THRESHOLD') {
+        config.AI_REJECTION_CONFIDENCE_THRESHOLD = parseUnitIntervalSetting(val, DEFAULT_CONFIG.AI_REJECTION_CONFIDENCE_THRESHOLD);
       } else if (key === 'GEMINI_MODEL') {
         config.GEMINI_MODEL = val || DEFAULT_CONFIG.GEMINI_MODEL;
       } else if (key === 'GEMINI_MODEL_LADDER') {
@@ -318,9 +332,11 @@ function scanAndIndexWritingSamples() {
       const fileUrl = file.getUrl();
       const ownerEmail = file.getOwner() ? file.getOwner().getEmail() : 'Unknown';
       const parentId = getPrimaryParentId(file);
+      // Ownership gates RULE 2 (below) and every description tag write in this loop.
+      const isOwned = ownerEmail.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase();
 
       // RULE 2: Human Authorship & Provenance Verification
-      if (ownerEmail.toLowerCase() !== config.PRIMARY_USER_EMAIL.toLowerCase()) {
+      if (!isOwned) {
         rejectedRows.push([
           fileName,
           todayStr,
@@ -374,6 +390,28 @@ function scanAndIndexWritingSamples() {
       }
 
       const textContent = extractFileText(file, config.MAX_TEXT_LENGTH);
+
+      // Zero-Token AI-Generated Provenance Marker Gatekeeper (Rule 1)
+      if (hasAiProvenanceMarker(textContent)) {
+        try {
+          tagAsAiGenerated(fileId, 'gemini_spark', []);
+        } catch (_tagErr) {}
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Gemini / GenAI Agent',
+          'AI-Generated / GenAI Artifact',
+          'Self & Operations',
+          'AI-Generated Document',
+          'Automated / GenAI Output',
+          'Functional & Objective',
+          'Excluded by zero-token embedded provenance marker (Rule 1).',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        continue;
+      }
+
       const wordCount = countWords(textContent);
 
       // RULE 3: Substantiality & Quality Threshold (>= 150 words)
@@ -395,10 +433,37 @@ function scanAndIndexWritingSamples() {
         continue;
       }
 
+      // RULE 1 pre-screen via gemini-decision-1 (0 output tokens); null falls through to full extraction
+      const prescreen = prescreenRule1WithDecisions(textContent, fileName, config);
+      if (prescreen && prescreen.isAiGenerated) {
+        // Never stamp metadata onto a file someone else owns.
+        if (isOwned) {
+          try {
+            tagAsAiGenerated(fileId, 'gemini_decision', []);
+          } catch (_tagErr) {}
+        }
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Gemini / GenAI Agent',
+          'AI-Generated / GenAI Artifact',
+          'Self & Operations',
+          'AI-Generated Document',
+          'Automated / GenAI Output',
+          'Functional & Objective',
+          'Excluded by gemini-decision-1 Rule 1 pre-screen (confidence ' + prescreen.confidence.toFixed(2) + ').',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        autoDiscoverExclusion(ss, parentId, rejectedRows);
+        continue;
+      }
+
       // Evaluate with Gemini 3.8 Flash (including Rule 1 GenAI artifact screening)
       try {
         geminiEvaluatedCount++;
         const classification = classifySampleWithGemini(textContent, fileName, config, budget);
+        if (prescreen && prescreen.hasAmbiguity) classification.hasAmbiguity = true;
 
         // RULE 1: GenAI & Automated Output Disambiguation
         if (classification.isAiGenerated) {
@@ -1000,6 +1065,60 @@ function classifySampleWithGemini(textContent, documentTitle, config, budget) {
 }
 
 /**
+ * Rule 1 pre-screen through the Gemini Decisions API (gemini-decision-1, 0 output tokens).
+ * Returns { isAiGenerated, hasAmbiguity, selected, confidence } or null when the pre-screen is
+ * off (script property RULE1_DECISIONS_PRESCREEN = 'off'), unavailable, or fails, in which
+ * case the caller runs the full classifySampleWithGemini path unchanged.
+ * Only an 'ai_generated' answer at or above AI_REJECTION_CONFIDENCE_THRESHOLD (System_Config,
+ * independent of CONFIDENCE_THRESHOLD) skips extraction; lower-confidence AI or 'ambiguous'
+ * answers set hasAmbiguity so the sample still gets extracted but routes to Review_Queue.
+ */
+function prescreenRule1WithDecisions(textContent, documentTitle, config) {
+  if (typeof SparkCore === "undefined" || !SparkCore.callDecisionsAPI || !SparkCore.getChoiceDecision) return null;
+  const props = PropertiesService.getScriptProperties();
+  if (String(props.getProperty('RULE1_DECISIONS_PRESCREEN') || '').trim().toLowerCase() === 'off') return null;
+  const apiKey = props.getProperty('GEMINI_API_KEY');
+  if (!apiKey) return null;
+
+  const questions = {
+    rule1_authorship: {
+      choiceQuestion: {
+        options: [
+          { id: 'human_authored', description: "Prose written by Wryen Meek in Wryen's own first-person voice." },
+          { id: 'ai_generated', description: 'LLM/GenAI output, automated transcript, AI-drafted legal or regulatory filing or cross-reference table, templated strategy/remediation memo, or text referring to Wryen in the third person (e.g. Mr. Meek, Geoffrey Wryen Meek).' },
+          { id: 'ambiguous', description: 'Co-authored, boilerplate charter, AI-assisted, or human authorship uncertain.' }
+        ]
+      }
+    }
+  };
+  const contents = [{ parts: [{ text: 'Document Title: ' + documentTitle + '\n\nText Sample:\n' + textContent }] }];
+
+  try {
+    const res = SparkCore.callDecisionsAPI(contents, questions, apiKey);
+    const answer = res && res.ok ? SparkCore.getChoiceDecision(res.results, 'rule1_authorship') : null;
+    if (!answer) {
+      Logger.log('[RULE1_PRESCREEN] Skipped for "' + documentTitle + '" (' + (res && res.reason ? res.reason : 'NO_ANSWER') + '); using full extraction.');
+      return null;
+    }
+    // Separate from CONFIDENCE_THRESHOLD so lowering the auto-index bar does not also reject
+    // human writing at lower AI confidence (a rejection sticks through the file's description tag).
+    const threshold = parseUnitIntervalSetting(config && config.AI_REJECTION_CONFIDENCE_THRESHOLD, DEFAULT_CONFIG.AI_REJECTION_CONFIDENCE_THRESHOLD);
+    const isAi = answer.selectedOptionId === 'ai_generated';
+    const verdict = {
+      isAiGenerated: isAi && answer.confidence >= threshold,
+      hasAmbiguity: answer.selectedOptionId === 'ambiguous' || (isAi && answer.confidence < threshold),
+      selected: answer.selectedOptionId,
+      confidence: answer.confidence
+    };
+    Logger.log('[RULE1_PRESCREEN] "' + documentTitle + '" -> ' + verdict.selected + ' (' + verdict.confidence + ')');
+    return verdict;
+  } catch (err) {
+    Logger.log('[RULE1_PRESCREEN] Error for "' + documentTitle + '": ' + err.toString() + '; using full extraction.');
+    return null;
+  }
+}
+
+/**
  * Syncs novel taxonomy values into Audiences, Topics, Styles, and Tones tabs matching live column schemas
  */
 function syncTaxonomy(ss, config, classification, docTitle, docYear) {
@@ -1405,6 +1524,17 @@ function tagAsHumanAuthored(file, classification) {
     meta.tags = tags.slice(0, 5);
     file.setDescription(JSON.stringify(meta).substring(0, 1024));
   }
+}
+
+/**
+ * Zero-token check for embedded AI-generated provenance markers in document text (Rule 1).
+ */
+function hasAiProvenanceMarker(textContent) {
+  if (!textContent) return false;
+  const sample = String(textContent);
+  if (/spark-provenance\s*:\s*ai_generated/i.test(sample)) return true;
+  if (/"author_type"\s*:\s*"ai_generated"/i.test(sample)) return true;
+  return false;
 }
 
 /**
