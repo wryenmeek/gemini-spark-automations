@@ -995,6 +995,69 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
     expect(context.hasAiProvenanceMarker("")).toBe(false);
   });
 
+  test("scanAndIndexWritingSamples logs tagAsAiGenerated failures and keeps screening (non-fatal)", () => {
+    const makeFile = (id: string) => ({
+      getId: () => id,
+      getName: () => id + ".md",
+      getUrl: () => "https://drive.example/" + id,
+      getOwner: () => ({ getEmail: () => "owner@example.com" }),
+    });
+    const files = [makeFile("prov_file"), makeFile("classified_file")];
+    let idx = 0;
+    const { context, logs } = loadGasContext("writing-style-index", {
+      SpreadsheetApp: { openById: () => ({ getSheetByName: () => ({}) }) },
+      DriveApp: {
+        searchFiles: () => ({
+          hasNext: () => idx < files.length,
+          next: () => files[idx++],
+        }),
+      },
+    });
+
+    const appended: any[][] = [];
+    const scriptErrors: string[] = [];
+    const defaultConfig = vm.runInContext("DEFAULT_CONFIG", context);
+    // Top-level Code.gs functions must be rebound inside the VM context to be stubbed.
+    context.__stubs = {
+      loadSystemConfig: () => ({
+        ...defaultConfig,
+        PRIMARY_USER_EMAIL: "owner@example.com",
+        BATCH_SIZE: 5,
+        MIN_WORD_COUNT: 0,
+        SCAN_WINDOW_DAYS: 1,
+      }),
+      getIndexedFileIds: () => new Set(),
+      remediateStyleIndexSheet: () => {},
+      autoDiscoverExclusion: () => {},
+      getPrimaryParentId: () => "parent",
+      isFolderExcluded: () => false,
+      isTitleExcluded: () => false,
+      isAiTaggedInDescription: () => false,
+      extractFileText: (file: any) =>
+        file.getId() === "prov_file" ? "spark-provenance: ai_generated" : "Plain prose.",
+      classifySampleWithGemini: () => ({ isAiGenerated: true, topic: "Ops", audience: "Self" }),
+      tagAsAiGenerated: (fileId: string) => {
+        if (fileId === "prov_file") throw new Error("Drive permission denied");
+        throw "metadata write failed"; // non-Error throw value
+      },
+      appendRowsInBatch: (_sheet: any, rows: any[][]) => appended.push(...rows),
+      handleScriptError: (_ss: any, _cfg: any, msg: string) => scriptErrors.push(msg),
+    };
+    vm.runInContext(
+      Object.keys(context.__stubs)
+        .map((name) => `${name} = __stubs.${name};`)
+        .join("\n"),
+      context,
+    );
+
+    context.scanAndIndexWritingSamples();
+
+    expect(logs).toContain("[WARN] tagAsAiGenerated failed for prov_file: Drive permission denied");
+    expect(logs).toContain("[WARN] tagAsAiGenerated failed for classified_file: metadata write failed");
+    expect(scriptErrors).toEqual([]);
+    expect(appended.map((row) => row[0])).toEqual(["prov_file.md", "classified_file.md"]);
+  });
+
   test("runMonthlyTaxonomyClustering handles model quota failover and stages merge proposals", () => {
     let proposalAppended: any[] = [];
     const mockProposalsSheet = {

@@ -446,7 +446,9 @@ function scanAndIndexWritingSamples() {
         if (classification.isAiGenerated) {
           try {
             tagAsAiGenerated(fileId, 'gemini_classifier', [classification.topic]);
-          } catch (_tagErr) {}
+          } catch (_tagErr) {
+            Logger.log('[WARN] tagAsAiGenerated failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+          }
           rejectedRows.push([
             fileName,
             todayStr,
