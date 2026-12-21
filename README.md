@@ -123,3 +123,11 @@ python3 -m pytest tests/
 # Deploy all projects and shared library via clasp
 ./deploy.sh
 ```
+
+## Repository Automation
+
+GitHub Actions workflows under `.github/` handle routine maintenance using built-in `gh` and Python standard library steps (no third-party actions):
+
+- **Update PR Branches (`.github/workflows/update-pr-branches.yml`):** After each push to `main`, merges `main` into open same-repo PRs targeting `main` that are behind. Skips forks, Dependabot PRs, and any PR labeled **`no-auto-update`** (use this label on draft, held, or active local-worktree PRs to avoid unexpected merge commits). Pushes made with the default `GITHUB_TOKEN` do not re-trigger CI; add a `BRANCH_UPDATE_TOKEN` secret (Contents + Pull requests write) to re-run CI on updated branches.
+- **Dependabot (`.github/dependabot.yml` & `.github/workflows/dependabot-auto-merge.yml`):** Opens weekly grouped minor/patch PRs (Mondays at 9:00 AM Eastern, 3-day cooldown) for GitHub Actions, Bun (`/`), and pip (`/spark-wheels`). Major updates remain separate. Auto-merge runs only for patch-only updates that do not modify `.github/workflows/` and only after every check run and commit status passes.
+- **Issue Triage (`.github/workflows/issue-triage.yml`):** Runs on issue events and weekly on Mondays. Flags newer open issues as `possible-duplicate` (one comment, removable to dismiss) when title words share ≥ 90% Jaccard similarity with an older open issue. `needs-priority` is currently disabled until `PRIORITY_PATTERN` is configured.
