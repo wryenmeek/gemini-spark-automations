@@ -6,6 +6,10 @@
 
 const GTD_CONFIG = {
   CONTROL_PLANE_ID: '1g8rKl7G2ruW5NEHtD7gGEOy64dhs1nmcCyvO7q7v-Yk',
+  AUTOMATION_CONTROL_PLANE_ID: '13XUywbF6EFQRCsFqTXvP9UzuSM-6601XDoM8FbG43G8',
+  RUN_TELEMETRY_TAB: 'Run_Telemetry',
+  PIPELINE_NAME: 'GTD-State-Machine-Automation',
+  EXECUTION_ENGINE: 'Apps Script',
   LOGS_FOLDER_ID: '1Fzszn31Mb0rPRB-DS-BW2i501Bu_qk2g',
   CONFIDENCE_THRESHOLD: 0.85,
   BATCH_SIZE: 15,
@@ -37,6 +41,52 @@ function isBudgetExpired_(budget) {
   if (typeof budget.isTimeExpiring === 'function') return budget.isTimeExpiring();
   if (typeof budget.isExpired === 'function') return budget.isExpired();
   return Boolean(budget.isExpired);
+}
+
+/**
+ * Appends one run row to Automation_Control_Plane -> Run_Telemetry (spec Section 6.1):
+ * Run Timestamp, Pipeline Name, Execution Engine, Run Status, Items Processed,
+ * Items Queued / Flagged, Tokens / Model Used, Errors, Output Link, Run Summary.
+ * Never throws: if the control plane is unavailable, logs a [WARN] and returns false so
+ * the calling run is not failed by a telemetry outage.
+ */
+function logRunTelemetry_(entry) {
+  try {
+    var controlPlane = SpreadsheetApp.openById(GTD_CONFIG.AUTOMATION_CONTROL_PLANE_ID);
+    var sheet = controlPlane ? controlPlane.getSheetByName(GTD_CONFIG.RUN_TELEMETRY_TAB) : null;
+    if (!sheet) {
+      throw new Error('Missing tab: ' + GTD_CONFIG.RUN_TELEMETRY_TAB);
+    }
+    var row = [
+      entry.runTimestamp || new Date().toISOString(),
+      GTD_CONFIG.PIPELINE_NAME,
+      GTD_CONFIG.EXECUTION_ENGINE,
+      entry.status,
+      entry.itemsProcessed || 0,
+      entry.itemsQueued || 0,
+      entry.tokensModel || '0 / N/A',
+      entry.errors || '',
+      entry.outputLink || '',
+      entry.summary || ''
+    ];
+    SparkCore.SheetKit.batchAppendRows(sheet, [row]);
+    return true;
+  } catch (err) {
+    Logger.log('[WARN] Run_Telemetry write skipped (' + (entry && entry.status) + '): ' +
+      String(err && err.message ? err.message : err));
+    return false;
+  }
+}
+
+/**
+ * Link to GTD_Control_Plane (and the Subscription_Audit tab when available) for Run_Telemetry.
+ */
+function subscriptionAuditLink_(auditSheet) {
+  var base = 'https://docs.google.com/spreadsheets/d/' + GTD_CONFIG.CONTROL_PLANE_ID + '/edit';
+  if (auditSheet && typeof auditSheet.getSheetId === 'function') {
+    return base + '#gid=' + auditSheet.getSheetId();
+  }
+  return base;
 }
 
 /**
@@ -625,23 +675,89 @@ function loadExistingSubscriptionIndex_(sheet) {
 }
 
 /**
+ * Writes new Subscription_Audit rows starting at startRow, first expanding the sheet grid
+ * with insertRowsAfter() when the write would extend past getMaxRows(). Appends anchor on
+ * the last row with a sender email (not getLastRow()), so SheetKit.batchAppendRows is not used.
+ */
+function appendSubscriptionAuditRows_(sheet, startRow, rows) {
+  if (!rows || rows.length === 0) return 0;
+  var requiredLastRow = startRow + rows.length - 1;
+  var maxRows = sheet.getMaxRows();
+  if (requiredLastRow > maxRows) {
+    sheet.insertRowsAfter(maxRows, requiredLastRow - maxRows);
+  }
+  sheet.getRange(startRow, 1, rows.length, 14).setValues(rows);
+  return rows.length;
+}
+
+/**
+ * Applies in-place Subscription_Audit row updates with a single batched write.
+ * Re-reads the spanned block (values + formulas) immediately before writing so rows that
+ * are not being updated keep their current contents (including any formulas or edits
+ * made while the scan ran), then writes the merged block back with one setValues().
+ *
+ * getValues() drops the leading apostrophe that SheetKit.sanitizeCellValue() adds, so a
+ * stored subject like '=IMPORTXML(...) reads back as =IMPORTXML(...) and would become a live
+ * formula if written back as-is. Every non-formula cell read back from rows that are not
+ * being updated is therefore passed through sanitizeCellValue() again before the write.
+ *
+ * @param {Sheet} sheet - Subscription_Audit sheet
+ * @param {Array<{rowIndex: number, values: Array<*>}>} updates - 1-based rows and 14-column values
+ * @returns {number} Number of rows updated
+ */
+function writeSubscriptionAuditUpdates_(sheet, updates) {
+  if (!updates || updates.length === 0) return 0;
+  var sorted = updates.slice().sort(function(a, b) { return a.rowIndex - b.rowIndex; });
+  var firstRow = sorted[0].rowIndex;
+  var lastRow = sorted[sorted.length - 1].rowIndex;
+  var range = sheet.getRange(firstRow, 1, lastRow - firstRow + 1, 14);
+  var block = range.getValues();
+  var formulas = range.getFormulas();
+
+  for (var r = 0; r < block.length; r++) {
+    for (var c = 0; c < block[r].length; c++) {
+      if (formulas[r] && formulas[r][c]) {
+        block[r][c] = formulas[r][c];
+      } else {
+        block[r][c] = SparkCore.SheetKit.sanitizeCellValue(block[r][c]);
+      }
+    }
+  }
+  for (var i = 0; i < sorted.length; i++) {
+    block[sorted[i].rowIndex - firstRow] = sorted[i].values;
+  }
+
+  range.setValues(block);
+  return sorted.length;
+}
+
+/**
  * Tier 1 zero-token weekly subscription audit scanner (Fridays ~3:00 PM EST).
  * Scans the past 7 days for List-Unsubscribe headers, cross-references Sender_Rules,
  * skips Keep/Unsubscribed/Filter Promoted senders, and upserts Pending rows into
  * GTD_Control_Plane -> Subscription_Audit for the Friday 4:00 PM Tier 2 chat report.
  */
 function runWeeklySubscriptionAudit() {
+  var runTimestamp = new Date().toISOString();
   var budget = SparkCore.Harness.createExecutionBudget(GTD_CONFIG.MAX_RUN_TIME_MS);
-  var ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
+  var auditSheet = null;
+  var scannedThreads = 0;
 
   try {
+    var ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
     var configMap = readSystemConfig_(ss);
     if (String(configMap.SYSTEM_STATE_MACHINE || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
       Logger.log('[INFO] GTD State Machine is paused via System_Config; skipping subscription audit.');
+      logRunTelemetry_({
+        runTimestamp: runTimestamp,
+        status: 'PAUSED',
+        outputLink: subscriptionAuditLink_(null),
+        summary: 'Subscription audit skipped: SYSTEM_STATE_MACHINE is not ACTIVE.'
+      });
       return { status: 'PAUSED' };
     }
 
-    var auditSheet = ss.getSheetByName(GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB);
+    auditSheet = ss.getSheetByName(GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB);
     if (!auditSheet) {
       throw new Error('Missing tab: ' + GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB);
     }
@@ -652,11 +768,12 @@ function runWeeklySubscriptionAudit() {
     var skipSet = new Set(GTD_CONFIG.SUBSCRIPTION_SKIP_DECISIONS);
 
     var aggregates = {};
-    var scannedThreads = 0;
+    var budgetExpired = false;
     var query = 'newer_than:7d -in:spam -in:trash';
 
     for (var offset = 0; offset < GTD_CONFIG.SUBSCRIPTION_SCAN_MAX_THREADS; offset += GTD_CONFIG.SUBSCRIPTION_SCAN_BATCH_SIZE) {
       if (isBudgetExpired_(budget)) {
+        budgetExpired = true;
         Logger.log('[BUDGET] Subscription audit budget reached at offset ' + offset);
         break;
       }
@@ -667,16 +784,22 @@ function runWeeklySubscriptionAudit() {
       );
       var threads = GmailApp.search(query, offset, pageSize);
       if (!threads || threads.length === 0) break;
+      // One batched Gmail RPC per page instead of thread.getMessages() per thread.
+      var messagesByThread = GmailApp.getMessagesForThreads(threads) || [];
 
       for (var t = 0; t < threads.length; t++) {
-        if (isBudgetExpired_(budget)) break;
+        if (isBudgetExpired_(budget)) {
+          budgetExpired = true;
+          Logger.log('[BUDGET] Subscription audit budget reached after ' + scannedThreads + ' threads');
+          break;
+        }
         var thread = threads[t];
         scannedThreads++;
 
         var labelNames = (thread.getLabels ? thread.getLabels() : []).map(function(l) {
           return l.getName();
         });
-        var messages = thread.getMessages();
+        var messages = messagesByThread[t] || [];
 
         for (var m = 0; m < messages.length; m++) {
           var msg = messages[m];
@@ -732,13 +855,16 @@ function runWeeklySubscriptionAudit() {
         }
       }
 
-      if (threads.length < pageSize) break;
+      if (budgetExpired || threads.length < pageSize) break;
     }
 
     var inserted = 0;
     var updated = 0;
     var skipped = 0;
+    var pendingQueued = 0;
+    var ruleFlagged = 0;
     var newRows = [];
+    var rowUpdates = [];
     var emails = Object.keys(aggregates).sort();
 
     for (var e = 0; e < emails.length; e++) {
@@ -751,6 +877,8 @@ function runWeeklySubscriptionAudit() {
 
       var unreadRate = record.emailCount > 0 ? (record.unreadCount / record.emailCount) : 0;
       var prev = existing.byEmail[emailKey];
+      if (!prev || prev.decision === 'Pending') pendingQueued++;
+      if (record.senderRulesMatch !== 'None') ruleFlagged++;
 
       if (prev) {
         var updatedRow = [
@@ -769,7 +897,7 @@ function runWeeklySubscriptionAudit() {
           prev.decisionDate,
           prev.notes
         ];
-        auditSheet.getRange(prev.rowIndex, 1, 1, 14).setValues([updatedRow]);
+        rowUpdates.push({ rowIndex: prev.rowIndex, values: updatedRow });
         updated++;
       } else {
         newRows.push([
@@ -792,8 +920,9 @@ function runWeeklySubscriptionAudit() {
       }
     }
 
+    writeSubscriptionAuditUpdates_(auditSheet, rowUpdates);
     if (newRows.length > 0) {
-      auditSheet.getRange(existing.nextAppendRow, 1, newRows.length, 14).setValues(newRows);
+      appendSubscriptionAuditRows_(auditSheet, existing.nextAppendRow, newRows);
     }
 
     var summary = {
@@ -802,15 +931,35 @@ function runWeeklySubscriptionAudit() {
       detectedSenders: inserted + updated + skipped,
       inserted: inserted,
       updated: updated,
-      skipped: skipped
+      skipped: skipped,
+      pendingQueued: pendingQueued,
+      ruleFlagged: ruleFlagged,
+      budgetExpired: budgetExpired
     };
     Logger.log('[SUBSCRIPTION_AUDIT] ' + JSON.stringify(summary));
+    logRunTelemetry_({
+      runTimestamp: runTimestamp,
+      status: budgetExpired ? 'PARTIAL' : 'SUCCESS',
+      itemsProcessed: scannedThreads,
+      itemsQueued: pendingQueued,
+      outputLink: subscriptionAuditLink_(auditSheet),
+      summary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedSenders + ' subscription senders (' +
+        inserted + ' inserted, ' + updated + ' updated, ' + skipped + ' skipped); ' +
+        pendingQueued + ' Pending queued for review; ' + ruleFlagged + ' Sender_Rules matches' +
+        (budgetExpired ? '; stopped early at execution budget.' : '.')
+    });
     return summary;
   } catch (err) {
-    SparkCore.Harness.createTaskAlert(
-      'URGENT: GTD Subscription Audit Failure',
-      String(err && err.message ? err.message : err)
-    );
+    var errMessage = String(err && err.message ? err.message : err);
+    SparkCore.Harness.createTaskAlert('URGENT: GTD Subscription Audit Failure', errMessage);
+    logRunTelemetry_({
+      runTimestamp: runTimestamp,
+      status: 'FAILED',
+      itemsProcessed: scannedThreads,
+      errors: errMessage.slice(0, 500),
+      outputLink: subscriptionAuditLink_(auditSheet),
+      summary: 'Subscription audit failed after scanning ' + scannedThreads + ' threads.'
+    });
     throw err;
   }
 }

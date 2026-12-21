@@ -232,6 +232,55 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
     expect(elRes.amount).toBe(233.2);
     expect(elRes.orderId).toBe("Receipt #2689-7145-4683");
     expect(elRes.paymentMethod).toBe("Card ending in 5763");
+
+    // 5. Walmart.com
+    const wmMsg = {
+      getFrom: () => "Walmart.com <help@walmart.com>",
+      getSubject: () => "Thanks for your delivery order, Wryen",
+      getPlainBody: () =>
+        "Order date: Wed, Dec 16, 2026\nOrder number: #2000155-98099099\nLenovo Chromebook Plus\nOrder total\n$369.94\nPayment method\nEnding in 5763 $369.94",
+      getDate: () => new Date("2026-12-16T19:50:08Z"),
+    };
+    const wmRes = context.extractReceiptMetadata(wmMsg);
+    expect(wmRes.disqualified).toBe(false);
+    expect(wmRes.merchant).toBe("Walmart.com");
+    expect(wmRes.category).toBe("Merchandise / General");
+    expect(wmRes.amount).toBe(369.94);
+    expect(wmRes.orderId).toBe("Order #2000155-98099099");
+    expect(wmRes.paymentMethod).toBe("Card ending in 5763");
+  });
+
+  test("extractReceiptMetadata accepts 1-decimal and whole-dollar totals without matching Subtotal as TOTAL", () => {
+    const { context } = loadGasContext("receipts-ingestion");
+    const parse = (body: string, subject = "Your receipt") =>
+      context.extractReceiptMetadata({
+        getFrom: () => "Example Shop <receipts@example.com>",
+        getSubject: () => subject,
+        getPlainBody: () => body,
+        getDate: () => new Date("2026-12-15T12:00:00Z"),
+      }).amount;
+
+    // 1-decimal amounts on a label, a bare $ amount, and the subject line
+    expect(parse("Order #A1\nTotal Paid: 330.2 USD")).toBe(330.2);
+    expect(parse("Thanks for your order\nCharged $330.2 USD")).toBe(330.2);
+    expect(parse("Thanks for your order", "Receipt for $12.5")).toBe(12.5);
+
+    // Whole-dollar amounts on explicit total labels, with and without thousands separators
+    expect(parse("Order #A2\nTOTAL: $50")).toBe(50);
+    expect(parse("Order Total: 1,250 USD\nThanks!")).toBe(1250);
+    expect(parse("Amount Paid: $75.")).toBe(75);
+
+    // Two-decimal amounts with thousands separators still parse as before
+    expect(parse("Grand Total: $1,234.56")).toBe(1234.56);
+
+    // Subtotal must not be read as TOTAL (\b boundary), for decimal and whole-dollar amounts
+    expect(parse("Subtotal: $40.5\nTax: $2.4\nTOTAL: $42.9")).toBe(42.9);
+    expect(parse("Subtotal: $40\nTOTAL: $50")).toBe(50);
+    expect(parse("Subtotal: $40")).toBe(0);
+
+    // Whole-dollar fallback does not read item counts or dates as amounts
+    expect(parse("Total: 3 items\nCharged $45.99")).toBe(45.99);
+    expect(parse("Amount Paid 2026-12-14\nCharged $19.99")).toBe(19.99);
   });
 
   test("archiveReceiptInDrive stamps Schema v1 metadata on both PDF attachments and native Google Docs (INC-002)", () => {
@@ -1101,6 +1150,78 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
 
     const activeLadder = context.getDynamicModelLadder("fake_key", ladder);
     expect(activeLadder).toEqual(["gemini-2.5-flash-lite"]);
+  });
+
+  test("handleScriptError delegates to SparkCore.upsertAlertTask and updates existing open QUOTA_EXHAUSTED task instead of duplicating", () => {
+    const openTasks: Array<{ id: string; title: string; notes: string; status: string }> = [];
+    let inserts = 0;
+    let patches = 0;
+
+    const { context } = loadGasContext("writing-style-index", {
+      Tasks: {
+        newTask: () => ({}),
+        Tasks: {
+          list: () => ({ items: openTasks }),
+          insert: (t: any) => {
+            inserts++;
+            const created = { id: "t_" + inserts, title: t.title, notes: t.notes, status: "needsAction" };
+            openTasks.push(created);
+            return created;
+          },
+          patch: (patchPayload: any, _listId: string, taskId: string) => {
+            patches++;
+            const found = openTasks.find((t) => t.id === taskId);
+            if (found) Object.assign(found, patchPayload);
+            return found;
+          },
+        },
+      },
+    });
+
+    context.handleScriptError(null, {}, "Gemini API Quota Exhausted (Pipeline Paused)", new Error("429 RPD limit"));
+    expect(inserts).toBe(1);
+    expect(patches).toBe(0);
+    expect(openTasks[0]!.notes).toContain("[Spark-Alert: QUOTA_EXHAUSTED]");
+
+    // Second quota error updates existing task in place rather than inserting a second task
+    context.handleScriptError(null, {}, "Gemini API Quota Exhausted (Pipeline Paused)", new Error("429 RPD limit #2"));
+    expect(inserts).toBe(1);
+    expect(patches).toBe(1);
+    expect(openTasks.length).toBe(1);
+    expect(openTasks[0]!.notes).toContain("429 RPD limit #2");
+  });
+
+  test("handleScriptError applies the daily LAST_ALERT guard on the SparkCore path so a Tasks outage emails once per day", () => {
+    const emails: string[] = [];
+    let insertCalls = 0;
+
+    const { context } = loadGasContext("writing-style-index", {
+      Tasks: {
+        newTask: () => ({}),
+        Tasks: {
+          list: () => {
+            throw new Error("Tasks API 503");
+          },
+          insert: () => {
+            insertCalls++;
+            throw new Error("Tasks API 503");
+          },
+        },
+      },
+      GmailApp: {
+        sendEmail: (_to: string, subject: string) => {
+          emails.push(subject);
+        },
+      },
+    });
+
+    for (let i = 1; i <= 3; i++) {
+      context.handleScriptError(null, {}, "Processing Failed: file_" + i, new Error("boom " + i));
+    }
+
+    expect(insertCalls).toBe(1);
+    expect(emails.length).toBe(1);
+    expect(emails[0]).toContain("Processing Failed: file_1");
   });
 });
 
