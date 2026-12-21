@@ -243,7 +243,18 @@ describe("GeminiFleet.callDecisionsAPI (gemini-decision-1 :decide)", () => {
     expect(get(undefined, "q")).toBeNull();
     expect(get({}, "q")).toBeNull();
     expect(get({ q: { confidence: 0.9 } }, "q")).toBeNull();
-    expect(get({ q: { selectedOptionId: "a" } }, "q")).toEqual({ selectedOptionId: "a", confidence: 0, probabilities: {} });
+    expect(get({ q: { selectedOptionId: "a" } }, "q")).toBeNull();
+  });
+
+  test("getChoiceDecision returns null when confidence is outside 0.0 - 1.0", () => {
+    const { context } = loadContext(() => ({ code: 404, body: "" }));
+    const get = context.GeminiFleet.getChoiceDecision;
+    for (const bad of [55, 95, 1.01, -0.1, "high", null, Number.NaN]) {
+      expect(get({ q: { selectedOptionId: "a", confidence: bad } }, "q")).toBeNull();
+    }
+    for (const good of [0, 0.5, 1, "0.9"]) {
+      expect(get({ q: { selectedOptionId: "a", confidence: good } }, "q")?.confidence).toBe(Number(good));
+    }
   });
 });
 
@@ -261,8 +272,24 @@ describe("writing-style-index prescreenRule1WithDecisions", () => {
     loaded.props["GEMINI_API_KEY"] = "k";
     setup(loaded.props);
     const verdict = loaded.context.prescreenRule1WithDecisions("Some text", "Doc", { CONFIDENCE_THRESHOLD: 0.9 });
-    return { verdict, calls: loaded.calls };
+    return { verdict, calls: loaded.calls, logs: loaded.logs, loaded };
   }
+
+  test("shadow mode calls :decide and logs the verdict but returns null", () => {
+    const run = prescreen(() => decideResponse("ai_generated", 0.97), (p) => (p["RULE1_DECISIONS_PRESCREEN"] = "shadow"));
+    expect(run.verdict).toBeNull();
+    expect(run.calls.length).toBe(1);
+    expect(run.logs.some((l) => l.includes("SHADOW") && l.includes("ai_generated") && l.includes("would reject"))).toBe(true);
+  });
+
+  test("after one failed call the pre-screen stays off for the rest of the run", () => {
+    const run = prescreen(() => ({ code: 403, body: "forbidden" }));
+    expect(run.verdict).toBeNull();
+    const again = run.loaded.context.prescreenRule1WithDecisions("More text", "Doc 2", {});
+    expect(again).toBeNull();
+    expect(run.calls.length).toBe(1);
+    expect(run.logs.some((l) => l.includes("Off for the rest of this run after HTTP_403"))).toBe(true);
+  });
 
   test("a confident ai_generated answer is a Rule 1 rejection", () => {
     const { verdict, calls } = prescreen(() => decideResponse("ai_generated", 0.97));
@@ -478,9 +505,17 @@ describe("writing-style-index scanAndIndexWritingSamples with the Rule 1 pre-scr
     expect(tuned.generateCalls).toBe(1);
   });
 
+  test("an out-of-range confidence (0-100 scale) never rejects; samples fall back to full extraction", () => {
+    const run = runScan(() => decideResponse("ai_generated", 95));
+    expect(run.decideCalls).toBe(1);
+    expect(run.generateCalls).toBe(2);
+    expect(run.sheets["Rejected Files"]!.slice(1)).toEqual([]);
+  });
+
   test("when the Decisions API fails, every sample falls back to full extraction", () => {
     const run = runScan(() => ({ code: 500, body: "internal" }));
-    expect(run.decideCalls).toBe(2);
+    // The first failure turns the pre-screen off for the rest of the run.
+    expect(run.decideCalls).toBe(1);
     expect(run.generateCalls).toBe(2);
     expect(run.sheets["Rejected Files"]!.slice(1)).toEqual([]);
     expect(run.sheets["Master Index"]!.slice(2).map((r) => r[0])).toEqual(["Generated Spec", "Field Notes Essay"]);

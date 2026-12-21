@@ -595,14 +595,18 @@ var GeminiFleet = (function() {
    * Reads one choiceQuestion answer from a Decisions API result.
    * Returns { selectedOptionId, confidence, probabilities } or null when the answer is
    * missing or malformed, so callers never mistake a parse gap for a real answer.
+   * A confidence that is missing or outside 0.0 - 1.0 also returns null: the live scale is not
+   * verified, and a 0 - 100 value read as 0 - 1 would pass every threshold.
    */
   function getChoiceDecision(results, questionId) {
     const answer = results && results[questionId];
     if (!answer || typeof answer.selectedOptionId !== "string" || !answer.selectedOptionId) return null;
+    if (answer.confidence === undefined || answer.confidence === null || answer.confidence === "") return null;
     const confidence = Number(answer.confidence);
+    if (!isFinite(confidence) || confidence < 0 || confidence > 1) return null;
     return {
       selectedOptionId: answer.selectedOptionId,
-      confidence: isFinite(confidence) ? confidence : 0,
+      confidence: confidence,
       probabilities: answer.probabilities && typeof answer.probabilities === "object" ? answer.probabilities : {}
     };
   }

@@ -55,7 +55,7 @@ This repository contains the production source code, unit tests, clasp bindings,
 ### 1. `GeminiFleet`
 - **Dynamic Full-Fleet Discovery:** Queries `GET /v1beta/models`, keeps only `gemini-*` chat models (dropping `embedding`, `image`, `tts`, `lyria`, `robotics`, Live/audio and Decisions endpoints), and ranks candidate models Flash-first (`2.5-flash` -> `2.5-flash-lite` -> `3.5-flash` -> `2.5-pro` -> `4-argon`).
 - **Canonical Model Ladder (`DEFAULT_MODEL_LADDER`):** Exports the centralized 18-tier model prioritization ladder, accessible via `SparkCore.DEFAULT_MODEL_LADDER` and `SparkCore.getDynamicModelLadder(apiKey, configLadder)`.
-- **429 Quota Tracking:** Distinguishes transient per-minute rate limits (RPM) from hard daily exhaustion (RPD). Automatically bans exhausted models across `CacheService` and `ScriptProperties` until midnight UTC.
+- **429 Quota Tracking:** Distinguishes transient per-minute rate limits (RPM) from hard daily exhaustion (RPD). Automatically bans exhausted models across `CacheService` and `ScriptProperties` until midnight Pacific time, when the Gemini daily quota resets.
 - **Failover Cascade:** Automatically cascades across fallback models when quotas are exhausted, injecting `_modelUsed` provenance onto returned JSON.
 
 ### 2. `DriveMetadata`

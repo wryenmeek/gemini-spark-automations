@@ -352,6 +352,7 @@ function continueBackfillScan() {
  * from finishing.
  */
 function runScanBatch() {
+  PRESCREEN_RUN_STATE.disabledReason = null;
   const ss = SpreadsheetApp.openById(DEFAULT_CONFIG.SPREADSHEET_ID);
   const config = loadSystemConfig(ss);
   const existingFileIds = getIndexedFileIds(ss, config);
@@ -1583,11 +1584,18 @@ function classifySampleWithGemini(textContent, documentTitle, config, budget) {
  * case the caller runs the full classifySampleWithGemini path unchanged.
  * Only a confident 'ai_generated' answer skips extraction; low-confidence AI or 'ambiguous'
  * answers set hasAmbiguity so the sample still gets extracted but routes to Review_Queue.
+ * RULE1_DECISIONS_PRESCREEN = 'shadow' calls :decide and logs the verdict but returns null, so a
+ * live test can compare verdicts with full extraction before the pre-screen acts on any file.
+ * After the first failed call in a run (other than a daily-quota ban, which the ban itself skips),
+ * the pre-screen stays off for the rest of that run, so a wrong endpoint or a per-minute limit
+ * costs one call, not one per file.
  */
 function prescreenRule1WithDecisions(textContent, documentTitle, config) {
   if (typeof SparkCore === "undefined" || !SparkCore.callDecisionsAPI || !SparkCore.getChoiceDecision) return null;
+  if (PRESCREEN_RUN_STATE.disabledReason) return null;
   const props = PropertiesService.getScriptProperties();
-  if (String(props.getProperty('RULE1_DECISIONS_PRESCREEN') || '').trim().toLowerCase() === 'off') return null;
+  const mode = String(props.getProperty('RULE1_DECISIONS_PRESCREEN') || '').trim().toLowerCase();
+  if (mode === 'off') return null;
   const apiKey = props.getProperty('GEMINI_API_KEY');
   if (!apiKey) return null;
 
@@ -1608,7 +1616,12 @@ function prescreenRule1WithDecisions(textContent, documentTitle, config) {
     const res = SparkCore.callDecisionsAPI(contents, questions, apiKey);
     const answer = res && res.ok ? SparkCore.getChoiceDecision(res.results, 'rule1_authorship') : null;
     if (!answer) {
-      Logger.log('[RULE1_PRESCREEN] Skipped for "' + documentTitle + '" (' + (res && res.reason ? res.reason : 'NO_ANSWER') + '); using full extraction.');
+      const reason = res && res.reason ? res.reason : 'NO_ANSWER';
+      Logger.log('[RULE1_PRESCREEN] Skipped for "' + documentTitle + '" (' + reason + '); using full extraction.');
+      if (reason !== 'DAILY_QUOTA' && reason !== 'DAILY_QUOTA_BANNED') {
+        PRESCREEN_RUN_STATE.disabledReason = reason;
+        Logger.log('[RULE1_PRESCREEN] Off for the rest of this run after ' + reason + '.');
+      }
       return null;
     }
     const threshold = (config && config.CONFIDENCE_THRESHOLD) || DEFAULT_CONFIG.CONFIDENCE_THRESHOLD;
@@ -1619,13 +1632,22 @@ function prescreenRule1WithDecisions(textContent, documentTitle, config) {
       selected: answer.selectedOptionId,
       confidence: answer.confidence
     };
+    if (mode === 'shadow') {
+      Logger.log('[RULE1_PRESCREEN] SHADOW "' + documentTitle + '" -> ' + verdict.selected + ' (' + verdict.confidence + '); would ' +
+        (verdict.isAiGenerated ? 'reject' : verdict.hasAmbiguity ? 'route to Review_Queue' : 'extract') + '; not acted on.');
+      return null;
+    }
     Logger.log('[RULE1_PRESCREEN] "' + documentTitle + '" -> ' + verdict.selected + ' (' + verdict.confidence + ')');
     return verdict;
   } catch (err) {
     Logger.log('[RULE1_PRESCREEN] Error for "' + documentTitle + '": ' + err.toString() + '; using full extraction.');
+    PRESCREEN_RUN_STATE.disabledReason = 'EXCEPTION';
     return null;
   }
 }
+
+/** Per-execution pre-screen state; runScanBatch resets it at the start of each run. */
+const PRESCREEN_RUN_STATE = { disabledReason: null };
 
 /**
  * Syncs novel taxonomy values into Audiences, Topics, Styles, and Tones tabs matching live column schemas
