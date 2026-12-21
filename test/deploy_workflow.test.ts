@@ -82,7 +82,12 @@ describe("deploy-gas.yml workflow safety properties", () => {
     const gate = job.steps[idx]!;
     expect(gate.if).toBeUndefined();
     expect(gate.run).toBe('bash scripts/gas_deploy_ci.sh gates "$HEAD_SHA"');
-    expect(gate.env!.GATES_IGNORE_CHECK).toBe(job.name);
+    // The deploy job's own run, then the housekeeping jobs that also run on main.
+    const ignored = String(gate.env!.GATES_IGNORE_CHECK).split("\n");
+    expect(ignored).toEqual([job.name!, "update", "triage"]);
+    const jobKeys = (file: string) => Object.keys((loadYaml(path.join(repoRoot, ".github/workflows", file)) as Workflow).jobs);
+    expect(jobKeys("update-pr-branches.yml")).toContain("update");
+    expect(jobKeys("issue-triage.yml")).toContain("triage");
     const firstSecretOrPush = job.steps.findIndex((s) => s.env?.CLASPRC_JSON || s.run?.includes("gas_deploy_ci.sh push"));
     const firstBun = job.steps.findIndex((s) => s.uses?.startsWith("oven-sh/setup-bun@"));
     expect(idx).toBeLessThan(firstSecretOrPush);
@@ -403,6 +408,15 @@ describe("scripts/gas_deploy_ci.sh", () => {
       ]);
       expect(r.code).toBe(0);
       expect(r.err).toContain("All 6 quality gate(s)");
+    });
+
+    test("ignores every listed housekeeping check, but no other check with a different name", () => {
+      const list = { GATES_IGNORE_CHECK: [own, "update", "triage"].join("\n") };
+      const housekeeping = gates([[...ciPass, run("update", "completed", "cancelled"), run("triage", "completed", "failure")]], [], list);
+      expect(housekeeping.code).toBe(0);
+      const other = gates([[...ciPass, run("update tests", "completed", "failure")]], [], list);
+      expect(other.code).toBe(1);
+      expect(other.err).toContain("update tests");
     });
 
     test("asks for the latest attempt of each check on the exact commit", () => {

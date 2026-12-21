@@ -32,7 +32,8 @@
 #   DEPLOY_MODE, DEPLOY_BASE, DEPLOY_HEAD  shown in the summary header only
 #   GH                gh binary for `gates` (default: gh)
 #   REPO              owner/name for `gates`
-#   GATES_IGNORE_CHECK  check run name to ignore in `gates` (the deploy job)
+#   GATES_IGNORE_CHECK  check run names to ignore in `gates`, one per line (the deploy
+#                       job itself and repository housekeeping jobs)
 #   GATES_TIMEOUT, GATES_INTERVAL  seconds to wait for running checks (600, 20)
 set -euo pipefail
 
@@ -159,7 +160,7 @@ cmd_gates() {
     local passed=0 pending=() failed=()
     while IFS=$'\t' read -r kind name state; do
       [ -n "$kind" ] || continue
-      if [ "$kind" = check ] && [ -n "$ignore" ] && [ "$name" = "$ignore" ]; then
+      if [ "$kind" = check ] && [ -n "$ignore" ] && grep -Fxq -- "$name" <<<"$ignore"; then
         continue
       fi
       case "$state" in

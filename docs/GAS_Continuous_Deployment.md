@@ -17,21 +17,24 @@ Nothing is pushed unless every quality gate on the commit has passed. Before it 
 
 - Each must end as `success`, `neutral` or `skipped`. A `failure`, `cancelled`, `timed_out`, `action_required` or any other result stops the deploy.
 - Checks that are still running (for example another workflow, or a check from an app) are awaited for up to 10 minutes; if they have not finished by then, the deploy stops.
-- The deploy job's own check run is ignored. If no checks were reported, or the API cannot be read, the deploy stops.
+- Three check runs are ignored by exact name: the deploy job itself, and the housekeeping jobs `update` (`update-pr-branches.yml`) and `triage` (`issue-triage.yml`), which also run on `main` but are not quality gates. If no checks were reported, or the API cannot be read, the deploy stops.
 
-This covers every job in **CI Pipeline** and any other workflow or app check added later, not only the run that triggered the deploy. Re-run the deploy after fixing or re-running a failed check. Only one deploy runs at a time (`concurrency: deploy-gas`); a queued deploy waits instead of cancelling the running one.
+This covers every job in **CI Pipeline** and any other workflow or app check added later, not only the run that triggered the deploy. Re-run the deploy after fixing or re-running a failed check. Only one deploy runs at a time (`concurrency: deploy-gas`); a queued deploy waits instead of cancelling the running one. GitHub keeps only one queued run per group, so a newer queued deploy (manual or after CI) replaces an older queued one. If a manual deploy you started disappears, start it again after the running deploy ends.
 
 ### How changed directories are detected
 
 The workflow names each deploy run `Deploy GAS @ <sha>`. On the next CI success it reads the most recent *successful* deploy run through the Actions API (`actions: read`) and runs `git diff --name-only <that sha> <head>` on a full-history checkout.
 
 - Using the previous deployed commit instead of only the push's own range means commits are not lost when CI cancels an earlier run (`cancel-in-progress` in `ci.yml`) or when a deploy fails: the next successful deploy includes them.
+- The workflow reads up to 1,000 successful runs to find the last `Deploy GAS @` title. If it cannot read them, it logs a warning and diffs against the head commit's first parent only.
 - If there is no earlier successful deploy (first run) or that commit is no longer an ancestor of `main` (history rewrite), the workflow diffs against the head commit's first parent and logs a warning. Run a manual `all` deploy if you need a full resync.
 - If the commit being deployed is already contained in the last deployed commit (an older CI run finished late), nothing is pushed, so an older commit never overwrites a newer one.
 
 ### Order
 
-`core/` (SparkCore) is pushed first whenever anything under `core/` changed, then each changed `projects/<name>/`. Every consumer links SparkCore with `"developmentMode": true` in its `appsscript.json`, so consumers run the library's latest pushed code (HEAD) and a `clasp push` is enough; no `clasp version` or deployment is created, matching `deploy.sh`. If the SparkCore push fails, consumer projects are not pushed in that run, because they may depend on the new library code.
+`core/` (SparkCore) is pushed first whenever anything under `core/` changed, then each changed `projects/<name>/`. Every consumer links SparkCore with `"developmentMode": true` in its `appsscript.json`, so consumers run the library's latest pushed code (HEAD) and a `clasp push` is enough; no `clasp version` or deployment is created, matching `deploy.sh`. If the SparkCore push fails, consumer projects are not pushed in that run, because they may depend on the new library code. Because of `developmentMode`, a successful SparkCore push is live in every consumer at once, even if a consumer push in the same run then fails; fix and re-run the deploy to bring them back in step.
+
+`clasp push --force` replaces every file in the remote script project. Edits made in the Apps Script browser editor are lost on the next deploy, so make changes in Git.
 
 The job writes a per-target table (pushed, failed, skipped) to the run's summary page and fails if any target failed.
 
