@@ -353,6 +353,11 @@ function extractReceiptMetadata(msg) {
       body.match(/Invoice\s*#?([A-Z0-9-]+)/i);
     orderId = elMatch ? 'Receipt #' + elMatch[1] : '';
     description = 'ElevenLabs Creator / AI Audio Subscription';
+  } else if (from.includes('walmart.com')) {
+    merchant = 'Walmart.com';
+    category = 'Merchandise / General';
+    const wmMatch = body.match(/Order\s*(?:number|#)[:\s]*\[?#?([0-9-]{7,})/i);
+    orderId = wmMatch ? 'Order #' + wmMatch[1] : '';
   }
 
   // Extract Card Last 4 Digits (prefer masked PAN format like 'Visa 4147********5763' before generic last-4)

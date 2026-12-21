@@ -232,6 +232,22 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
     expect(elRes.amount).toBe(233.2);
     expect(elRes.orderId).toBe("Receipt #2689-7145-4683");
     expect(elRes.paymentMethod).toBe("Card ending in 5763");
+
+    // 5. Walmart.com
+    const wmMsg = {
+      getFrom: () => "Walmart.com <help@walmart.com>",
+      getSubject: () => "Thanks for your delivery order, Wryen",
+      getPlainBody: () =>
+        "Order date: Wed, Dec 16, 2026\nOrder number: #2000155-98099099\nLenovo Chromebook Plus\nOrder total\n$369.94\nPayment method\nEnding in 5763 $369.94",
+      getDate: () => new Date("2026-12-16T19:50:08Z"),
+    };
+    const wmRes = context.extractReceiptMetadata(wmMsg);
+    expect(wmRes.disqualified).toBe(false);
+    expect(wmRes.merchant).toBe("Walmart.com");
+    expect(wmRes.category).toBe("Merchandise / General");
+    expect(wmRes.amount).toBe(369.94);
+    expect(wmRes.orderId).toBe("Order #2000155-98099099");
+    expect(wmRes.paymentMethod).toBe("Card ending in 5763");
   });
 
   test("extractReceiptMetadata accepts 1-decimal and whole-dollar totals without matching Subtotal as TOTAL", () => {
