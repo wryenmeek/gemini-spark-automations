@@ -45,6 +45,8 @@ const DEFAULT_CONFIG = {
     'Accepted:', 'Declined:', 'Tentative:', 'Updated invitation:', 'Canceled event:'
   ],
   CONTINUATION_DELAY_MS: 60 * 1000,
+  // Display-name fallback when Drive omits me/emailAddress on a revision or comment author
+  AUTHOR_DISPLAY_NAMES: ['Wryen Meek'],
   // A file whose Gemini classification fails for a file-specific reason (not quota, API key/auth or a transient
   // 5xx/network error) this many times is logged to Rejected Files and
   // skipped, so a persistently failing file cannot hold the delta cursor (LAST_RUN_TIMESTAMP) back forever.
@@ -334,18 +336,23 @@ function runScanBatch() {
       const ownerEmail = file.getOwner() ? file.getOwner().getEmail() : 'Unknown';
       const parentId = getPrimaryParentId(file);
 
-      // RULE 2: Human Authorship & Provenance Verification
-      if (ownerEmail.toLowerCase() !== config.PRIMARY_USER_EMAIL.toLowerCase()) {
+      // Ownership gates RULE 2 (below) and, through canTagFile, every description tag write.
+      const isOwned = ownerEmail.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase();
+      recordFileOwnership(fileId, isOwned);
+      let authorship = null;
+
+      // Zero-Token Self-Referential Style Artifact & Calendar Auto-Reply Gatekeeper
+      if (isExcludedTitlePrefix(fileName, config.EXCLUDED_TITLE_PREFIXES)) {
         rejectedRows.push([
           fileName,
           todayStr,
-          ownerEmail,
-          'Non-Wryen Author / Shared Document',
-          'External Collaborators',
-          'Third-Party Shared Material',
-          'Collaborator Document',
-          'Neutral & Informational',
-          'Owned by ' + ownerEmail + '; fails Rule 2 (requires Wryen authorship).',
+          'Wryen Meek / Automated System',
+          'Zero-Token Gatekeeper Filter',
+          'Self & Operations',
+          'Self-Referential Style Artifact / Calendar Auto-Reply',
+          'Structured Reference / Template',
+          'Functional & Objective',
+          'Excluded by title prefix (self-referential style guide, corpus sample, or calendar auto-reply).',
           fileUrl,
           'Excluded [FolderID:' + parentId + ']'
         ]);
@@ -406,6 +413,29 @@ function runScanBatch() {
         continue;
       }
 
+      // RULE 2: Human Authorship & Provenance Verification
+      // Non-owned files stay in the pipeline only when Drive shows Wryen revisions (then they route to Review_Queue).
+      // The revision check costs Drive API calls, so it runs after the free title/folder/description filters above.
+      if (!isOwned) {
+        authorship = verifyAuthorship(file, config, false);
+        if (authorship.status === AUTHORSHIP.NOT_AUTHOR) {
+          rejectedRows.push([
+            fileName,
+            todayStr,
+            ownerEmail,
+            'Non-Wryen Author / Shared Document',
+            'External Collaborators',
+            'Third-Party Shared Material',
+            'Collaborator Document',
+            'Neutral & Informational',
+            'Owned by ' + ownerEmail + '; ' + authorship.evidence + '; fails Rule 2 (requires Wryen authorship).',
+            fileUrl,
+            'Excluded [FolderID:' + parentId + ']'
+          ]);
+          continue;
+        }
+      }
+
       const textContent = extractFileText(file, config.MAX_TEXT_LENGTH);
 
       // Zero-Token AI-Generated Provenance Marker Gatekeeper (Rule 1)
@@ -438,7 +468,7 @@ function runScanBatch() {
         rejectedRows.push([
           fileName,
           todayStr,
-          'Wryen Meek (' + ownerEmail + ')',
+          isOwned ? 'Wryen Meek (' + ownerEmail + ')' : ownerEmail,
           'Below Minimum Length / Non-Substantive',
           'Self',
           'Working Notes / Short Fragment',
@@ -481,8 +511,10 @@ function runScanBatch() {
           continue;
         }
 
-        const isSoleAuthor = file.getEditors().length === 0;
         const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
+        // Owned files are only checked for other editors' revisions when they could auto-index.
+        if (!authorship && isHighConfidence) authorship = verifyAuthorship(file, config, true);
+        const isSoleAuthor = !!authorship && authorship.status === AUTHORSHIP.SOLE;
         const docYear = Utilities.formatDate(file.getDateCreated(), Session.getScriptTimeZone(), 'yyyy');
 
         if (isHighConfidence && isSoleAuthor) {
@@ -517,7 +549,8 @@ function runScanBatch() {
             classification.confidenceScore,
             'PENDING_REVIEW'
           ]);
-          logEvalRecord(ss, config, file, classification, 'QUEUED_FOR_REVIEW');
+          logEvalRecord(ss, config, file, classification,
+            authorship && authorship.status === AUTHORSHIP.CO_AUTHORED ? 'QUEUED_CO_AUTHORED' : 'QUEUED_FOR_REVIEW');
         }
         delete classificationFailures[fileId];
         if (!budget || !budget.isTimeExpiring()) {
@@ -552,7 +585,7 @@ function runScanBatch() {
             rejectedRows.push([
               fileName,
               todayStr,
-              'Wryen Meek (' + ownerEmail + ')',
+              isOwned ? 'Wryen Meek (' + ownerEmail + ')' : ownerEmail,
               'Classification Failed Repeatedly',
               'Self & Operations',
               'Unclassified Document',
@@ -735,6 +768,119 @@ function clearBackfillContinuationTriggers() {
 }
 
 /**
+ * Rule 2 authorship classes used to route a file: SOLE_AUTHOR may auto-index, CO_AUTHORED goes to
+ * Review_Queue, NOT_AUTHOR is rejected.
+ */
+const AUTHORSHIP = { SOLE: 'SOLE_AUTHOR', CO_AUTHORED: 'CO_AUTHORED', NOT_AUTHOR: 'NOT_AUTHOR' };
+const MAX_REVISION_PAGES = 10;
+
+/**
+ * Classifies Wryen's authorship of a Drive file from Drive v3 metadata and revision history.
+ *   Non-owned: modifiedByMeTime, then lastModifyingUser, then Drive.Revisions.list must show a Wryen
+ *     revision (CO_AUTHORED); otherwise NOT_AUTHOR.
+ *   Owned: SOLE_AUTHOR only when no one else is the lastModifyingUser or on any revision; otherwise CO_AUTHORED.
+ * When revision history is unavailable (Advanced Service off, no permission, API error), non-owned files
+ * fall back to NOT_AUTHOR and owned files fall back to the legacy file.getEditors() check.
+ * Returns { status, evidence }.
+ */
+function verifyAuthorship(file, config, isOwned) {
+  const fileId = file.getId();
+  const meta = getDriveAuthorshipMetadata(fileId);
+  const isMe = function(user) { return isCurrentUserAuthor(user, config); };
+
+  if (!isOwned) {
+    if (meta && meta.modifiedByMeTime) {
+      return { status: AUTHORSHIP.CO_AUTHORED, evidence: 'Wryen edit at ' + meta.modifiedByMeTime + ' (modifiedByMeTime)' };
+    }
+    if (meta && meta.lastModifyingUser && isMe(meta.lastModifyingUser)) {
+      return { status: AUTHORSHIP.CO_AUTHORED, evidence: 'Wryen is lastModifyingUser' };
+    }
+    const revisionUsers = listRevisionAuthors(fileId);
+    if (revisionUsers && revisionUsers.some(isMe)) {
+      return { status: AUTHORSHIP.CO_AUTHORED, evidence: 'Wryen revision in Drive revision history' };
+    }
+    return {
+      status: AUTHORSHIP.NOT_AUTHOR,
+      evidence: revisionUsers ? 'no Wryen revisions in ' + revisionUsers.length + ' revision(s)' : 'revision history unavailable'
+    };
+  }
+
+  if (meta && meta.lastModifyingUser && !isMe(meta.lastModifyingUser)) {
+    return { status: AUTHORSHIP.CO_AUTHORED, evidence: 'last modified by another user' };
+  }
+  const revisionUsers = listRevisionAuthors(fileId);
+  if (revisionUsers) {
+    return revisionUsers.some(function(u) { return !isMe(u); })
+      ? { status: AUTHORSHIP.CO_AUTHORED, evidence: 'revision by another user' }
+      : { status: AUTHORSHIP.SOLE, evidence: 'all ' + revisionUsers.length + ' revision(s) by Wryen' };
+  }
+  let editorCount = 0;
+  try {
+    editorCount = file.getEditors().length;
+  } catch (_e) {}
+  return editorCount === 0
+    ? { status: AUTHORSHIP.SOLE, evidence: 'revision history unavailable; no editors' }
+    : { status: AUTHORSHIP.CO_AUTHORED, evidence: 'revision history unavailable; ' + editorCount + ' editor(s)' };
+}
+
+/**
+ * Drive v3 authorship fields for one file, or null when the Advanced Service is unavailable or the call fails.
+ */
+function getDriveAuthorshipMetadata(fileId) {
+  if (typeof Drive === 'undefined' || !Drive.Files) return null;
+  try {
+    return Drive.Files.get(fileId, {
+      supportsAllDrives: true,
+      fields: 'id, modifiedTime, modifiedByMeTime, lastModifyingUser(me, emailAddress, displayName)'
+    });
+  } catch (e) {
+    Logger.log('[AUTHORSHIP] Drive.Files.get unavailable for ' + fileId + ': ' + e.toString());
+    return null;
+  }
+}
+
+/**
+ * lastModifyingUser of every revision (null where Drive omits it), or null when revision history is unavailable.
+ * Reads at most MAX_REVISION_PAGES pages of 200.
+ */
+function listRevisionAuthors(fileId) {
+  if (typeof Drive === 'undefined' || !Drive.Revisions) return null;
+  try {
+    const users = [];
+    let pageToken = null;
+    let pages = 0;
+    do {
+      const opts = {
+        pageSize: 200,
+        fields: 'nextPageToken, revisions(id, modifiedTime, lastModifyingUser(me, emailAddress, displayName))'
+      };
+      if (pageToken) opts.pageToken = pageToken;
+      const res = Drive.Revisions.list(fileId, opts);
+      ((res && res.revisions) || []).forEach(function(rev) { users.push(rev.lastModifyingUser || null); });
+      pageToken = res ? res.nextPageToken : null;
+      pages++;
+    } while (pageToken && pages < MAX_REVISION_PAGES);
+    return users;
+  } catch (e) {
+    Logger.log('[AUTHORSHIP] Drive.Revisions.list unavailable for ' + fileId + ': ' + e.toString());
+    return null;
+  }
+}
+
+/**
+ * True when a Drive user object is Wryen: me flag, primary email, or a configured display name.
+ */
+function isCurrentUserAuthor(user, config) {
+  if (!user) return false;
+  if (user.me === true) return true;
+  const email = String((config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL).toLowerCase();
+  if (user.emailAddress && String(user.emailAddress).toLowerCase() === email) return true;
+  const names = ((config && config.AUTHOR_DISPLAY_NAMES) || DEFAULT_CONFIG.AUTHOR_DISPLAY_NAMES || [])
+    .map(function(n) { return String(n).toLowerCase(); });
+  return !!user.displayName && names.indexOf(String(user.displayName).toLowerCase()) !== -1;
+}
+
+/**
  * Zero-token check for self-referential style artifacts and calendar auto-replies by title prefix.
  */
 function isExcludedTitlePrefix(title, prefixes) {
@@ -788,6 +934,9 @@ function syncApprovedReviewsFromQueue() {
 
         try {
           const approvedFile = DriveApp.getFileById(fileId);
+          const approvedOwner = approvedFile.getOwner() ? approvedFile.getOwner().getEmail() : '';
+          // Never stamp metadata onto a co-authored file someone else owns (canTagFile enforces it).
+          recordFileOwnership(approvedFile.getId(), approvedOwner.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase());
           tagAsHumanAuthored(approvedFile, {
             topic: classification.topic,
             style: classification.style,
@@ -1693,10 +1842,29 @@ function callGeminiAPI(payload, apiKey, modelOrLadder, options) {
 }
 
 /**
+ * Ownership of each file seen in this execution, recorded where its owner is read. Every description tag write
+ * (tagAsAiGenerated, tagAsHumanAuthored) checks canTagFile, so no tagging path, including one added later, can
+ * stamp a file Wryen does not own or whose owner this run never checked.
+ */
+const FILE_OWNERSHIP = new Map();
+
+function recordFileOwnership(fileId, isOwned) {
+  FILE_OWNERSHIP.set(fileId, !!isOwned);
+}
+
+function canTagFile(fileId) {
+  if (FILE_OWNERSHIP.get(fileId) === true) return true;
+  Logger.log('[SKIP_TAG] Not tagging ' + fileId + ': ' +
+    (FILE_OWNERSHIP.has(fileId) ? 'not owned by the primary user' : 'owner not checked in this run'));
+  return false;
+}
+
+/**
  * Stamps a Drive file as AI-generated in its Schema v1 JSONL description (preserving existing metadata).
- * Delegates to SparkCore.tagAsAiGenerated if available.
+ * Delegates to SparkCore.tagAsAiGenerated if available. Files Wryen does not own are never tagged (canTagFile).
  */
 function tagAsAiGenerated(fileId, generatorName, extraTags) {
+  if (!canTagFile(fileId)) return null;
   if (typeof SparkCore !== "undefined" && SparkCore.tagAsAiGenerated) {
     return SparkCore.tagAsAiGenerated(fileId, generatorName, extraTags);
   }
@@ -1726,6 +1894,7 @@ function tagAsAiGenerated(fileId, generatorName, extraTags) {
  * Delegates to SparkCore.updateFileMetadata if available.
  */
 function tagAsHumanAuthored(file, classification) {
+  if (!canTagFile(file.getId())) return null;
   const extraTags = [classification && classification.topic, classification && classification.style].filter(Boolean);
   const updates = {
     schema_v: 1,
