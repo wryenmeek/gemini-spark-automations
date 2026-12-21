@@ -28,11 +28,29 @@ const DEFAULT_CONFIG = {
   MAX_RUN_TIME_MS: 240000,
   SCAN_WINDOW_DAYS: 7,
   RATE_LIMIT_DELAY_MS: 12500,
+  // Cold-start seed mirrored from System_Config (System_Config remains authoritative at runtime).
   EXCLUDED_FOLDER_IDS: [
     '1XQyRsEx8gQl8idUv_UhfRMYxS9dIx0tk', // gemini-spark (system automation docs)
     '1pkvyPz6_VGhLS2HS7mcpeAyg3Plz3rvF', // Taxes/2025/Receipts
-    '1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX'  // Taxes/2026/Receipts
+    '1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX', // Taxes/2026/Receipts
+    '1qrsATL6edhrjs3HsY_R73ekoJdBm3nNP', // gemini-spark/Skill Resources - campaign-entity-extraction
+    '15TIEp5gO2ISjeDkWS74jNL7YZgN8ex3T', // Knowledge_Graph_Template
+    '1yoerVYZVQnVidnsV1uPUuM9au9jy4Bz6', // Knowledge_Graph_Template/references
+    '1jaqh16D4X0aTGuBW5ars58i8HZMMi7fi', // Knowledge_Graph_Template/scripts
+    '1YmM0A0NHZIDyUC1AWHelr8lzdaJPwZvv', // Knowledge_Graph_Template/tests
+    '1t6LIr-rc01G0H_2stxGOjCurldcwq6P9', // Knowledge_Graph_Template/assets/seeds
+    '1qhSl0j21AkEcQiktdHU7ZVWU22skyab5', // Knowledge_Graph_Template/assets/schemas
+    '1YECmZ3sMeAttBS2OTR_8WJaa_Bt5mO4b', // MCDM_Archive_Knowledge_Graph
+    '1_0xhMV6s56h_nUJ2RN99h0Qo_7-zUv2h', // MCDM_Archive_Knowledge_Graph/references
+    '1v9uyJ_rnGGUsuytisYKH6YcM1nF60dkT'  // MCDM_Archive_Knowledge_Graph/assets/seeds
   ],
+  // Folder IDs excluded only for files created on or after the ISO date cutoff (YYYY-MM-DD, UTC).
+  // Preserves pre-2026 human-written Job-Search samples while skipping newer AI-assisted drafts.
+  EXCLUDED_FOLDER_IDS_AFTER: {
+    '1wMdrh4vcjcoOvtZ_4EmwsTA_LPenUrVN': '2026-01-01', // Job-Search/Master-Assets
+    '1q4AlOq1ZaYxR6YIponAa5Br-VHEfatWc': '2026-01-01', // Job-Search/Applications
+    '1kTNBcq1JIztGdxVUMWW8loiKoweQtdub': '2026-01-01'  // Job-Search
+  },
   EXCLUDED_TITLE_KEYWORDS: [
     'receipt', 'invoice', 'outline', 'draft_temp', 'expense', 'billing',
     'raw_transcript', 'cleaned_transcript', 'statblock', 'code.gs'
@@ -378,7 +396,11 @@ function runScanBatch() {
       }
 
       // Zero-Token Folder & Title Gatekeeper
-      if (isFolderExcluded(file, config.EXCLUDED_FOLDER_IDS) || isTitleExcluded(fileName, config.EXCLUDED_TITLE_KEYWORDS)) {
+      if (
+        isFolderExcluded(file, config.EXCLUDED_FOLDER_IDS) ||
+        isFolderExcludedByCutoff(parentId, file, config.EXCLUDED_FOLDER_IDS_AFTER) ||
+        isTitleExcluded(fileName, config.EXCLUDED_TITLE_KEYWORDS)
+      ) {
         rejectedRows.push([
           fileName,
           todayStr,
@@ -1236,6 +1258,26 @@ function isFolderExcluded(file, excludedFolderIds) {
     if (excludedFolderIds.indexOf(parent.getId()) !== -1) return true;
   }
   return false;
+}
+
+/**
+ * Pre-filter check for folder IDs excluded only for files created on or after a YYYY-MM-DD UTC cutoff.
+ */
+function isFolderExcludedByCutoff(parentId, file, cutoffs) {
+  if (!parentId || !cutoffs || !cutoffs[parentId]) return false;
+  const cutoffStr = String(cutoffs[parentId]).trim();
+  if (!cutoffStr) return false;
+  try {
+    const created = file && typeof file.getDateCreated === 'function' ? file.getDateCreated() : null;
+    if (!created) return false;
+    const createdDate = created instanceof Date ? created : new Date(created);
+    if (isNaN(createdDate.getTime())) return false;
+    const cutoffDate = new Date(cutoffStr + 'T00:00:00Z');
+    if (isNaN(cutoffDate.getTime())) return false;
+    return createdDate.getTime() >= cutoffDate.getTime();
+  } catch (_e) {
+    return false;
+  }
 }
 
 /**

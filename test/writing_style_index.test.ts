@@ -1577,3 +1577,32 @@ describe("Writing Style Index — Phase 2 three-way routing", () => {
     expect(JSON.parse(desc("OWNED_COEDIT_000000000000000000000")).author_type).toBe("human");
   });
 });
+
+describe("Writing Style Index — folder date-cutoff exclusions (#21)", () => {
+  test("DEFAULT_CONFIG mirrors AI system folders and gates Job-Search folders at 2026-01-01", () => {
+    const { context } = loadWritingStyle();
+    const cfg = vm.runInContext("DEFAULT_CONFIG", context);
+    const jobSearchIds = [
+      "1wMdrh4vcjcoOvtZ_4EmwsTA_LPenUrVN", // Job-Search/Master-Assets
+      "1q4AlOq1ZaYxR6YIponAa5Br-VHEfatWc", // Job-Search/Applications
+      "1kTNBcq1JIztGdxVUMWW8loiKoweQtdub", // Job-Search
+    ];
+    expect(cfg.EXCLUDED_FOLDER_IDS.length).toBe(13);
+    for (const id of jobSearchIds) {
+      expect(cfg.EXCLUDED_FOLDER_IDS).not.toContain(id);
+      expect(cfg.EXCLUDED_FOLDER_IDS_AFTER[id]).toBe("2026-01-01");
+    }
+  });
+
+  test("isFolderExcludedByCutoff excludes files created on/after cutoff and preserves older files", () => {
+    const { context } = loadWritingStyle();
+    const cutoffs = { "1kTNBcq1JIztGdxVUMWW8loiKoweQtdub": "2026-01-01" };
+    const makeCreated = (iso: string) => ({ getDateCreated: () => new Date(iso) });
+
+    expect(context.isFolderExcludedByCutoff("1kTNBcq1JIztGdxVUMWW8loiKoweQtdub", makeCreated("2025-12-31T23:59:59Z"), cutoffs)).toBe(false);
+    expect(context.isFolderExcludedByCutoff("1kTNBcq1JIztGdxVUMWW8loiKoweQtdub", makeCreated("2026-01-01T00:00:00Z"), cutoffs)).toBe(true);
+    expect(context.isFolderExcludedByCutoff("1kTNBcq1JIztGdxVUMWW8loiKoweQtdub", makeCreated("2026-06-15T12:00:00Z"), cutoffs)).toBe(true);
+    expect(context.isFolderExcludedByCutoff("OTHER_FOLDER_ID", makeCreated("2026-06-15T12:00:00Z"), cutoffs)).toBe(false);
+    expect(context.isFolderExcludedByCutoff("1kTNBcq1JIztGdxVUMWW8loiKoweQtdub", {}, cutoffs)).toBe(false);
+  });
+});
