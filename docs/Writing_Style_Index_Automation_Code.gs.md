@@ -1,4 +1,4 @@
-﻿Google Apps Script: Autonomous Writing Style & Tone Reference Index Architecture (Code.gs)
+Google Apps Script: Autonomous Writing Style & Tone Reference Index Architecture (Code.gs)
 System Location: Google Drive / gemini-spark
 Filename: Writing_Style_Index_Automation_Code.gs.md
 Live Apps Script Project: Writing-Style-Index-Automation (1yuepYNbNxeZmYvy7LfmNeN6k1XgKgn-jWNA3nNkHlWgAXdEPfbIzDIwu)
@@ -83,6 +83,7 @@ const DEFAULT_CONFIG = {
   MAX_RUN_TIME_MS: 240000,
   SCAN_WINDOW_DAYS: 7,
   RATE_LIMIT_DELAY_MS: 12500,
+  // Cold-start seed mirrored from System_Config (System_Config remains authoritative at runtime).
   EXCLUDED_FOLDER_IDS: [
     '1XQyRsEx8gQl8idUv_UhfRMYxS9dIx0tk', // gemini-spark (system automation docs)
     '1pkvyPz6_VGhLS2HS7mcpeAyg3Plz3rvF', // Taxes/2025/Receipts
@@ -96,15 +97,33 @@ const DEFAULT_CONFIG = {
     '1qhSl0j21AkEcQiktdHU7ZVWU22skyab5', // Knowledge_Graph_Template/assets/schemas
     '1YECmZ3sMeAttBS2OTR_8WJaa_Bt5mO4b', // MCDM_Archive_Knowledge_Graph
     '1_0xhMV6s56h_nUJ2RN99h0Qo_7-zUv2h', // MCDM_Archive_Knowledge_Graph/references
-    '1v9uyJ_rnGGUsuytisYKH6YcM1nF60dkT', // MCDM_Archive_Knowledge_Graph/assets/seeds
-    '1wMdrh4vcjcoOvtZ_4EmwsTA_LPenUrVN', // Job-Search/Master-Assets
-    '1q4AlOq1ZaYxR6YIponAa5Br-VHEfatWc', // Job-Search/Applications
-    '1kTNBcq1JIztGdxVUMWW8loiKoweQtdub'  // Job-Search
+    '1v9uyJ_rnGGUsuytisYKH6YcM1nF60dkT'  // MCDM_Archive_Knowledge_Graph/assets/seeds
   ],
+  // Folder IDs excluded only for files created on or after the ISO date cutoff (YYYY-MM-DD, UTC).
+  // Preserves pre-2026 human-written Job-Search samples while skipping newer AI-assisted drafts.
+  EXCLUDED_FOLDER_IDS_AFTER: {
+    '1wMdrh4vcjcoOvtZ_4EmwsTA_LPenUrVN': '2026-01-01', // Job-Search/Master-Assets
+    '1q4AlOq1ZaYxR6YIponAa5Br-VHEfatWc': '2026-01-01', // Job-Search/Applications
+    '1kTNBcq1JIztGdxVUMWW8loiKoweQtdub': '2026-01-01'  // Job-Search
+  },
   EXCLUDED_TITLE_KEYWORDS: [
     'receipt', 'invoice', 'outline', 'draft_temp', 'expense', 'billing',
     'raw_transcript', 'cleaned_transcript', 'statblock', 'code.gs'
   ],
+  // Title prefixes for self-referential style artifacts and calendar auto-replies (never Wryen's prose samples)
+  EXCLUDED_TITLE_PREFIXES: [
+    'Writing Style Guide - Voice Card',
+    '2017–2026 Workspace Corpus Sample',
+    '2017-2026 Workspace Corpus Sample',
+    'Accepted:', 'Declined:', 'Tentative:', 'Updated invitation:', 'Canceled event:'
+  ],
+  CONTINUATION_DELAY_MS: 60 * 1000,
+  // Display-name fallback when Drive omits me/emailAddress on a revision or comment author
+  AUTHOR_DISPLAY_NAMES: ['Wryen Meek'],
+  // A file whose Gemini classification fails for a file-specific reason (not quota, API key/auth or a transient
+  // 5xx/network error) this many times is logged to Rejected Files and
+  // skipped, so a persistently failing file cannot hold the delta cursor (LAST_RUN_TIMESTAMP) back forever.
+  MAX_CLASSIFICATION_ATTEMPTS: 3,
   SHEETS: {
     MASTER_INDEX: 'Master Index',
     REVIEW_QUEUE: 'Review_Queue',
@@ -120,6 +139,32 @@ const DEFAULT_CONFIG = {
 };
 
 /**
+ * Column contract for the tabs this pipeline writes rows into.
+ * Every row builder, header writer, and 1-based column index in this file must agree with these lists;
+ * test/writing_style_index.test.ts enforces it. Master Index has a banner in row 1 and these headers in row 2.
+ */
+const SHEET_COLUMNS = {
+  MASTER_INDEX: [
+    'Document Title', 'Year/Date', 'Target Audience', 'Primary Topic',
+    'Style Characteristics', 'Tone Markers', 'Key Excerpts / Quotes',
+    'Source URL', 'Strategic Notes'
+  ],
+  REVIEW_QUEUE: [
+    'Document Title', 'File URL', 'File ID', 'Year/Date',
+    'AI Suggested Target Audience', 'AI Suggested Primary Topic',
+    'AI Suggested Style Characteristics', 'AI Suggested Tone Markers',
+    'AI Suggested Key Quotes', 'AI Suggested Strategic Notes',
+    'AI Confidence', 'Review Status'
+  ],
+  REJECTED_LOG: [
+    'File Title', 'Date Assessed', 'Author / Generator', 'Rejection Category',
+    'Target Audience', 'Primary Topic', 'Style Characteristics', 'Tone Markers',
+    'Detailed Rejection Reason', 'File ID / URL', 'Notes'
+  ],
+  TAXONOMY_PROPOSALS: ['Category', 'Proposed Consolidated Term', 'Terms to Merge', 'Status']
+};
+
+/**
  * Installs all recurring triggers (Daily Scan, Daily Approval Sync, Weekly Task, Monthly Clustering)
  */
 function setupAllTriggers() {
@@ -128,7 +173,8 @@ function setupAllTriggers() {
     'syncApprovedReviewsFromQueue',
     'syncWeeklyReviewTasks',
     'runMonthlyTaxonomyClustering',
-    'dailyStyleIndexUpdate'
+    'dailyStyleIndexUpdate',
+    'continueBackfillScan'
   ];
 
   if (typeof SparkCore !== "undefined" && SparkCore.clearTriggers) {
@@ -228,13 +274,7 @@ function ensureAuxiliaryTabsExist(ss, config) {
   let queueSheet = ss.getSheetByName(config.SHEETS.REVIEW_QUEUE);
   if (!queueSheet) {
     queueSheet = ss.insertSheet(config.SHEETS.REVIEW_QUEUE);
-    const headers = [
-      'Document Title', 'File URL', 'File ID', 'Year/Date',
-      'AI Suggested Target Audience', 'AI Suggested Primary Topic',
-      'AI Suggested Style Characteristics', 'AI Suggested Tone Markers',
-      'AI Suggested Key Quotes', 'AI Suggested Strategic Notes',
-      'AI Confidence', 'Review Status'
-    ];
+    const headers = SHEET_COLUMNS.REVIEW_QUEUE.slice();
     queueSheet.appendRow(headers);
     queueSheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
     queueSheet.setFrozenRows(1);
@@ -250,7 +290,7 @@ function ensureAuxiliaryTabsExist(ss, config) {
   let proposalsSheet = ss.getSheetByName(config.SHEETS.TAXONOMY_PROPOSALS);
   if (!proposalsSheet) {
     proposalsSheet = ss.insertSheet(config.SHEETS.TAXONOMY_PROPOSALS);
-    proposalsSheet.appendRow(['Category', 'Proposed Consolidated Term', 'Terms to Merge', 'Status']);
+    proposalsSheet.appendRow(SHEET_COLUMNS.TAXONOMY_PROPOSALS.slice());
     proposalsSheet.getRange(1, 1, 1, 4).setFontWeight('bold');
     proposalsSheet.setFrozenRows(1);
   }
@@ -272,9 +312,41 @@ function ensureAuxiliaryTabsExist(ss, config) {
 }
 
 /**
- * Main daily pipeline for searching and processing Drive files (with Rule 0 historical backfill).
+ * Main daily pipeline entry point. Holds the script lock so the daily trigger and a backfill
+ * continuation trigger never scan at the same time.
  */
 function scanAndIndexWritingSamples() {
+  const lock = (typeof LockService !== 'undefined') ? LockService.getScriptLock() : null;
+  if (lock && !lock.tryLock(1000)) {
+    Logger.log('[LOCKED] Another Writing Style Index scan is running; skipping this invocation.');
+    return;
+  }
+  try {
+    runScanBatch();
+  } finally {
+    if (lock) lock.releaseLock();
+  }
+}
+
+/**
+ * Handler for the one-shot continuation trigger installed by scheduleBackfillContinuation().
+ * Kept separate from scanAndIndexWritingSamples so clearing continuation triggers never removes the daily trigger.
+ */
+function continueBackfillScan() {
+  scanAndIndexWritingSamples();
+}
+
+/**
+ * One scan batch over Drive files (with Rule 0 historical backfill).
+ * The delta window only advances once the delta pass is exhausted, and the historical pass resumes from a
+ * PropertiesService cursor (BACKFILL_CONTINUATION_TOKEN). While work remains, a 1-minute continuation
+ * trigger is scheduled; a 429/quota failure halts the chain without advancing either cursor. A Gemini API
+ * key/auth failure halts the same way, and a transient failure (5xx, network) halts the batch with both cursors
+ * kept; neither counts against the file. A file whose classification fails for a file-specific reason
+ * MAX_CLASSIFICATION_ATTEMPTS times is logged to Rejected Files and skipped, so it cannot keep the delta pass
+ * from finishing.
+ */
+function runScanBatch() {
   const ss = SpreadsheetApp.openById(DEFAULT_CONFIG.SPREADSHEET_ID);
   const config = loadSystemConfig(ss);
   const existingFileIds = getIndexedFileIds(ss, config);
@@ -308,16 +380,21 @@ function scanAndIndexWritingSamples() {
   const todayStr = Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyy-MM-dd');
   let geminiEvaluatedCount = 0;
   let scannedCount = 0;
+  let haltReason = null; // 'budget' | 'quota' | 'auth' | 'transient' | null
   const zeroTokenScanLimit = Math.max(50, config.BATCH_SIZE * 5);
 
   const budget = typeof SparkCore !== "undefined" && SparkCore.createExecutionBudget
     ? SparkCore.createExecutionBudget(config.MAX_RUN_TIME_MS || 240000)
     : null;
 
+  const maxClassificationAttempts = config.MAX_CLASSIFICATION_ATTEMPTS || DEFAULT_CONFIG.MAX_CLASSIFICATION_ATTEMPTS;
+  const classificationFailures = loadClassificationFailures(scriptProps);
+
   function processFileIterator(files) {
     while (files.hasNext() && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       if (budget && budget.isTimeExpiring()) {
         Logger.log('[BUDGET_EXPIRED] Execution runtime budget limit reached (' + (budget.getElapsedMs() / 1000).toFixed(1) + 's). Halting scan safely.');
+        haltReason = 'budget';
         break;
       }
       const file = files.next();
@@ -332,18 +409,41 @@ function scanAndIndexWritingSamples() {
       const ownerEmail = file.getOwner() ? file.getOwner().getEmail() : 'Unknown';
       const parentId = getPrimaryParentId(file);
 
-      // RULE 2: Human Authorship & Provenance Verification
-      if (ownerEmail.toLowerCase() !== config.PRIMARY_USER_EMAIL.toLowerCase()) {
+      // Ownership gates RULE 2 (below) and, through canTagFile, every description tag write.
+      const isOwned = ownerEmail.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase();
+      recordFileOwnership(fileId, isOwned);
+      let authorship = null;
+
+      // Zero-Token Self-Referential Style Artifact & Calendar Auto-Reply Gatekeeper
+      if (isExcludedTitlePrefix(fileName, config.EXCLUDED_TITLE_PREFIXES)) {
         rejectedRows.push([
           fileName,
           todayStr,
-          ownerEmail,
-          'Non-Wryen Author / Shared Document',
-          'External Collaborators',
-          'Third-Party Shared Material',
-          'Collaborator Document',
-          'Neutral & Informational',
-          'Owned by ' + ownerEmail + '; fails Rule 2 (requires Wryen authorship).',
+          'Wryen Meek / Automated System',
+          'Zero-Token Gatekeeper Filter',
+          'Self & Operations',
+          'Self-Referential Style Artifact / Calendar Auto-Reply',
+          'Structured Reference / Template',
+          'Functional & Objective',
+          'Excluded by title prefix (self-referential style guide, corpus sample, or calendar auto-reply).',
+          fileUrl,
+          'Excluded [FolderID:' + parentId + ']'
+        ]);
+        continue;
+      }
+
+      // Zero-Token Self-Referential Style Artifact & Calendar Auto-Reply Gatekeeper
+      if (isExcludedTitlePrefix(fileName, config.EXCLUDED_TITLE_PREFIXES)) {
+        rejectedRows.push([
+          fileName,
+          todayStr,
+          'Wryen Meek / Automated System',
+          'Zero-Token Gatekeeper Filter',
+          'Self & Operations',
+          'Self-Referential Style Artifact / Calendar Auto-Reply',
+          'Structured Reference / Template',
+          'Functional & Objective',
+          'Excluded by title prefix (self-referential style guide, corpus sample, or calendar auto-reply).',
           fileUrl,
           'Excluded [FolderID:' + parentId + ']'
         ]);
@@ -351,7 +451,11 @@ function scanAndIndexWritingSamples() {
       }
 
       // Zero-Token Folder & Title Gatekeeper
-      if (isFolderExcluded(file, config.EXCLUDED_FOLDER_IDS) || isTitleExcluded(fileName, config.EXCLUDED_TITLE_KEYWORDS)) {
+      if (
+        isFolderExcluded(file, config.EXCLUDED_FOLDER_IDS) ||
+        isFolderExcludedByCutoff(parentId, file, config.EXCLUDED_FOLDER_IDS_AFTER) ||
+        isTitleExcluded(fileName, config.EXCLUDED_TITLE_KEYWORDS)
+      ) {
         rejectedRows.push([
           fileName,
           todayStr,
@@ -386,13 +490,38 @@ function scanAndIndexWritingSamples() {
         continue;
       }
 
+      // RULE 2: Human Authorship & Provenance Verification
+      // Non-owned files stay in the pipeline only when Drive shows Wryen revisions (then they route to Review_Queue).
+      // The revision check costs Drive API calls, so it runs after the free title/folder/description filters above.
+      if (!isOwned) {
+        authorship = verifyAuthorship(file, config, false);
+        if (authorship.status === AUTHORSHIP.NOT_AUTHOR) {
+          rejectedRows.push([
+            fileName,
+            todayStr,
+            ownerEmail,
+            'Non-Wryen Author / Shared Document',
+            'External Collaborators',
+            'Third-Party Shared Material',
+            'Collaborator Document',
+            'Neutral & Informational',
+            'Owned by ' + ownerEmail + '; ' + authorship.evidence + '; fails Rule 2 (requires Wryen authorship).',
+            fileUrl,
+            'Excluded [FolderID:' + parentId + ']'
+          ]);
+          continue;
+        }
+      }
+
       const textContent = extractFileText(file, config.MAX_TEXT_LENGTH);
 
       // Zero-Token AI-Generated Provenance Marker Gatekeeper (Rule 1)
       if (hasAiProvenanceMarker(textContent)) {
         try {
           tagAsAiGenerated(fileId, 'gemini_spark', []);
-        } catch (_tagErr) {}
+        } catch (_tagErr) {
+          Logger.log('[WARN] tagAsAiGenerated failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+        }
         rejectedRows.push([
           fileName,
           todayStr,
@@ -416,7 +545,7 @@ function scanAndIndexWritingSamples() {
         rejectedRows.push([
           fileName,
           todayStr,
-          'Wryen Meek (' + ownerEmail + ')',
+          isOwned ? 'Wryen Meek (' + ownerEmail + ')' : ownerEmail,
           'Below Minimum Length / Non-Substantive',
           'Self',
           'Working Notes / Short Fragment',
@@ -439,7 +568,9 @@ function scanAndIndexWritingSamples() {
         if (classification.isAiGenerated) {
           try {
             tagAsAiGenerated(fileId, 'gemini_classifier', [classification.topic]);
-          } catch (_tagErr) {}
+          } catch (_tagErr) {
+            Logger.log('[WARN] tagAsAiGenerated failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+          }
           rejectedRows.push([
             fileName,
             todayStr,
@@ -457,8 +588,10 @@ function scanAndIndexWritingSamples() {
           continue;
         }
 
-        const isSoleAuthor = file.getEditors().length === 0;
         const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
+        // Owned files are only checked for other editors' revisions when they could auto-index.
+        if (!authorship && isHighConfidence) authorship = verifyAuthorship(file, config, true);
+        const isSoleAuthor = !!authorship && authorship.status === AUTHORSHIP.SOLE;
         const docYear = Utilities.formatDate(file.getDateCreated(), Session.getScriptTimeZone(), 'yyyy');
 
         if (isHighConfidence && isSoleAuthor) {
@@ -493,35 +626,69 @@ function scanAndIndexWritingSamples() {
             classification.confidenceScore,
             'PENDING_REVIEW'
           ]);
-          logEvalRecord(ss, config, file, classification, 'QUEUED_FOR_REVIEW');
+          logEvalRecord(ss, config, file, classification,
+            authorship && authorship.status === AUTHORSHIP.CO_AUTHORED ? 'QUEUED_CO_AUTHORED' : 'QUEUED_FOR_REVIEW');
         }
+        delete classificationFailures[fileId];
         if (!budget || !budget.isTimeExpiring()) {
           Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
         }
       } catch (classifyErr) {
         const errStr = classifyErr.toString();
-        const isQuotaFailure =
-          errStr.includes('exhausted quota') ||
-          errStr.includes('daily quota') ||
-          errStr.includes('quota/throttle exhausted') ||
-          errStr.includes('QUOTA') ||
-          errStr.includes('quota') ||
-          errStr.includes('429');
-        if (isQuotaFailure) {
+        const failureKind = classifyGeminiFailure(errStr);
+        if (failureKind === 'auth') {
+          // A bad, expired or missing API key fails every file the same way: halt, and never count it against the file.
+          handleScriptError(ss, config, 'Gemini API Key or Auth Error (Pipeline Paused)', classifyErr);
+          Logger.log('Breaking out of file processing loop due to a Gemini API key/auth error.');
+          haltReason = 'auth';
+          break;
+        } else if (failureKind === 'quota') {
           handleScriptError(ss, config, 'Gemini API Quota Exhausted (Pipeline Paused)', classifyErr);
           Logger.log('Breaking out of file processing loop due to Gemini API quota exhaustion.');
+          // callGeminiAPI also gives up (with a quota-worded error) when the run's time budget expires
+          haltReason = (budget && budget.isTimeExpiring()) ? 'budget' : 'quota';
+          break;
+        } else if (failureKind === 'transient') {
+          // A 5xx or network failure is an outage, not a problem with this file: stop the batch, keep the cursors.
+          handleScriptError(ss, config, 'Gemini API Transient Error (Batch Halted)', classifyErr);
+          Logger.log('Breaking out of file processing loop due to a transient Gemini API error; the file is retried next run.');
+          haltReason = (budget && budget.isTimeExpiring()) ? 'budget' : 'transient';
           break;
         } else {
           handleScriptError(ss, config, 'Classification failure: ' + fileName, classifyErr);
+          const attempts = (classificationFailures[fileId] || 0) + 1;
+          if (attempts >= maxClassificationAttempts) {
+            delete classificationFailures[fileId];
+            rejectedRows.push([
+              fileName,
+              todayStr,
+              isOwned ? 'Wryen Meek (' + ownerEmail + ')' : ownerEmail,
+              'Classification Failed Repeatedly',
+              'Self & Operations',
+              'Unclassified Document',
+              'Unclassified',
+              'Neutral & Informational',
+              'Gemini classification failed ' + attempts + ' times (last error: ' + errStr.slice(0, 200) +
+                '); skipped so the scan can advance. Delete this row to retry the file.',
+              fileUrl,
+              'Excluded [FolderID:' + parentId + ']'
+            ]);
+          } else {
+            classificationFailures[fileId] = attempts;
+          }
         }
       }
     }
   }
 
   try {
-    processFileIterator(DriveApp.searchFiles(deltaQuery));
-    if (geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
-      processFileIterator(DriveApp.searchFiles(historicalQuery));
+    const deltaFiles = DriveApp.searchFiles(deltaQuery);
+    processFileIterator(deltaFiles);
+    const deltaExhausted = !haltReason && !deltaFiles.hasNext();
+    let historicalFiles = null;
+    if (deltaExhausted && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
+      historicalFiles = openBackfillIterator(scriptProps, historicalQuery);
+      processFileIterator(historicalFiles);
     }
 
     if (rejectedRows.length > 0) {
@@ -533,14 +700,273 @@ function scanAndIndexWritingSamples() {
     if (queueRows.length > 0) {
       appendRowsInBatch(ss.getSheetByName(config.SHEETS.REVIEW_QUEUE), queueRows);
     }
+    saveClassificationFailures(scriptProps, classificationFailures);
 
-    scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
+    // Cursors advance only after this batch's rows are written, and never past a quota failure.
+    if (deltaExhausted) {
+      scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
+    }
+    // A quota, auth or transient halt leaves the backfill cursor before the file it stopped on, so that file is retried.
+    const keepBackfillCursor = haltReason === 'quota' || haltReason === 'auth' || haltReason === 'transient';
+    const backfillRemaining = historicalFiles
+      ? (keepBackfillCursor ? true : saveBackfillCursor(scriptProps, historicalFiles))
+      : false;
+    const madeProgress = rejectedRows.length + masterRows.length + queueRows.length > 0;
+    if (haltReason === 'quota') {
+      clearBackfillContinuationTriggers();
+      Logger.log('[HALT] Gemini quota exhausted; continuation chain stopped. Cursors kept for the next scheduled run.');
+    } else if (haltReason === 'auth') {
+      clearBackfillContinuationTriggers();
+      Logger.log('[HALT] Gemini API key/auth error; continuation chain stopped. Cursors kept for the next scheduled run.');
+    } else if ((!deltaExhausted || backfillRemaining) && madeProgress) {
+      scheduleBackfillContinuation(config.CONTINUATION_DELAY_MS || 60 * 1000);
+    } else {
+      clearBackfillContinuationTriggers();
+    }
     Logger.log(
       `Completed scanAndIndexWritingSamples. Scanned: ${scannedCount}, GeminiEvaluated: ${geminiEvaluatedCount}, Master: ${masterRows.length}, Queued: ${queueRows.length}, Rejected: ${rejectedRows.length}`
     );
   } catch (err) {
     handleScriptError(ss, config, 'Drive search pipeline failed', err);
   }
+}
+
+/**
+ * Sorts a classification error into 'auth' (missing, invalid or expired API key; HTTP 401/403), 'quota'
+ * (429 / quota-worded, including callGeminiAPI's time-budget give-up), 'transient' (HTTP 5xx or 408, or a
+ * fetch/network exception) or 'file' (anything else, such as no candidate text or a non-key HTTP 400).
+ * Only 'file' failures count toward MAX_CLASSIFICATION_ATTEMPTS.
+ */
+function classifyGeminiFailure(errStr) {
+  const msg = String(errStr || '');
+  if (
+    msg.includes('GEMINI_API_KEY script property missing') ||
+    /\(HTTP 40[13]\)/.test(msg) ||
+    (/\(HTTP 400\)/.test(msg) && /API[_ ]?KEY/i.test(msg))
+  ) {
+    return 'auth';
+  }
+  if (
+    msg.includes('exhausted quota') ||
+    msg.includes('daily quota') ||
+    msg.includes('quota/throttle exhausted') ||
+    msg.includes('QUOTA') ||
+    msg.includes('quota') ||
+    msg.includes('429')
+  ) {
+    return 'quota';
+  }
+  if (/returned HTTP (5\d\d|408)\b/.test(msg) || msg.includes('Exception calling model')) {
+    return 'transient';
+  }
+  return 'file';
+}
+
+/**
+ * Reads the per-file count of file-specific Gemini classification failures (CLASSIFICATION_FAILURES, JSON).
+ */
+function loadClassificationFailures(scriptProps) {
+  try {
+    const parsed = JSON.parse(scriptProps.getProperty('CLASSIFICATION_FAILURES') || '{}');
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+/**
+ * Persists the per-file failure counts, dropping the oldest entries if the JSON nears the 9 KB property limit.
+ */
+function saveClassificationFailures(scriptProps, failures) {
+  const ids = Object.keys(failures || {});
+  if (ids.length === 0) {
+    scriptProps.deleteProperty('CLASSIFICATION_FAILURES');
+    return;
+  }
+  let kept = ids;
+  let serialized = JSON.stringify(failures);
+  while (serialized.length > 8500 && kept.length > 0) {
+    kept = kept.slice(1);
+    const trimmed = {};
+    kept.forEach(id => { trimmed[id] = failures[id]; });
+    serialized = JSON.stringify(trimmed);
+  }
+  scriptProps.setProperty('CLASSIFICATION_FAILURES', serialized);
+}
+
+/**
+ * Opens the Rule 0 historical iterator, resuming from the saved DriveApp continuation token when present.
+ * A stale or invalid token is discarded and the search starts again from the beginning.
+ */
+function openBackfillIterator(scriptProps, historicalQuery) {
+  const token = scriptProps.getProperty('BACKFILL_CONTINUATION_TOKEN');
+  if (token) {
+    try {
+      return DriveApp.continueFileIterator(token);
+    } catch (e) {
+      Logger.log('[BACKFILL] Saved continuation token rejected (' + e.toString() + '); restarting historical scan.');
+      scriptProps.deleteProperty('BACKFILL_CONTINUATION_TOKEN');
+    }
+  }
+  return DriveApp.searchFiles(historicalQuery);
+}
+
+/**
+ * Persists the historical iterator position. Returns true while files remain. Once the corpus is
+ * exhausted the token is cleared (the next scheduled run walks it again from the start, skipping indexed
+ * files zero-token and retrying any that failed classification) and BACKFILL_LAST_COMPLETED is stamped.
+ */
+function saveBackfillCursor(scriptProps, files) {
+  if (files.hasNext()) {
+    scriptProps.setProperty('BACKFILL_CONTINUATION_TOKEN', files.getContinuationToken());
+    return true;
+  }
+  scriptProps.deleteProperty('BACKFILL_CONTINUATION_TOKEN');
+  scriptProps.setProperty('BACKFILL_LAST_COMPLETED', new Date().toISOString());
+  Logger.log('[BACKFILL] Historical corpus walk finished; cursor cleared.');
+  return false;
+}
+
+/**
+ * Replaces any pending continuation trigger with one that fires after delayMs (default 1 minute).
+ */
+function scheduleBackfillContinuation(delayMs) {
+  clearBackfillContinuationTriggers();
+  ScriptApp.newTrigger('continueBackfillScan').timeBased().after(delayMs || 60 * 1000).create();
+  Logger.log('[BACKFILL] Work remains; continuation scheduled in ' + Math.round((delayMs || 60 * 1000) / 1000) + 's.');
+}
+
+function clearBackfillContinuationTriggers() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'continueBackfillScan') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+}
+
+/**
+ * Rule 2 authorship classes used to route a file: SOLE_AUTHOR may auto-index, CO_AUTHORED goes to
+ * Review_Queue, NOT_AUTHOR is rejected.
+ */
+const AUTHORSHIP = { SOLE: 'SOLE_AUTHOR', CO_AUTHORED: 'CO_AUTHORED', NOT_AUTHOR: 'NOT_AUTHOR' };
+const MAX_REVISION_PAGES = 10;
+
+/**
+ * Classifies Wryen's authorship of a Drive file from Drive v3 metadata and revision history.
+ *   Non-owned: modifiedByMeTime, then lastModifyingUser, then Drive.Revisions.list must show a Wryen
+ *     revision (CO_AUTHORED); otherwise NOT_AUTHOR.
+ *   Owned: SOLE_AUTHOR only when no one else is the lastModifyingUser or on any revision; otherwise CO_AUTHORED.
+ * When revision history is unavailable (Advanced Service off, no permission, API error), non-owned files
+ * fall back to NOT_AUTHOR and owned files fall back to the legacy file.getEditors() check.
+ * Returns { status, evidence }.
+ */
+function verifyAuthorship(file, config, isOwned) {
+  const fileId = file.getId();
+  const meta = getDriveAuthorshipMetadata(fileId);
+  const isMe = function(user) { return isCurrentUserAuthor(user, config); };
+
+  if (!isOwned) {
+    if (meta && meta.modifiedByMeTime) {
+      return { status: AUTHORSHIP.CO_AUTHORED, evidence: 'Wryen edit at ' + meta.modifiedByMeTime + ' (modifiedByMeTime)' };
+    }
+    if (meta && meta.lastModifyingUser && isMe(meta.lastModifyingUser)) {
+      return { status: AUTHORSHIP.CO_AUTHORED, evidence: 'Wryen is lastModifyingUser' };
+    }
+    const revisionUsers = listRevisionAuthors(fileId);
+    if (revisionUsers && revisionUsers.some(isMe)) {
+      return { status: AUTHORSHIP.CO_AUTHORED, evidence: 'Wryen revision in Drive revision history' };
+    }
+    return {
+      status: AUTHORSHIP.NOT_AUTHOR,
+      evidence: revisionUsers ? 'no Wryen revisions in ' + revisionUsers.length + ' revision(s)' : 'revision history unavailable'
+    };
+  }
+
+  if (meta && meta.lastModifyingUser && !isMe(meta.lastModifyingUser)) {
+    return { status: AUTHORSHIP.CO_AUTHORED, evidence: 'last modified by another user' };
+  }
+  const revisionUsers = listRevisionAuthors(fileId);
+  if (revisionUsers) {
+    return revisionUsers.some(function(u) { return !isMe(u); })
+      ? { status: AUTHORSHIP.CO_AUTHORED, evidence: 'revision by another user' }
+      : { status: AUTHORSHIP.SOLE, evidence: 'all ' + revisionUsers.length + ' revision(s) by Wryen' };
+  }
+  let editorCount = 0;
+  try {
+    editorCount = file.getEditors().length;
+  } catch (_e) {}
+  return editorCount === 0
+    ? { status: AUTHORSHIP.SOLE, evidence: 'revision history unavailable; no editors' }
+    : { status: AUTHORSHIP.CO_AUTHORED, evidence: 'revision history unavailable; ' + editorCount + ' editor(s)' };
+}
+
+/**
+ * Drive v3 authorship fields for one file, or null when the Advanced Service is unavailable or the call fails.
+ */
+function getDriveAuthorshipMetadata(fileId) {
+  if (typeof Drive === 'undefined' || !Drive.Files) return null;
+  try {
+    return Drive.Files.get(fileId, {
+      supportsAllDrives: true,
+      fields: 'id, modifiedTime, modifiedByMeTime, lastModifyingUser(me, emailAddress, displayName)'
+    });
+  } catch (e) {
+    Logger.log('[AUTHORSHIP] Drive.Files.get unavailable for ' + fileId + ': ' + e.toString());
+    return null;
+  }
+}
+
+/**
+ * lastModifyingUser of every revision (null where Drive omits it), or null when revision history is unavailable.
+ * Reads at most MAX_REVISION_PAGES pages of 200.
+ */
+function listRevisionAuthors(fileId) {
+  if (typeof Drive === 'undefined' || !Drive.Revisions) return null;
+  try {
+    const users = [];
+    let pageToken = null;
+    let pages = 0;
+    do {
+      const opts = {
+        pageSize: 200,
+        fields: 'nextPageToken, revisions(id, modifiedTime, lastModifyingUser(me, emailAddress, displayName))'
+      };
+      if (pageToken) opts.pageToken = pageToken;
+      const res = Drive.Revisions.list(fileId, opts);
+      ((res && res.revisions) || []).forEach(function(rev) { users.push(rev.lastModifyingUser || null); });
+      pageToken = res ? res.nextPageToken : null;
+      pages++;
+    } while (pageToken && pages < MAX_REVISION_PAGES);
+    return users;
+  } catch (e) {
+    Logger.log('[AUTHORSHIP] Drive.Revisions.list unavailable for ' + fileId + ': ' + e.toString());
+    return null;
+  }
+}
+
+/**
+ * True when a Drive user object is Wryen: me flag, primary email, or a configured display name.
+ */
+function isCurrentUserAuthor(user, config) {
+  if (!user) return false;
+  if (user.me === true) return true;
+  const email = String((config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL).toLowerCase();
+  if (user.emailAddress && String(user.emailAddress).toLowerCase() === email) return true;
+  const names = ((config && config.AUTHOR_DISPLAY_NAMES) || DEFAULT_CONFIG.AUTHOR_DISPLAY_NAMES || [])
+    .map(function(n) { return String(n).toLowerCase(); });
+  return !!user.displayName && names.indexOf(String(user.displayName).toLowerCase()) !== -1;
+}
+
+/**
+ * Zero-token check for self-referential style artifacts and calendar auto-replies by title prefix.
+ */
+function isExcludedTitlePrefix(title, prefixes) {
+  const normalized = String(title || '').trim().toLowerCase();
+  if (!normalized || !prefixes || prefixes.length === 0) return false;
+  return prefixes.some(p => {
+    const prefix = String(p || '').trim().toLowerCase();
+    return prefix && normalized.indexOf(prefix) === 0;
+  });
 }
 
 /**
@@ -585,6 +1011,9 @@ function syncApprovedReviewsFromQueue() {
 
         try {
           const approvedFile = DriveApp.getFileById(fileId);
+          const approvedOwner = approvedFile.getOwner() ? approvedFile.getOwner().getEmail() : '';
+          // Never stamp metadata onto a co-authored file someone else owns (canTagFile enforces it).
+          recordFileOwnership(approvedFile.getId(), approvedOwner.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase());
           tagAsHumanAuthored(approvedFile, {
             topic: classification.topic,
             style: classification.style,
@@ -810,17 +1239,20 @@ function normalizeYearOrDateCell(val, fullDate) {
 }
 
 /**
- * Batch row appender.
+ * Batch row appender. Target cells are formatted as plain text ('@') before values are written so
+ * IDs, years ('2025'), and leading '=', '+', '-' never get coerced into numbers, dates, or formulas.
  * Delegates to SparkCore.SheetKit.batchAppendRows.
  */
 function appendRowsInBatch(sheet, rows) {
   if (typeof SparkCore !== "undefined" && SparkCore.batchAppendRows) {
-    return SparkCore.batchAppendRows(sheet, rows);
+    return SparkCore.batchAppendRows(sheet, rows, undefined, { numberFormat: '@' });
   }
   if (!sheet || rows.length === 0) return;
   const lastRow = sheet.getLastRow();
   const numCols = rows[0].length;
-  sheet.getRange(lastRow + 1, 1, rows.length, numCols).setValues(rows);
+  const range = sheet.getRange(lastRow + 1, 1, rows.length, numCols);
+  range.setNumberFormat('@');
+  range.setValues(rows);
 }
 
 /**
@@ -884,6 +1316,26 @@ function isFolderExcluded(file, excludedFolderIds) {
 }
 
 /**
+ * Pre-filter check for folder IDs excluded only for files created on or after a YYYY-MM-DD UTC cutoff.
+ */
+function isFolderExcludedByCutoff(parentId, file, cutoffs) {
+  if (!parentId || !cutoffs || !cutoffs[parentId]) return false;
+  const cutoffStr = String(cutoffs[parentId]).trim();
+  if (!cutoffStr) return false;
+  try {
+    const created = file && typeof file.getDateCreated === 'function' ? file.getDateCreated() : null;
+    if (!created) return false;
+    const createdDate = created instanceof Date ? created : new Date(created);
+    if (isNaN(createdDate.getTime())) return false;
+    const cutoffDate = new Date(cutoffStr + 'T00:00:00Z');
+    if (isNaN(cutoffDate.getTime())) return false;
+    return createdDate.getTime() >= cutoffDate.getTime();
+  } catch (_e) {
+    return false;
+  }
+}
+
+/**
  * Pre-filter check for excluded title keywords.
  * Delegates to SparkCore.DriveUtils.isTitleExcluded.
  */
@@ -897,21 +1349,17 @@ function isTitleExcluded(title, keywords) {
 }
 
 /**
- * Extracts raw prose from Google Docs, Slides, or plain text/markdown files up to character limit
+ * Extracts raw prose from Google Docs (all tabs), Slides (shapes, tables, speaker notes),
+ * or plain text/markdown files up to character limit
  */
 function extractFileText(file, maxLength) {
   try {
     const mime = file.getMimeType();
     let text = '';
     if (mime === MimeType.GOOGLE_DOCS || mime === 'application/vnd.google-apps.document') {
-      text = DocumentApp.openById(file.getId()).getBody().getText();
+      text = extractDocText(DocumentApp.openById(file.getId()));
     } else if (mime === MimeType.GOOGLE_SLIDES || mime === 'application/vnd.google-apps.presentation') {
-      const pres = SlidesApp.openById(file.getId());
-      pres.getSlides().forEach(slide => {
-        slide.getShapes().forEach(shape => {
-          if (shape.getText()) text += shape.getText().asString() + '\n';
-        });
-      });
+      text = extractSlidesText(SlidesApp.openById(file.getId()));
     } else {
       text = file.getBlob().getDataAsString();
     }
@@ -920,6 +1368,64 @@ function extractFileText(file, maxLength) {
     Logger.log('Error extracting text for ' + file.getName() + ': ' + err.toString());
     return '';
   }
+}
+
+/**
+ * Joins the body text of every document tab (child tabs included, depth-first).
+ * Falls back to getBody().getText() when the tabs API is unavailable or every tab is empty.
+ */
+function extractDocText(doc) {
+  if (typeof doc.getTabs === 'function') {
+    const tabBlocks = [];
+    const collectTabs = (tabs) => {
+      (tabs || []).forEach(tab => {
+        const docTab = tab.asDocumentTab();
+        if (docTab) {
+          const txt = docTab.getBody().getText().trim();
+          if (txt) tabBlocks.push(txt);
+        }
+        if (typeof tab.getChildTabs === 'function') collectTabs(tab.getChildTabs());
+      });
+    };
+    collectTabs(doc.getTabs());
+    if (tabBlocks.length > 0) return tabBlocks.join('\n\n');
+  }
+  return doc.getBody().getText();
+}
+
+/**
+ * Extracts per-slide text from shapes and table cells, plus speaker notes as `[Speaker Notes]: ...`.
+ */
+function extractSlidesText(pres) {
+  const blocks = [];
+  pres.getSlides().forEach((slide, idx) => {
+    const slideLines = [];
+    slide.getPageElements().forEach(el => {
+      const type = el.getPageElementType();
+      if (type === SlidesApp.PageElementType.SHAPE) {
+        const txt = el.asShape().getText().asString().trim();
+        if (txt) slideLines.push(txt);
+      } else if (type === SlidesApp.PageElementType.TABLE) {
+        const table = el.asTable();
+        for (let r = 0; r < table.getNumRows(); r++) {
+          const rowCells = [];
+          for (let c = 0; c < table.getNumColumns(); c++) {
+            const cellTxt = table.getCell(r, c).getText().asString().trim();
+            if (cellTxt) rowCells.push(cellTxt);
+          }
+          if (rowCells.length > 0) slideLines.push(rowCells.join(' | '));
+        }
+      }
+    });
+    const notesShape = slide.getNotesPage().getSpeakerNotesShape();
+    const notesTxt = notesShape ? notesShape.getText().asString().trim() : '';
+    if (slideLines.length > 0 || notesTxt) {
+      let block = '[Slide ' + (idx + 1) + ']\n' + slideLines.join('\n');
+      if (notesTxt) block += '\n[Speaker Notes]: ' + notesTxt;
+      blocks.push(block);
+    }
+  });
+  return blocks.join('\n\n');
 }
 
 /**
@@ -1176,48 +1682,57 @@ function logEvalRecord(ss, config, file, classification, actionType) {
 }
 
 /**
- * Error handler creating urgent Google Tasks and logging errors.
- * Delegates to SparkCore.Harness.createTaskAlert.
+ * Error handler creating or updating urgent Google Tasks and logging errors.
+ * Delegates to SparkCore.upsertAlertTask to deduplicate open alert tasks by provenance marker.
  */
 function handleScriptError(ss, config, contextMessage, error) {
   Logger.log('CRITICAL: ' + contextMessage + ' | ' + error.toString());
   try {
+    const alertCategory = contextMessage.includes('Quota')
+      ? 'QUOTA_EXHAUSTED'
+      : contextMessage.split(':')[0].trim().replace(/\s+/g, '_');
+    const alertTitle = 'URGENT System Alert: ' + contextMessage;
+    const alertBody = 'System error occurred during Writing Style Index pipeline execution:\n\n' + error.toString();
+    const alertOptions = {
+      dueIsoString: new Date().toISOString(),
+      fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
+    };
+
     const scriptProps = PropertiesService.getScriptProperties();
     const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-    const alertCategory = contextMessage.includes('Quota') ? 'QUOTA_EXHAUSTED' : contextMessage.split(':')[0].trim().replace(/\s+/g, '_');
     const alertMarker = '[Spark-Alert: ' + alertCategory + ']';
     const alertKey = 'LAST_ALERT_' + alertCategory;
-    const lastAlertDate = scriptProps.getProperty(alertKey);
+    const alertedToday = scriptProps.getProperty(alertKey) === today;
 
-    if (lastAlertDate === today) {
+    if (typeof SparkCore !== "undefined" && SparkCore.upsertAlertTask) {
+      if (alertedToday) {
+        // Daily guard: refresh an open alert task in place, but never create a new task or send
+        // the fallback email again today (a Tasks outage would otherwise email once per failure).
+        SparkCore.upsertAlertTask(alertCategory, alertTitle, alertBody, Object.assign({}, alertOptions, { updateOnly: true }));
+        Logger.log('Suppressed new alert Google Task / email for today (' + alertCategory + '): ' + contextMessage);
+        return;
+      }
+      SparkCore.upsertAlertTask(alertCategory, alertTitle, alertBody, alertOptions);
+      scriptProps.setProperty(alertKey, today);
+      return;
+    }
+
+    if (alertedToday) {
       Logger.log('Suppressed duplicate alert Google Task for today (' + alertCategory + '): ' + contextMessage);
       return;
     }
 
-    try {
-      const openTasks = Tasks.Tasks.list('@default', { showCompleted: false });
-      const items = (openTasks && openTasks.items) ? openTasks.items : [];
-      if (items.some(t => String(t.notes || '').includes(alertMarker))) {
-        Logger.log('Suppressed duplicate open alert Google Task (' + alertCategory + '): ' + contextMessage);
-        return;
-      }
-    } catch (_listErr) {}
-
-    const alertNotes = alertMarker + '\nSystem error occurred during Writing Style Index pipeline execution:\n\n' + error.toString();
-
+    const alertNotes = alertMarker + '\n' + alertBody;
     if (typeof SparkCore !== "undefined" && SparkCore.createTaskAlert) {
-      SparkCore.createTaskAlert('URGENT System Alert: ' + contextMessage, alertNotes, {
-        dueIsoString: new Date().toISOString(),
-        fallbackEmail: (config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL
-      });
+      SparkCore.createTaskAlert(alertTitle, alertNotes, alertOptions);
       scriptProps.setProperty(alertKey, today);
       return;
     }
 
     const task = Tasks.newTask();
-    task.title = 'URGENT System Alert: ' + contextMessage;
+    task.title = alertTitle;
     task.notes = alertNotes;
-    task.due = new Date().toISOString();
+    task.due = alertOptions.dueIsoString;
     Tasks.Tasks.insert(task, '@default');
     scriptProps.setProperty(alertKey, today);
   } catch (e) {
@@ -1255,7 +1770,52 @@ function testDryRun() {
   } catch (e) {
     Logger.log('[FAIL] Dry run error: ' + e.toString());
   }
+  probeReadOnlyServiceAccess(DEFAULT_CONFIG.SPREADSHEET_ID);
   Logger.log('--- DRY RUN COMPLETE ---');
+}
+
+/**
+ * Read-only probes for the services the corpus phases depend on: Drive v3 Advanced Service
+ * (Revisions, Comments) and the Gmail v1 Advanced Service (read-only scope). Each probe reads at
+ * most one item and never writes.
+ * A failing probe logs [FAIL] and does not stop the others. Returns { service: boolean }.
+ */
+function probeReadOnlyServiceAccess(fileId) {
+  const results = {};
+  const probe = function(service, fn) {
+    try {
+      const detail = fn();
+      results[service] = true;
+      Logger.log('[PASS] ' + service + ' read-only access verified' + (detail ? ' (' + detail + ').' : '.'));
+    } catch (e) {
+      results[service] = false;
+      Logger.log('[FAIL] ' + service + ' read-only access failed: ' + e.toString());
+    }
+  };
+  const requireDrive = function(resource) {
+    if (typeof Drive === 'undefined' || !Drive[resource]) {
+      throw new Error('Drive Advanced Service (v3) is not enabled; add it under Services (+) as "Drive".');
+    }
+  };
+
+  probe('Drive.Revisions.list', function() {
+    requireDrive('Revisions');
+    const res = Drive.Revisions.list(fileId, { pageSize: 1, fields: 'revisions(id, modifiedTime)' });
+    return ((res && res.revisions) || []).length + ' revision(s) returned';
+  });
+  probe('Drive.Comments.list', function() {
+    requireDrive('Comments');
+    const res = Drive.Comments.list(fileId, { pageSize: 1, includeDeleted: false, fields: 'comments(id)' });
+    return ((res && res.comments) || []).length + ' comment(s) returned';
+  });
+  probe('Gmail.Users.Messages.list', function() {
+    if (typeof Gmail === 'undefined' || !Gmail.Users || !Gmail.Users.Messages) {
+      throw new Error('Gmail Advanced Service (v1) is not enabled; add it under Services (+) as "Gmail".');
+    }
+    const res = Gmail.Users.Messages.list('me', { q: 'in:sent', maxResults: 1, fields: 'messages(id)' });
+    return ((res && res.messages) || []).length + ' sent message(s) returned';
+  });
+  return results;
 }
 
 /**
@@ -1379,10 +1939,29 @@ function callGeminiAPI(payload, apiKey, modelOrLadder, options) {
 }
 
 /**
+ * Ownership of each file seen in this execution, recorded where its owner is read. Every description tag write
+ * (tagAsAiGenerated, tagAsHumanAuthored) checks canTagFile, so no tagging path, including one added later, can
+ * stamp a file Wryen does not own or whose owner this run never checked.
+ */
+const FILE_OWNERSHIP = new Map();
+
+function recordFileOwnership(fileId, isOwned) {
+  FILE_OWNERSHIP.set(fileId, !!isOwned);
+}
+
+function canTagFile(fileId) {
+  if (FILE_OWNERSHIP.get(fileId) === true) return true;
+  Logger.log('[SKIP_TAG] Not tagging ' + fileId + ': ' +
+    (FILE_OWNERSHIP.has(fileId) ? 'not owned by the primary user' : 'owner not checked in this run'));
+  return false;
+}
+
+/**
  * Stamps a Drive file as AI-generated in its Schema v1 JSONL description (preserving existing metadata).
- * Delegates to SparkCore.tagAsAiGenerated if available.
+ * Delegates to SparkCore.tagAsAiGenerated if available. Files Wryen does not own are never tagged (canTagFile).
  */
 function tagAsAiGenerated(fileId, generatorName, extraTags) {
+  if (!canTagFile(fileId)) return null;
   if (typeof SparkCore !== "undefined" && SparkCore.tagAsAiGenerated) {
     return SparkCore.tagAsAiGenerated(fileId, generatorName, extraTags);
   }
@@ -1412,6 +1991,7 @@ function tagAsAiGenerated(fileId, generatorName, extraTags) {
  * Delegates to SparkCore.updateFileMetadata if available.
  */
 function tagAsHumanAuthored(file, classification) {
+  if (!canTagFile(file.getId())) return null;
   const extraTags = [classification && classification.topic, classification && classification.style].filter(Boolean);
   const updates = {
     schema_v: 1,

@@ -195,10 +195,13 @@ var SheetKit = (function() {
    * @param {Sheet} sheet - SpreadsheetApp Sheet object
    * @param {Array<Array<*>>} rows - 2D array of rows
    * @param {number} chunkSize - Max rows per append call (default: 50)
+   * @param {Object} [options] - { numberFormat }: when set (e.g. '@' for plain text), each target range is
+   *   formatted before setValues so IDs, years, and leading '=', '+', '-' are not coerced by Sheets
    */
-  function batchAppendRows(sheet, rows, chunkSize) {
+  function batchAppendRows(sheet, rows, chunkSize, options) {
     if (!sheet || !Array.isArray(rows) || rows.length === 0) return 0;
     chunkSize = chunkSize || 50;
+    const numberFormat = options && typeof options.numberFormat === "string" ? options.numberFormat : null;
 
     const totalNewRows = rows.length;
     let currentRow = sheet.getLastRow() + 1;
@@ -229,7 +232,11 @@ var SheetKit = (function() {
       const sanitizedChunk = chunk.map(function(row) {
         return row.map(sanitizeCellValue);
       });
-      sheet.getRange(currentRow, 1, sanitizedChunk.length, numCols).setValues(sanitizedChunk);
+      const targetRange = sheet.getRange(currentRow, 1, sanitizedChunk.length, numCols);
+      if (numberFormat && typeof targetRange.setNumberFormat === "function") {
+        targetRange.setNumberFormat(numberFormat);
+      }
+      targetRange.setValues(sanitizedChunk);
       currentRow += sanitizedChunk.length;
       appendedCount += sanitizedChunk.length;
     }
@@ -367,6 +374,199 @@ var SheetKit = (function() {
     return backfilledCount;
   }
 
+  /**
+   * Appends rows to a Google Sheet tab with transient-error retry and PropertiesService spool backfill.
+   * On subsequent runs, any previously spooled rows are automatically flushed first without duplicating
+   * rows already present in the sheet.
+   *
+   * @param {string|Spreadsheet} spreadsheetId - Spreadsheet ID or Spreadsheet object
+   * @param {string} tabName - Target sheet tab name
+   * @param {Array<Array<*>>} rows - 2D array of rows to append
+   * @param {Object} [options] - { maxRetries, backoffMs, chunkSize, spoolKeyPrefix, maxSpoolChars }
+   * @returns {Object} { ok, written, flushedFromSpool, spooled, attempts, error? }
+   */
+  function appendRowsWithRetry(spreadsheetId, tabName, rows, options) {
+    options = options || {};
+    const maxRetries = typeof options.maxRetries === "number" && options.maxRetries >= 1 ? options.maxRetries : 3;
+    const backoffMs = typeof options.backoffMs === "number" && options.backoffMs >= 0 ? options.backoffMs : 500;
+    const chunkSize = typeof options.chunkSize === "number" && options.chunkSize >= 1 ? options.chunkSize : 50;
+    const spoolKeyPrefix = typeof options.spoolKeyPrefix === "string" ? options.spoolKeyPrefix : "SPARK_SPOOL_";
+    const maxSpoolChars = typeof options.maxSpoolChars === "number" ? options.maxSpoolChars : 8500;
+
+    const ssIdStr = typeof spreadsheetId === "string"
+      ? spreadsheetId
+      : (spreadsheetId && typeof spreadsheetId.getId === "function" ? spreadsheetId.getId() : "unknown");
+    const safeTab = String(tabName || "default").replace(/[^A-Za-z0-9_-]/g, "_");
+    const spoolKey = spoolKeyPrefix + ssIdStr + "_" + safeTab;
+
+    let scriptProps = null;
+    try {
+      if (typeof PropertiesService !== "undefined" && typeof PropertiesService.getScriptProperties === "function") {
+        scriptProps = PropertiesService.getScriptProperties();
+      }
+    } catch (_e) {}
+
+    let spooledRows = [];
+    if (scriptProps) {
+      try {
+        const rawSpool = scriptProps.getProperty(spoolKey);
+        if (rawSpool) {
+          const parsed = JSON.parse(rawSpool);
+          if (Array.isArray(parsed)) {
+            spooledRows = parsed.filter(Array.isArray);
+          }
+        }
+      } catch (_parseErr) {
+        spooledRows = [];
+      }
+    }
+
+    const incomingRows = Array.isArray(rows) ? rows.filter(Array.isArray) : [];
+    const seenKeys = new Set();
+    const combinedRows = [];
+    // Normalizes a cell the same way whether it comes from a caller's row, the spool (JSON), or
+    // sheet.getValues(): getValues() returns Date objects for timestamps and drops the leading
+    // apostrophe that sanitizeCellValue() adds, so both sides are reduced to the same form.
+    const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
+    const normalizeCellForCompare = function(v) {
+      if (v === null || v === undefined) return "";
+      if (Object.prototype.toString.call(v) === "[object Date]") {
+        return isNaN(v.getTime()) ? String(v) : v.toISOString();
+      }
+      if (typeof v === "string") {
+        const s = v.charAt(0) === "'" ? v.slice(1) : v;
+        if (ISO_TIMESTAMP_RE.test(s)) {
+          const parsed = new Date(s);
+          if (!isNaN(parsed.getTime())) return parsed.toISOString();
+        }
+        return s;
+      }
+      return String(v);
+    };
+    const rowSignature = function(r) {
+      return JSON.stringify(r.map(normalizeCellForCompare));
+    };
+
+    spooledRows.concat(incomingRows).forEach(function(r) {
+      const sig = rowSignature(r);
+      if (!seenKeys.has(sig)) {
+        seenKeys.add(sig);
+        combinedRows.push(r);
+      }
+    });
+
+    if (combinedRows.length === 0) {
+      return { ok: true, written: 0, flushedFromSpool: 0, spooled: 0, attempts: 0 };
+    }
+
+    let lastError = null;
+    // Rows chosen for this call (after tail dedupe) and how many of them already landed.
+    // A retry resumes after the last chunk that was written instead of re-appending it.
+    let pendingRows = null;
+    let writtenSoFar = 0;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const ss = typeof spreadsheetId === "string"
+          ? SpreadsheetApp.openById(spreadsheetId)
+          : spreadsheetId;
+        if (!ss || typeof ss.getSheetByName !== "function") {
+          throw new Error("Unable to resolve Spreadsheet for ID: " + ssIdStr);
+        }
+        const sheet = ss.getSheetByName(tabName);
+        if (!sheet) {
+          throw new Error('Sheet tab "' + tabName + '" not found in spreadsheet ' + ssIdStr);
+        }
+
+        let rowsToWrite = pendingRows || combinedRows;
+        if (pendingRows === null && spooledRows.length > 0 && typeof sheet.getLastRow === "function" && typeof sheet.getRange === "function") {
+          const lastRow = sheet.getLastRow();
+          const numCols = combinedRows[0] ? combinedRows[0].length : 0;
+          const maxCols = typeof sheet.getMaxColumns === "function" ? sheet.getMaxColumns() : numCols;
+          if (lastRow > 0 && numCols > 0 && maxCols >= numCols) {
+            try {
+              const tailCount = Math.min(lastRow, 100);
+              const tailStart = lastRow - tailCount + 1;
+              const range = sheet.getRange(tailStart, 1, tailCount, numCols);
+              if (range && typeof range.getValues === "function") {
+                const existingTail = range.getValues();
+                const existingSigs = new Set();
+                for (let e = 0; e < existingTail.length; e++) {
+                  existingSigs.add(rowSignature(existingTail[e]));
+                }
+                rowsToWrite = combinedRows.filter(function(r) {
+                  return !existingSigs.has(rowSignature(r));
+                });
+              }
+            } catch (_tailErr) {
+              // Proceed with combinedRows if tail inspection is unavailable
+            }
+          }
+        }
+
+        pendingRows = rowsToWrite;
+        while (writtenSoFar < pendingRows.length) {
+          const chunk = pendingRows.slice(writtenSoFar, writtenSoFar + chunkSize);
+          writtenSoFar += batchAppendRows(sheet, chunk, chunkSize);
+        }
+        const written = writtenSoFar;
+
+        if (scriptProps && spooledRows.length > 0 && typeof scriptProps.deleteProperty === "function") {
+          scriptProps.deleteProperty(spoolKey);
+        }
+
+        if (spooledRows.length > 0 && typeof Logger !== "undefined") {
+          Logger.log('[SPOOL_FLUSH] Flushed ' + spooledRows.length + ' spooled row(s) into "' + tabName + '" (' + written + ' new row(s) written).');
+        }
+
+        return {
+          ok: true,
+          written: written,
+          flushedFromSpool: spooledRows.length,
+          spooled: 0,
+          attempts: attempt
+        };
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxRetries && backoffMs > 0 && typeof Utilities !== "undefined" && typeof Utilities.sleep === "function") {
+          Utilities.sleep(backoffMs * Math.pow(2, attempt - 1));
+        }
+      }
+    }
+
+    // All retries failed: spool only the rows that have not landed yet into PropertiesService
+    let persistedRows = (pendingRows || combinedRows).slice(writtenSoFar);
+    let spooledCount = 0;
+    if (scriptProps && typeof scriptProps.setProperty === "function") {
+      try {
+        let serialized = JSON.stringify(persistedRows);
+        while (serialized.length > maxSpoolChars && persistedRows.length > 1) {
+          persistedRows.shift();
+          serialized = JSON.stringify(persistedRows);
+        }
+        scriptProps.setProperty(spoolKey, serialized);
+        spooledCount = persistedRows.length;
+      } catch (spoolErr) {
+        spooledCount = 0;
+        if (typeof Logger !== "undefined") {
+          Logger.log("[ERROR] Failed to spool pending rows to PropertiesService: " + spoolErr.toString());
+        }
+      }
+    }
+
+    if (typeof Logger !== "undefined") {
+      Logger.log('[WARN] appendRowsWithRetry failed after ' + maxRetries + ' attempts for "' + tabName + '"; wrote ' + writtenSoFar + ' row(s), spooled ' + spooledCount + ' row(s). Error: ' + String(lastError));
+    }
+
+    return {
+      ok: false,
+      written: writtenSoFar,
+      flushedFromSpool: 0,
+      spooled: spooledCount,
+      attempts: maxRetries,
+      error: lastError ? (lastError.message || String(lastError)) : "Unknown Sheets error"
+    };
+  }
+
   return {
     sanitizeCellValue: sanitizeCellValue,
     normalizeYearOrDateCell: normalizeYearOrDateCell,
@@ -376,6 +576,7 @@ var SheetKit = (function() {
     getIndexedFileIds: getIndexedFileIds,
     applyApprovedTaxonomyMerges: applyApprovedTaxonomyMerges,
     batchAppendRows: batchAppendRows,
+    appendRowsWithRetry: appendRowsWithRetry,
     deduplicateRowsByColumn: deduplicateRowsByColumn,
     normalizeDateColumn: normalizeDateColumn,
     backfillEmptyCells: backfillEmptyCells
