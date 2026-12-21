@@ -163,9 +163,14 @@ interface FakeFileSpec {
   editors?: number;
 }
 
-function iterator<T>(items: T[]) {
-  let i = 0;
-  return { hasNext: () => i < items.length, next: () => items[i++]! };
+/** DriveApp-style FileIterator; continuation tokens encode the position so a later "execution" can resume. */
+function iterator<T>(items: T[], start = 0, tag = "ITER") {
+  let i = start;
+  return {
+    hasNext: () => i < items.length,
+    next: () => items[i++]!,
+    getContinuationToken: () => `${tag}:${i}`,
+  };
 }
 
 function makeFile(spec: FakeFileSpec) {
@@ -228,11 +233,15 @@ function geminiFake(byTitle: Record<string, any>, calls: string[] = []) {
   };
 }
 
+type TriggerEntry = { handler: string; afterMs?: number; deleted?: boolean };
+
 interface LoadOptions {
   ss?: FakeSpreadsheet;
   files?: ReturnType<typeof makeFile>[];
   historicalFiles?: ReturnType<typeof makeFile>[];
   props?: Record<string, string>;
+  triggers?: TriggerEntry[];
+  withCore?: boolean;
   mocks?: Record<string, any>;
 }
 
@@ -245,7 +254,7 @@ function loadWritingStyle(opts: LoadOptions = {}) {
     ...(opts.props || {}),
   };
   const cache: Record<string, string> = {};
-  const triggers: { handler: string; afterMs?: number; deleted?: boolean }[] = [];
+  const triggers: TriggerEntry[] = opts.triggers || [];
   const files = opts.files || [];
   const historical = opts.historicalFiles || [];
   const searchQueries: string[] = [];
@@ -303,7 +312,12 @@ function loadWritingStyle(opts: LoadOptions = {}) {
     DriveApp: {
       searchFiles: (q: string) => {
         searchQueries.push(q);
-        return iterator(q.includes("modifiedDate >") ? files : historical);
+        return q.includes("modifiedDate >") ? iterator(files, 0, "DELTA") : iterator(historical, 0, "HIST");
+      },
+      continueFileIterator: (token: string) => {
+        const m = /^HIST:(\d+)$/.exec(token);
+        if (!m) throw new Error("Invalid argument: token");
+        return iterator(historical, Number(m[1]), "HIST");
       },
       getRootFolder: () => ({ getId: () => "ROOT_FOLDER_ID_000000000000" }),
       getFileById: (id: string) => files.concat(historical).find((f) => f.getId() === id),
@@ -363,7 +377,7 @@ function loadWritingStyle(opts: LoadOptions = {}) {
     ...(opts.mocks || {}),
   };
   vm.createContext(context);
-  for (const src of coreSources) vm.runInContext(src, context);
+  if (opts.withCore !== false) for (const src of coreSources) vm.runInContext(src, context);
   vm.runInContext(codeSource, context);
   return { context, logs, props, triggers, searchQueries };
 }
@@ -729,5 +743,546 @@ describe("Writing Style Index — manifest & read-only service probes", () => {
     expect(logs.some((l) => l.startsWith("[FAIL] Dry run error"))).toBe(true);
     expect(reads).toEqual(["rev", "com", "gmail"]);
     expect(logs[logs.length - 1]).toBe("--- DRY RUN COMPLETE ---");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #9 Phase 1: multi-tab Docs, Slides tables/notes, plain-text writes, exclusions, continuation
+// ---------------------------------------------------------------------------
+
+function textOf(s: string) {
+  return { asString: () => s };
+}
+
+function docTab(body: string, children: any[] = []) {
+  return {
+    asDocumentTab: () => ({ getBody: () => ({ getText: () => body }) }),
+    getChildTabs: () => children,
+  };
+}
+
+const PageElementType = { SHAPE: "SHAPE", TABLE: "TABLE", IMAGE: "IMAGE" };
+
+function shapeEl(s: string) {
+  return { getPageElementType: () => "SHAPE", asShape: () => ({ getText: () => textOf(s) }) };
+}
+
+function tableEl(cells: string[][]) {
+  return {
+    getPageElementType: () => "TABLE",
+    asTable: () => ({
+      getNumRows: () => cells.length,
+      getNumColumns: () => cells[0]?.length ?? 0,
+      getCell: (r: number, c: number) => ({ getText: () => textOf(cells[r]![c]!) }),
+    }),
+  };
+}
+
+function slide(elements: any[], notes: string | null) {
+  return {
+    getPageElements: () => elements,
+    getNotesPage: () => ({ getSpeakerNotesShape: () => (notes === null ? null : { getText: () => textOf(notes) }) }),
+  };
+}
+
+describe("Writing Style Index — Phase 1 extraction", () => {
+  test("extractFileText walks every Docs tab depth-first and skips empty tabs", () => {
+    const doc = {
+      getTabs: () => [
+        docTab("Tab one prose.", [docTab("Child tab prose."), docTab("   ")]),
+        docTab("Tab two prose."),
+      ],
+      getBody: () => ({ getText: () => "FIRST TAB ONLY (legacy getBody)" }),
+    };
+    const { context } = loadWritingStyle({ mocks: { DocumentApp: { openById: () => doc } } });
+    const file = makeFile({ id: "DOC_TABS_0000000000000000000000000", name: "Tabbed", mime: "application/vnd.google-apps.document" });
+    expect(context.extractFileText(file, 8000)).toBe("Tab one prose.\n\nChild tab prose.\n\nTab two prose.");
+  });
+
+  test("extractFileText falls back to getBody().getText() without the tabs API or when all tabs are empty", () => {
+    const legacy = { getBody: () => ({ getText: () => "Legacy body text." }) };
+    const emptyTabs = { getTabs: () => [docTab("")], getBody: () => ({ getText: () => "Body fallback." }) };
+    const docs: Record<string, any> = { LEGACY: legacy, EMPTY: emptyTabs };
+    const { context } = loadWritingStyle({ mocks: { DocumentApp: { openById: (id: string) => docs[id] } } });
+    const mime = "application/vnd.google-apps.document";
+    expect(context.extractFileText(makeFile({ id: "LEGACY", name: "a", mime }), 8000)).toBe("Legacy body text.");
+    expect(context.extractFileText(makeFile({ id: "EMPTY", name: "b", mime }), 8000)).toBe("Body fallback.");
+  });
+
+  test("extractFileText reads Slides shapes, table rows, and speaker notes", () => {
+    const pres = {
+      getSlides: () => [
+        slide([shapeEl("Roadmap"), tableEl([["Goal", "Owner"], ["Ship", ""]]), { getPageElementType: () => "IMAGE" }], "Say why it matters."),
+        slide([], ""), // empty slide is dropped
+        slide([], "Notes only slide."),
+      ],
+    };
+    const { context } = loadWritingStyle({
+      mocks: { SlidesApp: { openById: () => pres, PageElementType } },
+    });
+    const file = makeFile({ id: "SLIDES_000000000000000000000000000", name: "Deck", mime: "application/vnd.google-apps.presentation" });
+    expect(context.extractFileText(file, 8000)).toBe(
+      "[Slide 1]\nRoadmap\nGoal | Owner\nShip\n[Speaker Notes]: Say why it matters.\n\n[Slide 3]\n\n[Speaker Notes]: Notes only slide."
+    );
+  });
+
+  test("extractFileText still truncates to maxLength and returns '' on extraction errors", () => {
+    const { context, logs } = loadWritingStyle({
+      mocks: {
+        DocumentApp: {
+          openById: (id: string) => {
+            if (id === "BROKEN") throw new Error("Document is missing");
+            return { getTabs: () => [docTab("x".repeat(50))], getBody: () => ({ getText: () => "" }) };
+          },
+        },
+      },
+    });
+    const mime = "application/vnd.google-apps.document";
+    expect(context.extractFileText(makeFile({ id: "LONG", name: "a", mime }), 10)).toBe("x".repeat(10));
+    expect(context.extractFileText(makeFile({ id: "BROKEN", name: "b", mime }), 10)).toBe("");
+    expect(logs.some((l) => l.includes("Error extracting text for b"))).toBe(true);
+  });
+});
+
+describe("Writing Style Index — Phase 1 plain-text writes", () => {
+  test("appendRowsInBatch formats the target range as '@' before setValues (SparkCore path)", () => {
+    const { context } = loadWritingStyle();
+    const sheet = new FakeSheet("Review_Queue", [["header"]]);
+    context.appendRowsInBatch(sheet, [["2025", "=SUM(A1)", "1ABCDEF"], ["2026", "-dash", "x"]]);
+    expect(sheet.ops.map((o) => o.kind)).toEqual(["setNumberFormat", "setValues"]);
+    const [fmt, vals] = sheet.ops;
+    expect(fmt!.fmt).toBe("@");
+    expect([fmt!.row, fmt!.col, fmt!.numRows, fmt!.numCols]).toEqual([vals!.row, vals!.col, vals!.numRows, vals!.numCols]);
+    expect(sheet.rows[1]![0]).toBe("2025");
+  });
+
+  test("appendRowsInBatch applies '@' in the no-SparkCore fallback too", () => {
+    const { context } = loadWritingStyle({ withCore: false });
+    const sheet = new FakeSheet("Rejected Files", [["header"]]);
+    context.appendRowsInBatch(sheet, [["a", "b"]]);
+    expect(sheet.ops.map((o) => `${o.kind}:${o.row}:${o.fmt ?? ""}`)).toEqual(["setNumberFormat:2:@", "setValues:2:"]);
+  });
+
+  test("SheetKit.batchAppendRows formats each chunk when asked and is unchanged by default", () => {
+    const { context } = loadWritingStyle();
+    const formatted = new FakeSheet("t");
+    context.SheetKit.batchAppendRows(formatted, [["a"], ["b"], ["c"]], 2, { numberFormat: "@" });
+    expect(formatted.ops.map((o) => `${o.kind}:${o.row}x${o.numRows}`)).toEqual([
+      "setNumberFormat:1x2", "setValues:1x2", "setNumberFormat:3x1", "setValues:3x1",
+    ]);
+    const plain = new FakeSheet("t");
+    context.SheetKit.batchAppendRows(plain, [["a"]]);
+    expect(plain.ops.map((o) => o.kind)).toEqual(["setValues"]);
+  });
+
+  test("scan writes every tab through the plain-text path", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const ss = seededSpreadsheet(readContract(boot.context));
+    const { context } = loadWritingStyle({
+      ss,
+      files: [
+        makeFile({ id: "AUTO_INDEX_00000000000000000000000", name: "Campaign Essay", text: words(200) }),
+        makeFile({ id: "SHORT_000000000000000000000000000", name: "Short Note", text: words(5) }),
+        makeFile({ id: "QUEUED_EDITORS_000000000000000000", name: "Shared Essay", editors: 1, text: words(200) }),
+      ],
+      mocks: { UrlFetchApp: geminiFake({}) },
+    });
+    context.scanAndIndexWritingSamples();
+    for (const tab of ["Master Index", "Review_Queue", "Rejected Files"]) {
+      const kinds = ss.sheet(tab).ops.filter((o) => o.kind !== "setValue").map((o) => o.kind);
+      expect(kinds).toEqual(["setNumberFormat", "setValues"]);
+    }
+  });
+});
+
+describe("Writing Style Index — Phase 1 exclusions", () => {
+  test("isExcludedTitlePrefix matches style-guide, corpus-sample, and calendar auto-reply prefixes only", () => {
+    const { context } = loadWritingStyle();
+    const prefixes = vm.runInContext("DEFAULT_CONFIG.EXCLUDED_TITLE_PREFIXES", context);
+    const excluded = [
+      "Writing Style Guide - Voice Card (2025) V3",
+      "2017–2026 Workspace Corpus Sample",
+      "2017-2026 Workspace Corpus Sample (copy)",
+      "Accepted: Sprint Review @ Tue Mar 4",
+      "Declined: 1:1",
+      "Tentative: Offsite planning",
+      "  accepted: lowercase variant",
+    ];
+    const kept = ["MCT 2025 Product Roadmap", "Notes - Accepted: proposals", "Voice and tone notes", ""];
+    for (const t of excluded) expect(context.isExcludedTitlePrefix(t, prefixes)).toBe(true);
+    for (const t of kept) expect(context.isExcludedTitlePrefix(t, prefixes)).toBe(false);
+  });
+
+  test("scan rejects excluded titles zero-token with a contract-width row", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const calls: string[] = [];
+    const { context } = loadWritingStyle({
+      ss,
+      files: [
+        makeFile({ id: "VOICE_CARD_0000000000000000000000", name: "Writing Style Guide - Voice Card (2025)", text: words(400) }),
+        makeFile({ id: "CORPUS_SAMPLE_000000000000000000000", name: "2017–2026 Workspace Corpus Sample", text: words(400) }),
+        makeFile({ id: "CAL_REPLY_00000000000000000000000", name: "Accepted: Planning @ Mon", text: words(400) }),
+      ],
+      mocks: { UrlFetchApp: geminiFake({}, calls) },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(calls).toEqual([]);
+    const rejected = dataRows(ss, "Rejected Files", 1);
+    expect(rejected.map((r) => r[0])).toEqual([
+      "Writing Style Guide - Voice Card (2025)", "2017–2026 Workspace Corpus Sample", "Accepted: Planning @ Mon",
+    ]);
+    for (const r of rejected) {
+      expect(r.length).toBe(contract.REJECTED_LOG!.length);
+      expect(r[col(contract, "REJECTED_LOG", "Detailed Rejection Reason") - 1]).toContain("title prefix");
+    }
+  });
+});
+
+describe("Writing Style Index — Phase 1 backfill cursor & continuation", () => {
+  function essays(prefix: string, n: number) {
+    return Array.from({ length: n }, (_, i) =>
+      makeFile({ id: `${prefix}_${String(i).padStart(28, "0")}`, name: `${prefix} Essay ${i}`, text: words(200) })
+    );
+  }
+
+  function setup() {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    return { ss: seededSpreadsheet(readContract(boot.context)), props: {} as Record<string, string>, triggers: [] as TriggerEntry[] };
+  }
+
+  const live = (t: TriggerEntry[]) => t.filter((x) => !x.deleted);
+
+  // A 200 answer with no candidate text is a failure specific to this file's content.
+  const NO_CANDIDATE = { status: 200, body: JSON.stringify({ candidates: [{ finishReason: "OTHER" }] }) };
+
+  test("historical backfill saves a cursor, schedules a 1-minute continuation, and resumes from it", () => {
+    const { ss, triggers } = setup();
+    const historical = essays("HIST", 12);
+    const run1 = loadWritingStyle({ ss, historicalFiles: historical, triggers, mocks: { UrlFetchApp: geminiFake({}) } });
+    run1.context.scanAndIndexWritingSamples();
+
+    expect(dataRows(ss, "Master Index", 2).length).toBe(10); // BATCH_SIZE
+    expect(run1.props.BACKFILL_CONTINUATION_TOKEN).toBe("HIST:10");
+    expect(run1.props.BACKFILL_LAST_COMPLETED).toBeUndefined();
+    expect(live(triggers)).toEqual([{ handler: "continueBackfillScan", afterMs: 60 * 1000 }]);
+    expect(run1.props.LAST_RUN_TIMESTAMP).toBeDefined();
+
+    // Next execution (the continuation trigger) resumes from the saved token instead of re-searching.
+    const run2 = loadWritingStyle({
+      ss, historicalFiles: historical, triggers, props: { ...run1.props }, mocks: { UrlFetchApp: geminiFake({}) },
+    });
+    run2.context.continueBackfillScan();
+    expect(run2.searchQueries.every((q) => q.includes("modifiedDate >"))).toBe(true);
+    expect(dataRows(ss, "Master Index", 2).length).toBe(12);
+    expect(run2.props.BACKFILL_CONTINUATION_TOKEN).toBeUndefined();
+    expect(run2.props.BACKFILL_LAST_COMPLETED).toBeDefined();
+    expect(live(triggers)).toEqual([]);
+
+    // After a full walk, the next daily run starts a fresh walk; already-indexed files cost no Gemini calls.
+    const calls: string[] = [];
+    const run3 = loadWritingStyle({ ss, historicalFiles: historical, triggers, props: { ...run2.props }, mocks: { UrlFetchApp: geminiFake({}, calls) } });
+    run3.context.scanAndIndexWritingSamples();
+    expect(run3.searchQueries.length).toBe(2);
+    expect(calls).toEqual([]);
+    expect(dataRows(ss, "Master Index", 2).length).toBe(12);
+    expect(live(triggers)).toEqual([]);
+  });
+
+  test("a daily-quota 429 halts the chain without advancing the backfill cursor", () => {
+    const { ss, triggers } = setup();
+    triggers.push({ handler: "continueBackfillScan", afterMs: 60000 });
+    triggers.push({ handler: "scanAndIndexWritingSamples" }); // the daily trigger must survive
+    const historical = essays("HIST", 5);
+    const quota = { status: 429, body: JSON.stringify({ error: { code: 429, message: "Quota exceeded for quota metric 'GenerateContent requests per day'" } }) };
+    const { context, props, logs } = loadWritingStyle({
+      ss,
+      historicalFiles: historical,
+      triggers,
+      props: { BACKFILL_CONTINUATION_TOKEN: "HIST:1", LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" },
+      mocks: { UrlFetchApp: geminiFake({ "HIST Essay 2": quota }) },
+    });
+    context.scanAndIndexWritingSamples();
+
+    expect(dataRows(ss, "Master Index", 2).map((r) => r[0])).toEqual(["HIST Essay 1"]); // written before the halt
+    expect(props.BACKFILL_CONTINUATION_TOKEN).toBe("HIST:1"); // not advanced past the unprocessed file
+    expect(live(triggers).map((t) => t.handler)).toEqual(["scanAndIndexWritingSamples"]);
+    expect(logs.some((l) => l.startsWith("[HALT] Gemini quota exhausted"))).toBe(true);
+  });
+
+  test("a time-budget give-up inside callGeminiAPI is treated as budget expiry, not a quota halt", () => {
+    const { ss, triggers } = setup();
+    let clock = Date.parse("2026-12-17T12:00:00Z");
+    class ClockDate extends Date {
+      constructor(...args: any[]) {
+        super(...((args.length ? args : [clock]) as [any]));
+      }
+      static override now() {
+        return clock;
+      }
+    }
+    const fetch = (url: string) => {
+      clock += 300000; // first model burns the whole 240s budget, then fails
+      expect(url).toContain("model-one");
+      return { getResponseCode: () => 500, getContentText: () => "Internal error" };
+    };
+    const { context, props, logs } = loadWritingStyle({
+      ss,
+      historicalFiles: [
+        makeFile({ id: "SHORT_000000000000000000000000000", name: "Short Note", text: words(5) }),
+        ...essays("HIST", 3),
+      ],
+      triggers,
+      props: { GEMINI_MODEL_LADDER: "model-one,model-two" },
+      mocks: { Date: ClockDate, UrlFetchApp: { fetch } },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(logs.some((l) => l.startsWith("[HALT] Gemini quota exhausted"))).toBe(false);
+    expect(props.BACKFILL_CONTINUATION_TOKEN).toBe("HIST:2");
+    expect(live(triggers).map((t) => t.handler)).toEqual(["continueBackfillScan"]);
+  });
+
+  test("a quota halt during the delta pass keeps LAST_RUN_TIMESTAMP so unprocessed delta files are retried", () => {
+    const { ss, triggers } = setup();
+    const quota = { status: 429, body: "Quota exceeded: requests per day" };
+    const { context, props } = loadWritingStyle({
+      ss,
+      files: essays("DELTA", 3),
+      historicalFiles: essays("HIST", 3),
+      triggers,
+      props: { LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" },
+      mocks: { UrlFetchApp: geminiFake({ "DELTA Essay 1": quota }) },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(props.LAST_RUN_TIMESTAMP).toBe("2026-12-01T00:00:00.000Z");
+    expect(props.BACKFILL_CONTINUATION_TOKEN).toBeUndefined(); // historical pass never started
+    expect(live(triggers)).toEqual([]);
+  });
+
+  test("a delta window larger than one batch is finished by continuation before the window advances", () => {
+    const { ss, triggers } = setup();
+    const delta = essays("DELTA", 12);
+    const run1 = loadWritingStyle({
+      ss, files: delta, triggers, props: { LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" }, mocks: { UrlFetchApp: geminiFake({}) },
+    });
+    run1.context.scanAndIndexWritingSamples();
+    expect(run1.props.LAST_RUN_TIMESTAMP).toBe("2026-12-01T00:00:00.000Z");
+    expect(run1.searchQueries.length).toBe(1); // historical pass waits for the delta pass
+    expect(live(triggers).map((t) => t.handler)).toEqual(["continueBackfillScan"]);
+
+    const run2 = loadWritingStyle({ ss, files: delta, triggers, props: { ...run1.props }, mocks: { UrlFetchApp: geminiFake({}) } });
+    run2.context.continueBackfillScan();
+    expect(dataRows(ss, "Master Index", 2).length).toBe(12);
+    expect(run2.props.LAST_RUN_TIMESTAMP).not.toBe("2026-12-01T00:00:00.000Z");
+    expect(live(triggers)).toEqual([]);
+  });
+
+  test("a stale continuation token restarts the historical search", () => {
+    const { ss, triggers } = setup();
+    const { context, props, logs, searchQueries } = loadWritingStyle({
+      ss, historicalFiles: essays("HIST", 2), triggers, props: { BACKFILL_CONTINUATION_TOKEN: "EXPIRED" }, mocks: { UrlFetchApp: geminiFake({}) },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(logs.some((l) => l.includes("Saved continuation token rejected"))).toBe(true);
+    expect(searchQueries.length).toBe(2);
+    expect(dataRows(ss, "Master Index", 2).length).toBe(2);
+    expect(props.BACKFILL_LAST_COMPLETED).toBeDefined();
+  });
+
+  test("no continuation is scheduled when a batch makes no progress (file-specific failures)", () => {
+    const { ss, triggers } = setup();
+    const failing: Record<string, any> = {};
+    for (let i = 0; i < 12; i++) failing[`HIST Essay ${i}`] = NO_CANDIDATE;
+    const { context, props } = loadWritingStyle({
+      ss, historicalFiles: essays("HIST", 12), triggers, mocks: { UrlFetchApp: geminiFake(failing) },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(props.BACKFILL_CONTINUATION_TOKEN).toBe("HIST:10");
+    expect(live(triggers)).toEqual([]);
+  });
+
+  test("a file that keeps failing classification (file-specific) is rejected after MAX_CLASSIFICATION_ATTEMPTS so the delta cursor advances", () => {
+    const { ss, triggers } = setup();
+    const delta = essays("DELTA", 12);
+    const failing: Record<string, any> = {};
+    for (let i = 0; i < 12; i++) failing[`DELTA Essay ${i}`] = NO_CANDIDATE;
+    const start = "2026-12-01T00:00:00.000Z";
+
+    let props: Record<string, string> = { LAST_RUN_TIMESTAMP: start };
+    // Runs 1-2: the first batch fails every time; nothing is written and the window holds.
+    for (let run = 1; run <= 2; run++) {
+      const r = loadWritingStyle({ ss, files: delta, triggers, props: { ...props }, mocks: { UrlFetchApp: geminiFake(failing) } });
+      r.context.scanAndIndexWritingSamples();
+      props = { ...r.props };
+      expect(props.LAST_RUN_TIMESTAMP).toBe(start);
+      expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
+      expect(Object.values(JSON.parse(props.CLASSIFICATION_FAILURES!))).toEqual(new Array(10).fill(run));
+    }
+
+    // Run 3: the third failure rejects those ten files, which is progress, so a continuation is scheduled.
+    const run3 = loadWritingStyle({ ss, files: delta, triggers, props: { ...props }, mocks: { UrlFetchApp: geminiFake(failing) } });
+    run3.context.scanAndIndexWritingSamples();
+    props = { ...run3.props };
+    const rejected = dataRows(ss, "Rejected Files", 1);
+    expect(rejected.length).toBe(10);
+    expect(String(rejected[0]![8])).toContain("classification failed 3 times");
+    expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+    expect(props.LAST_RUN_TIMESTAMP).toBe(start);
+    expect(live(triggers).map((t) => t.handler)).toEqual(["continueBackfillScan"]);
+
+    // Continuation: the rejected files are skipped zero-token, the delta pass finishes, and the window advances.
+    const run4 = loadWritingStyle({ ss, files: delta, triggers, props: { ...props }, mocks: { UrlFetchApp: geminiFake(failing) } });
+    run4.context.continueBackfillScan();
+    expect(run4.props.LAST_RUN_TIMESTAMP).not.toBe(start);
+    expect(Object.keys(JSON.parse(run4.props.CLASSIFICATION_FAILURES!)).length).toBe(2);
+  });
+
+  /** Runs the same failing delta batch `runs` times and returns the final props and the logs of the last run. */
+  function runRepeatedly(answer: any, runs: number, opts: { mocks?: Record<string, any> } = {}) {
+    const { ss, triggers } = setup();
+    const start = "2026-12-01T00:00:00.000Z";
+    const delta = essays("DELTA", 3);
+    let props: Record<string, string> = { LAST_RUN_TIMESTAMP: start };
+    let logs: string[] = [];
+    let calls: string[] = [];
+    for (let run = 1; run <= runs; run++) {
+      calls = [];
+      const r = loadWritingStyle({
+        ss, files: delta, historicalFiles: essays("HIST", 2), triggers, props: { ...props },
+        mocks: { UrlFetchApp: geminiFake({ "DELTA Essay 1": answer }, calls), ...(opts.mocks || {}) },
+      });
+      r.context.scanAndIndexWritingSamples();
+      props = { ...r.props };
+      logs = r.logs;
+    }
+    return { ss, triggers, props, logs, calls, start };
+  }
+
+  for (const [label, answer] of [
+    ["HTTP 401", { status: 401, body: JSON.stringify({ error: { code: 401, status: "UNAUTHENTICATED" } }) }],
+    ["HTTP 403", { status: 403, body: JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED" } }) }],
+    ["HTTP 400 invalid API key", {
+      status: 400,
+      body: JSON.stringify({ error: { code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT", details: [{ reason: "API_KEY_INVALID" }] } }),
+    }],
+  ] as const) {
+    test(`a Gemini key/auth error (${label}) halts the run like quota and never counts against the file`, () => {
+      const { ss, triggers, props, logs, calls, start } = runRepeatedly(answer, 4);
+      expect(calls).toEqual(["DELTA Essay 1"]); // last run: halted at the failing file; Essay 2 never reached
+      expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
+      expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+      expect(props.LAST_RUN_TIMESTAMP).toBe(start);
+      expect(live(triggers)).toEqual([]);
+      expect(logs.some((l) => l.startsWith("[HALT] Gemini API key/auth error"))).toBe(true);
+      expect(logs.some((l) => l.includes("Gemini API Key or Auth Error (Pipeline Paused)"))).toBe(true);
+    });
+  }
+
+  test("a missing GEMINI_API_KEY halts the run without counting against any file", () => {
+    const { ss, triggers } = setup();
+    const { context, props, logs } = loadWritingStyle({
+      ss, files: essays("DELTA", 3), triggers, props: { GEMINI_API_KEY: "", LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" },
+      mocks: { UrlFetchApp: geminiFake({}) },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+    expect(props.LAST_RUN_TIMESTAMP).toBe("2026-12-01T00:00:00.000Z");
+    expect(logs.some((l) => l.startsWith("[HALT] Gemini API key/auth error"))).toBe(true);
+  });
+
+  for (const [label, answer] of [
+    ["HTTP 500", { status: 500, body: "Internal error" }],
+    ["HTTP 502", { status: 502, body: "Bad gateway" }],
+    ["HTTP 504", { status: 504, body: "Gateway timeout" }],
+  ] as const) {
+    test(`a transient Gemini error (${label}) halts the batch, keeps the cursors and never counts against the file`, () => {
+      const { ss, props, logs, calls, start } = runRepeatedly(answer, 4);
+      expect(calls).toEqual(["DELTA Essay 1"]); // last run: halted at the failing file; Essay 2 never reached
+      expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
+      expect(dataRows(ss, "Master Index", 2).map((r) => r[0])).toEqual(["DELTA Essay 0"]);
+      expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+      expect(props.LAST_RUN_TIMESTAMP).toBe(start);
+      expect(logs.some((l) => l.includes("Gemini API Transient Error (Batch Halted)"))).toBe(true);
+    });
+  }
+
+  test("a network exception from UrlFetchApp is transient and never counts against the file", () => {
+    let n = 0;
+    const fetch = (_url: string, opts: any) => {
+      n++;
+      if (n === 2) throw new Error("Exception: Address unavailable: https://generativelanguage.googleapis.com");
+      return geminiFake({}).fetch(_url, opts);
+    };
+    const { ss, triggers } = setup();
+    const { context, props, logs } = loadWritingStyle({
+      ss, files: essays("DELTA", 3), triggers, props: { LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" },
+      mocks: { UrlFetchApp: { fetch } },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+    expect(props.LAST_RUN_TIMESTAMP).toBe("2026-12-01T00:00:00.000Z");
+    expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
+    expect(logs.some((l) => l.includes("Gemini API Transient Error (Batch Halted)"))).toBe(true);
+  });
+
+  test("a transient halt in the historical pass keeps the backfill cursor before the failing file", () => {
+    const { ss, triggers } = setup();
+    const { context, props } = loadWritingStyle({
+      ss, historicalFiles: essays("HIST", 5), triggers, props: { BACKFILL_CONTINUATION_TOKEN: "HIST:1" },
+      mocks: { UrlFetchApp: geminiFake({ "HIST Essay 2": { status: 500, body: "Internal error" } }) },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(props.BACKFILL_CONTINUATION_TOKEN).toBe("HIST:1");
+    expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
+    expect(live(triggers).map((t) => t.handler)).toEqual(["continueBackfillScan"]); // retried soon, progress was made
+  });
+
+  test("a file-specific failure (no candidate text, non-key HTTP 400) counts toward MAX_CLASSIFICATION_ATTEMPTS", () => {
+    const badRequest = { status: 400, body: JSON.stringify({ error: { code: 400, message: "Request contains an invalid argument.", status: "INVALID_ARGUMENT" } }) };
+    for (const answer of [NO_CANDIDATE, badRequest]) {
+      const one = runRepeatedly(answer, 1);
+      expect(JSON.parse(one.props.CLASSIFICATION_FAILURES!)).toEqual({ [`DELTA_${"1".padStart(28, "0")}`]: 1 });
+      const three = runRepeatedly(answer, 3);
+      expect(dataRows(three.ss, "Rejected Files", 1).map((r) => r[3])).toEqual(["Classification Failed Repeatedly"]);
+      expect(three.props.CLASSIFICATION_FAILURES).toBeUndefined();
+    }
+  });
+
+  test("classifyGeminiFailure sorts error strings by kind", () => {
+    const { context } = loadWritingStyle();
+    const kind = (m: string) => context.classifyGeminiFailure("Error: " + m);
+    expect(kind('Gemini API client error on "m" (HTTP 401): x')).toBe("auth");
+    expect(kind('Gemini API client error on "m" (HTTP 403): x')).toBe("auth");
+    expect(kind('Gemini API client error on "m" (HTTP 400): {"reason":"API_KEY_INVALID"}')).toBe("auth");
+    expect(kind("GEMINI_API_KEY script property missing")).toBe("auth");
+    expect(kind('Model "m" hit daily quota limit (HTTP 429): x')).toBe("quota");
+    expect(kind('Model "m" quota/throttle exhausted (HTTP 503): x')).toBe("quota");
+    expect(kind("All Gemini models in dynamic ladder failed or exhausted quota")).toBe("quota");
+    expect(kind('Model "m" returned HTTP 500: x')).toBe("transient");
+    expect(kind('Model "m" returned HTTP 408: x')).toBe("transient");
+    expect(kind('Exception calling model "m": Exception: Address unavailable')).toBe("transient");
+    expect(kind('Model "m" returned no candidate text.')).toBe("file");
+    expect(kind('Gemini API client error on "m" (HTTP 400): Request contains an invalid argument.')).toBe("file");
+    expect(kind('Model "m" returned HTTP 404: not found')).toBe("file");
+  });
+
+  test("scanAndIndexWritingSamples skips when another scan holds the script lock", () => {
+    const { ss } = setup();
+    const { context, logs, searchQueries } = loadWritingStyle({
+      ss,
+      historicalFiles: essays("HIST", 1),
+      mocks: { LockService: { getScriptLock: () => ({ tryLock: () => false, releaseLock: () => {} }) } },
+    });
+    context.scanAndIndexWritingSamples();
+    expect(searchQueries).toEqual([]);
+    expect(logs.some((l) => l.startsWith("[LOCKED]"))).toBe(true);
+  });
+
+  test("setupAllTriggers also clears a pending continuation trigger", () => {
+    const triggers: TriggerEntry[] = [{ handler: "continueBackfillScan", afterMs: 60000 }];
+    const { context } = loadWritingStyle({ triggers });
+    context.setupAllTriggers();
+    expect(live(triggers).map((t) => t.handler)).not.toContain("continueBackfillScan");
   });
 });

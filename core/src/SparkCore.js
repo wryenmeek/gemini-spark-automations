@@ -218,10 +218,10 @@ function applyApprovedTaxonomyMerges(tags, mergeMap) {
   if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
   return sk.applyApprovedTaxonomyMerges(tags, mergeMap);
 }
-function batchAppendRows(sheet, rows, chunkSize) {
+function batchAppendRows(sheet, rows, chunkSize, options) {
   var sk = _getSheetKit();
   if (!sk) throw new ReferenceError("SheetKit subsystem is unavailable");
-  return sk.batchAppendRows(sheet, rows, chunkSize);
+  return sk.batchAppendRows(sheet, rows, chunkSize, options);
 }
 function appendRowsWithRetry(spreadsheetId, tabName, rows, options) {
   var sk = _getSheetKit();

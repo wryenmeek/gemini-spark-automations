@@ -1041,6 +1041,7 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
         throw "metadata write failed"; // non-Error throw value
       },
       appendRowsInBatch: (_sheet: any, rows: any[][]) => appended.push(...rows),
+      clearBackfillContinuationTriggers: () => {},
       handleScriptError: (_ss: any, _cfg: any, msg: string) => scriptErrors.push(msg),
     };
     vm.runInContext(
