@@ -1790,5 +1790,361 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(tasksService.version).toBe("v1");
       expect(manifest.oauthScopes).toContain("https://www.googleapis.com/auth/tasks");
     });
+
+    test("SheetKit.appendRowsWithRetry retries transient Sheets errors, spools on failure, and flushes without duplicates on next run", () => {
+      const sheetRows: any[][] = [["Header1", "Header2"]];
+      let failWrites = true;
+      let writeAttempts = 0;
+      const sleepDurations: number[] = [];
+
+      const mockSheet = {
+        getLastRow: () => sheetRows.length,
+        getMaxRows: () => 100,
+        getMaxColumns: () => 10,
+        getRange: (startRow: number, _startCol: number, numRows: number, numCols: number) => ({
+          getValues: () =>
+            sheetRows
+              .slice(startRow - 1, startRow - 1 + numRows)
+              .map((r) => r.slice(0, numCols)),
+          setValues: (vals: any[][]) => {
+            writeAttempts++;
+            if (failWrites) {
+              throw new Error("Service Spreadsheets failed while accessing document (transient 503)");
+            }
+            for (const row of vals) {
+              sheetRows.push(row);
+            }
+          },
+        }),
+      };
+
+      const { context, scriptPropsStore } = loadCoreContext({
+        Utilities: {
+          formatDate: (d: Date) => d.toISOString().slice(0, 10),
+          sleep: (ms: number) => {
+            sleepDurations.push(ms);
+          },
+          base64Encode: (b: number[]) => Buffer.from(b).toString("base64"),
+        },
+        SpreadsheetApp: {
+          openById: (_id: string) => ({
+            getId: () => "ss_retry_test",
+            getSheetByName: (name: string) => (name === "Logs" ? mockSheet : null),
+          }),
+        },
+      });
+
+      // Top-level GAS export exists
+      expect(typeof context.appendRowsWithRetry).toBe("function");
+
+      // Run 1: All 3 retries fail -> rows are spooled to PropertiesService
+      const run1 = context.appendRowsWithRetry(
+        "ss_retry_test",
+        "Logs",
+        [
+          ["2026-12-15", "Row A"],
+          ["2026-12-15", "Row B"],
+        ],
+        { maxRetries: 3, backoffMs: 100 }
+      );
+      expect(run1.ok).toBe(false);
+      expect(run1.written).toBe(0);
+      expect(run1.spooled).toBe(2);
+      expect(run1.attempts).toBe(3);
+      expect(writeAttempts).toBe(3);
+      expect(sleepDurations).toEqual([100, 200]);
+      expect(scriptPropsStore["SPARK_SPOOL_ss_retry_test_Logs"]).toBeDefined();
+
+      // Simulate Row A having already landed in the sheet before Run 2 (ambiguous timeout scenario)
+      sheetRows.push(["2026-12-15", "Row A"]);
+
+      // Run 2: Sheets recovers -> flushes spooled Row B + new Row C, skipping already-present Row A
+      failWrites = false;
+      const run2 = context.appendRowsWithRetry(
+        "ss_retry_test",
+        "Logs",
+        [
+          ["2026-12-15", "Row B"], // duplicate of spooled row
+          ["2026-12-15", "Row C"],
+        ],
+        { maxRetries: 3, backoffMs: 100 }
+      );
+      expect(run2.ok).toBe(true);
+      expect(run2.flushedFromSpool).toBe(2);
+      expect(run2.written).toBe(2); // Row B + Row C (Row A skipped because already in sheet)
+      expect(run2.spooled).toBe(0);
+      expect(scriptPropsStore["SPARK_SPOOL_ss_retry_test_Logs"]).toBeUndefined();
+      expect(sheetRows).toEqual([
+        ["Header1", "Header2"],
+        ["2026-12-15", "Row A"],
+        ["2026-12-15", "Row B"],
+        ["2026-12-15", "Row C"],
+      ]);
+    });
+
+    test("SheetKit.appendRowsWithRetry resumes after the last written chunk on retry and spools only unwritten rows", () => {
+      const sheetRows: any[][] = [["H1", "H2"]];
+      let setValuesCalls = 0;
+      let failOnCall: (n: number) => boolean = () => false;
+
+      const mockSheet = {
+        getLastRow: () => sheetRows.length,
+        getMaxRows: () => 1000,
+        getMaxColumns: () => 10,
+        getRange: () => ({
+          getValues: () => [],
+          setValues: (vals: any[][]) => {
+            setValuesCalls++;
+            if (failOnCall(setValuesCalls)) throw new Error("transient 503");
+            for (const row of vals) sheetRows.push(row);
+          },
+        }),
+      };
+
+      const { context, scriptPropsStore } = loadCoreContext({
+        SpreadsheetApp: {
+          openById: () => ({ getId: () => "ss_chunks", getSheetByName: () => mockSheet }),
+        },
+      });
+
+      const rows = [["a", 1], ["b", 2], ["c", 3], ["d", 4], ["e", 5]];
+
+      // Chunk 2 (call #2) fails once; the retry must not re-append chunk 1.
+      failOnCall = (n) => n === 2;
+      const res = context.appendRowsWithRetry("ss_chunks", "Logs", rows, { chunkSize: 2, maxRetries: 3, backoffMs: 0 });
+      expect(res.ok).toBe(true);
+      expect(res.written).toBe(5);
+      expect(res.attempts).toBe(2);
+      expect(sheetRows.slice(1)).toEqual(rows);
+
+      // Every attempt fails after chunk 1: only the unwritten rows are spooled.
+      sheetRows.length = 1;
+      setValuesCalls = 0;
+      failOnCall = (n) => n >= 2;
+      const failed = context.appendRowsWithRetry("ss_chunks", "Logs", rows, { chunkSize: 2, maxRetries: 2, backoffMs: 0 });
+      expect(failed.ok).toBe(false);
+      expect(failed.written).toBe(2);
+      expect(failed.spooled).toBe(3);
+      expect(sheetRows.slice(1)).toEqual([["a", 1], ["b", 2]]);
+      expect(JSON.parse(scriptPropsStore["SPARK_SPOOL_ss_chunks_Logs"]!)).toEqual([["c", 3], ["d", 4], ["e", 5]]);
+    });
+
+    test("SheetKit.appendRowsWithRetry spool dedupe matches rows read back as Dates and without the sanitizing apostrophe", () => {
+      const ts = "2026-12-15T14:03:22.123Z";
+      // What getValues() returns for rows that already landed: a Date for the timestamp and the
+      // formula-looking text without the leading apostrophe that sanitizeCellValue added.
+      const sheetValues: any[][] = [
+        ["Run Timestamp", "Summary"],
+        [new Date(ts), "=SUM(1,2) payload"],
+      ];
+      const appended: any[][] = [];
+
+      const mockSheet = {
+        getLastRow: () => sheetValues.length,
+        getMaxRows: () => 100,
+        getMaxColumns: () => 10,
+        getRange: (startRow: number, _c: number, numRows: number, numCols: number) => ({
+          getValues: () => sheetValues.slice(startRow - 1, startRow - 1 + numRows).map((r) => r.slice(0, numCols)),
+          setValues: (vals: any[][]) => {
+            for (const row of vals) {
+              appended.push(row);
+              sheetValues.push(row);
+            }
+          },
+        }),
+      };
+
+      const { context, scriptPropsStore } = loadCoreContext({
+        SpreadsheetApp: {
+          openById: () => ({ getId: () => "ss_dedupe", getSheetByName: () => mockSheet }),
+        },
+      });
+
+      scriptPropsStore["SPARK_SPOOL_ss_dedupe_Logs"] = JSON.stringify([
+        [ts, "=SUM(1,2) payload"], // already in the sheet
+        ["2026-12-15T15:00:00.000Z", "new row"],
+      ]);
+
+      const res = context.appendRowsWithRetry("ss_dedupe", "Logs", [], { maxRetries: 1, backoffMs: 0 });
+      expect(res.ok).toBe(true);
+      expect(res.flushedFromSpool).toBe(2);
+      expect(res.written).toBe(1);
+      expect(appended).toEqual([["2026-12-15T15:00:00.000Z", "new row"]]);
+    });
+
+    test("Harness.upsertAlertTask inserts once and updates existing uncompleted task in place on repeat alertKey", () => {
+      const openTasks: Array<{ id: string; title: string; notes: string; status: string; due?: string }> = [];
+      let insertCount = 0;
+      let patchCount = 0;
+
+      const { context } = loadCoreContext({
+        Tasks: {
+          newTask: () => ({}),
+          Tasks: {
+            list: () => ({ items: openTasks }),
+            insert: (task: any) => {
+              insertCount++;
+              const created = {
+                id: "task_" + insertCount,
+                title: task.title,
+                notes: task.notes,
+                due: task.due,
+                status: "needsAction",
+              };
+              openTasks.push(created);
+              return created;
+            },
+            patch: (patchPayload: any, _listId: string, taskId: string) => {
+              patchCount++;
+              const target = openTasks.find((t) => t.id === taskId);
+              if (target) {
+                Object.assign(target, patchPayload);
+              }
+              return target;
+            },
+          },
+        },
+      });
+
+      // Top-level GAS export exists
+      expect(typeof context.upsertAlertTask).toBe("function");
+
+      // First call inserts a new task with [Spark-Alert: QUOTA_EXHAUSTED]
+      const first = context.upsertAlertTask("QUOTA_EXHAUSTED", "URGENT: Quota Hit", "First failure details");
+      expect(first).toBeDefined();
+      expect(insertCount).toBe(1);
+      expect(patchCount).toBe(0);
+      expect(openTasks.length).toBe(1);
+      expect(openTasks[0]!.notes).toContain("[Spark-Alert: QUOTA_EXHAUSTED]");
+      expect(openTasks[0]!.notes).toContain("First failure details");
+
+      // Second call with same alertKey updates existing task rather than inserting a duplicate
+      const second = context.upsertAlertTask("QUOTA_EXHAUSTED", "URGENT: Quota Hit Again", "Second failure details");
+      expect(second).toBeDefined();
+      expect(insertCount).toBe(1);
+      expect(patchCount).toBe(1);
+      expect(openTasks.length).toBe(1);
+      expect(openTasks[0]!.title).toBe("URGENT: Quota Hit Again");
+      expect(openTasks[0]!.notes).toContain("[Spark-Alert: QUOTA_EXHAUSTED]");
+      expect(openTasks[0]!.notes).toContain("Second failure details");
+      expect(openTasks[0]!.notes).toContain("Last updated:");
+
+      // Different alertKey creates a separate task
+      context.upsertAlertTask("DRIVE_ERROR", "URGENT: Drive Error", "Drive timeout");
+      expect(insertCount).toBe(2);
+      expect(openTasks.length).toBe(2);
+    });
+
+    test("Harness.upsertAlertTask paginates Tasks.Tasks.list with maxResults=100 and nextPageToken", () => {
+      const listCalls: any[] = [];
+      let patchedTaskId = "";
+      let inserted = 0;
+
+      const { context } = loadCoreContext({
+        Tasks: {
+          newTask: () => ({}),
+          Tasks: {
+            list: (_listId: string, params: any) => {
+              listCalls.push(params);
+              if (!params.pageToken) {
+                return {
+                  items: [{ id: "t_page1", title: "Other task", notes: "unrelated", status: "needsAction" }],
+                  nextPageToken: "tok_page_2",
+                };
+              }
+              return {
+                items: [
+                  {
+                    id: "t_page2_match",
+                    title: "Old Quota Alert",
+                    notes: "[Spark-Alert: QUOTA_EXHAUSTED]\nOld details",
+                    status: "needsAction",
+                  },
+                ],
+              };
+            },
+            patch: (payload: any, _listId: string, taskId: string) => {
+              patchedTaskId = taskId;
+              return { id: taskId, ...payload };
+            },
+            insert: () => {
+              inserted++;
+              return {};
+            },
+          },
+        },
+      });
+
+      const res = context.upsertAlertTask("QUOTA_EXHAUSTED", "Updated Quota Alert", "New details");
+      expect(listCalls.length).toBe(2);
+      expect(listCalls[0]).toEqual({ showCompleted: false, maxResults: 100 });
+      expect(listCalls[1]).toEqual({ showCompleted: false, maxResults: 100, pageToken: "tok_page_2" });
+      expect(patchedTaskId).toBe("t_page2_match");
+      expect(inserted).toBe(0);
+      expect(res.title).toBe("Updated Quota Alert");
+    });
+
+    test("SheetKit.appendRowsWithRetry reports spooled=0 when setProperty throws and skips narrow-sheet tail read", () => {
+      // Case 1: PropertiesService.setProperty throws -> spooled must be 0
+      const { context: errCtx } = loadCoreContext({
+        PropertiesService: {
+          getScriptProperties: () => ({
+            getProperty: () => null,
+            setProperty: () => {
+              throw new Error("Property value exceeds 9KB limit");
+            },
+            deleteProperty: () => {},
+          }),
+        },
+        SpreadsheetApp: {
+          openById: () => {
+            throw new Error("Transient Sheets outage");
+          },
+        },
+      });
+
+      const failedRes = errCtx.appendRowsWithRetry("ss_err", "Logs", [["big_row"]], { maxRetries: 1, backoffMs: 0 });
+      expect(failedRes.ok).toBe(false);
+      expect(failedRes.spooled).toBe(0);
+
+      // Case 2: Narrow sheet (maxColumns < numCols) during spool flush skips tail read without throwing
+      let tailReadCalled = false;
+      let expandedCols = 0;
+      let appendedVals: any[][] = [];
+
+      const { context: narrowCtx, scriptPropsStore } = loadCoreContext({
+        SpreadsheetApp: {
+          openById: () => ({
+            getId: () => "ss_narrow",
+            getSheetByName: () => ({
+              getLastRow: () => 1,
+              getMaxRows: () => 50,
+              getMaxColumns: () => 2,
+              insertColumnsAfter: (_after: number, count: number) => {
+                expandedCols = count;
+              },
+              getRange: (_startRow: number, _startCol: number, _numRows: number, numCols: number) => ({
+                getValues: () => {
+                  tailReadCalled = true;
+                  if (numCols > 2) throw new Error("Columns out of bounds");
+                  return [];
+                },
+                setValues: (vals: any[][]) => {
+                  appendedVals = vals;
+                },
+              }),
+            }),
+          }),
+        },
+      });
+
+      scriptPropsStore["SPARK_SPOOL_ss_narrow_Logs"] = JSON.stringify([["c1", "c2", "c3", "c4"]]);
+      const flushRes = narrowCtx.appendRowsWithRetry("ss_narrow", "Logs", [], { maxRetries: 1, backoffMs: 0 });
+      expect(flushRes.ok).toBe(true);
+      expect(flushRes.written).toBe(1);
+      expect(tailReadCalled).toBe(false);
+      expect(expandedCols).toBe(2);
+      expect(appendedVals).toEqual([["c1", "c2", "c3", "c4"]]);
+    });
   });
 });
