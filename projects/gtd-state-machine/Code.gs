@@ -87,7 +87,7 @@ function logRunTelemetry_(entry) {
 /**
  * Link to GTD_Control_Plane (and the Subscription_Audit tab when available) for Run_Telemetry.
  */
-function subscriptionAuditLink_(auditSheet) {
+function auditSheetLink_(auditSheet) {
   var base = 'https://docs.google.com/spreadsheets/d/' + GTD_CONFIG.CONTROL_PLANE_ID + '/edit';
   if (auditSheet && typeof auditSheet.getSheetId === 'function') {
     return base + '#gid=' + auditSheet.getSheetId();
@@ -925,7 +925,7 @@ function runWeeklySubscriptionAudit() {
       logRunTelemetry_({
         runTimestamp: runTimestamp,
         status: 'PAUSED',
-        outputLink: subscriptionAuditLink_(null),
+        outputLink: auditSheetLink_(null),
         summary: 'Subscription audit skipped: SYSTEM_STATE_MACHINE is not ACTIVE.'
       });
       return { status: 'PAUSED' };
@@ -1116,7 +1116,7 @@ function runWeeklySubscriptionAudit() {
       status: budgetExpired ? 'PARTIAL' : 'SUCCESS',
       itemsProcessed: scannedThreads,
       itemsQueued: pendingQueued,
-      outputLink: subscriptionAuditLink_(auditSheet),
+      outputLink: auditSheetLink_(auditSheet),
       summary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedSenders + ' subscription senders (' +
         inserted + ' inserted, ' + updated + ' updated, ' + skipped + ' skipped); ' +
         pendingQueued + ' Pending queued for review; ' + ruleFlagged + ' Sender_Rules matches' +
@@ -1131,7 +1131,7 @@ function runWeeklySubscriptionAudit() {
       status: 'FAILED',
       itemsProcessed: scannedThreads,
       errors: errMessage.slice(0, 500),
-      outputLink: subscriptionAuditLink_(auditSheet),
+      outputLink: auditSheetLink_(auditSheet),
       summary: 'Subscription audit failed after scanning ' + scannedThreads + ' threads.'
     });
     throw err;
@@ -1280,7 +1280,7 @@ function runWeeklyPaidSubscriptionAudit() {
       logRunTelemetry_({
         runTimestamp: runTimestamp,
         status: 'PAUSED',
-        outputLink: subscriptionAuditLink_(null),
+        outputLink: auditSheetLink_(null),
         summary: 'Paid subscription audit skipped: SYSTEM_STATE_MACHINE is not ACTIVE.'
       });
       return { status: 'PAUSED' };
@@ -1474,7 +1474,7 @@ function runWeeklyPaidSubscriptionAudit() {
       status: budgetExpired ? 'PARTIAL' : 'SUCCESS',
       itemsProcessed: scannedThreads,
       itemsQueued: inserted + resurfaced,
-      outputLink: subscriptionAuditLink_(auditSheet),
+      outputLink: auditSheetLink_(auditSheet),
       summary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedServices +
         ' paid services (' + inserted + ' inserted, ' + updated + ' updated, ' +
         skipped + ' skipped, ' + resurfaced + ' resurfaced)' +
@@ -1489,7 +1489,7 @@ function runWeeklyPaidSubscriptionAudit() {
       status: 'FAILED',
       itemsProcessed: scannedThreads,
       errors: errMessage.slice(0, 500),
-      outputLink: subscriptionAuditLink_(auditSheet),
+      outputLink: auditSheetLink_(auditSheet),
       summary: 'Paid subscription audit failed after scanning ' + scannedThreads + ' threads.'
     });
     throw err;
