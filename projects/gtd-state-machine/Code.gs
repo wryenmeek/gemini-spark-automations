@@ -514,7 +514,7 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
   if (needsFallback) {
     fallback = callGeminiExtractionFallback_(emailText, apiKey, configMap.EXTRACTION_MODEL || null);
     if (fallback) {
-      modelUsed = fallback.model || fallback._modelUsed || 'dynamic-ladder';
+      modelUsed = fallback.model;
       inputTokens = fallback.inputTokens || 0;
       outputTokens = fallback.outputTokens || 0;
       if (fallback.gtd_state && stateMap[fallback.gtd_state]) {
@@ -528,7 +528,7 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
     var taskTitle = (fallback && fallback.task_title) || subject;
     ensureGtdTaskForThread(threadId, taskTitle, null, 'From: ' + sender);
   }
-  if ((decision.requires_calendar_event || (fallback && fallback.requires_calendar_event)) && typeof Calendar !== 'undefined') {
+  if (decision.requires_calendar_event || (fallback && fallback.requires_calendar_event)) {
     var eventTitle = (fallback && fallback.event_title) || subject;
     var eventStart = (fallback && fallback.event_start) || null;
     var eventEnd = (fallback && fallback.event_end) || null;
@@ -582,15 +582,11 @@ function callGeminiExtractionFallback_(emailText, apiKey, explicitModel) {
       Logger.log('[WARN] SparkCore.GeminiFleet.callGeminiAPI unavailable for extraction fallback.');
       return null;
     }
-    var opts = {
-      apiKey: apiKey,
-      responseMimeType: 'application/json',
-      temperature: 0.0
+    var payload = {
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { responseMimeType: 'application/json', temperature: 0.0 }
     };
-    if (explicitModel) {
-      opts.models = [explicitModel];
-    }
-    var parsed = SparkCore.GeminiFleet.callGeminiAPI(prompt, opts);
+    var parsed = SparkCore.GeminiFleet.callGeminiAPI(payload, apiKey, explicitModel || null);
     if (!parsed || typeof parsed !== 'object') return null;
     parsed.model = parsed._modelUsed || explicitModel || 'dynamic-ladder';
     return parsed;
@@ -669,26 +665,45 @@ function getIsoWeekKey_(date) {
 }
 
 function ensureWeeklyLogSheet(ss, configMap) {
+  var weekKey = getIsoWeekKey_(new Date());
   var sheetId = configMap.CURRENT_WEEK_LOG_SHEET_ID;
-  if (sheetId) {
+  var configWeek = configMap.CURRENT_WEEK_ID;
+  if (sheetId && (!configWeek || configWeek === weekKey)) {
     return SpreadsheetApp.openById(sheetId);
   }
+
+  var registry = ss.getSheetByName('Weekly_Log_Registry');
+  if (registry && registry.getLastRow() > 1) {
+    var regRows = registry.getRange(2, 1, registry.getLastRow() - 1, 3).getValues();
+    for (var i = 0; i < regRows.length; i++) {
+      if (String(regRows[i][0] || '').trim() === weekKey && regRows[i][2]) {
+        var existingId = String(regRows[i][2]).trim();
+        configMap.CURRENT_WEEK_LOG_SHEET_ID = existingId;
+        configMap.CURRENT_WEEK_ID = weekKey;
+        return SpreadsheetApp.openById(existingId);
+      }
+    }
+  }
+
   if (!GTD_CONFIG.LOGS_FOLDER_ID || typeof DriveApp === 'undefined') return null;
 
-  var weekKey = getIsoWeekKey_(new Date());
   var logName = 'GTD_Log_' + weekKey;
   var logSs = SpreadsheetApp.create(logName);
-  var execSheet = logSs.getSheetByName('Execution_Log') || logSs.insertSheet('Execution_Log');
-  if (execSheet.getLastRow() === 0) {
-    execSheet.appendRow([
+  var tabSpecs = [
+    ['Execution_Log', [
       'Timestamp', 'Thread ID', 'Subject', 'Sender', 'Tier', 'Model',
       'Probabilities', 'Confidence', 'Target State', 'Action',
       'Input Tokens', 'Output Tokens', 'Latency Ms'
-    ]);
-  }
-  var transSheet = logSs.getSheetByName('State_Transitions') || logSs.insertSheet('State_Transitions');
-  if (transSheet.getLastRow() === 0) {
-    transSheet.appendRow(['Timestamp', 'Thread ID', 'Subject', 'From', 'To', 'Reason', 'Outcome']);
+    ]],
+    ['State_Transitions', ['Timestamp', 'Thread ID', 'Subject', 'From', 'To', 'Reason', 'Outcome']]
+  ];
+  for (var t = 0; t < tabSpecs.length; t++) {
+    var tabName = tabSpecs[t][0];
+    var headers = tabSpecs[t][1];
+    var tab = logSs.getSheetByName(tabName) || logSs.insertSheet(tabName);
+    if (tab.getLastRow() === 0) {
+      SparkCore.SheetKit.batchAppendRows(tab, [headers]);
+    }
   }
 
   try {
@@ -699,7 +714,6 @@ function ensureWeeklyLogSheet(ss, configMap) {
     Logger.log('[WARN] Could not move weekly log into LOGS_FOLDER_ID: ' + err.message);
   }
 
-  var registry = ss.getSheetByName('Weekly_Log_Registry');
   if (registry) {
     SparkCore.SheetKit.batchAppendRows(registry, [[
       weekKey,
@@ -709,7 +723,24 @@ function ensureWeeklyLogSheet(ss, configMap) {
       new Date().toISOString()
     ]]);
   }
+  configMap.CURRENT_WEEK_LOG_SHEET_ID = logSs.getId();
+  configMap.CURRENT_WEEK_ID = weekKey;
+  upsertSystemConfigKey_(ss, 'CURRENT_WEEK_LOG_SHEET_ID', logSs.getId());
+  upsertSystemConfigKey_(ss, 'CURRENT_WEEK_ID', weekKey);
   return logSs;
+}
+
+function upsertSystemConfigKey_(ss, key, value) {
+  var sheet = ss && ss.getSheetByName ? ss.getSheetByName('System_Config') : null;
+  if (!sheet || !sheet.getDataRange) return;
+  var rows = sheet.getDataRange().getValues();
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i][0] || '').trim() === key) {
+      sheet.getRange(i + 1, 2).setValue(value);
+      return;
+    }
+  }
+  SparkCore.SheetKit.batchAppendRows(sheet, [[key, value]]);
 }
 
 /**

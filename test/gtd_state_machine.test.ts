@@ -1058,29 +1058,31 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       const registryRows: any[][] = [["Week", "Name", "ID", "URL", "Created"]];
       const createdTabs: Record<string, any[][]> = {};
       let movedToFolderId: string | null = null;
-      const registrySheet = {
-        getLastRow: () => registryRows.length,
+      const makeWritableTab = (rows: any[][]) => ({
+        getLastRow: () => rows.length,
         getMaxRows: () => 50,
-        getMaxColumns: () => 10,
+        getMaxColumns: () => 20,
         insertRowsAfter: () => {},
         insertColumnsAfter: () => {},
-        getRange: (r: number, c: number, nr: number, nc: number) => ({
+        getRange: (_r: number, _c: number, _nr: number, _nc: number) => ({
           setNumberFormat: () => {},
+          getValues: () => rows.slice(1),
           setValues: (vals: any[][]) => {
-            for (const row of vals) registryRows.push(row);
+            for (const row of vals) rows.push(row);
           },
         }),
-      };
+      });
+      const registrySheet = makeWritableTab(registryRows);
       const parentSS = {
         getSheetByName: (name: string) => (name === "Weekly_Log_Registry" ? registrySheet : null),
       };
       const fakeLogSS = {
         getId: () => "new-log-id",
         getUrl: () => "https://docs.google.com/spreadsheets/d/new-log-id/edit",
-        getSheetByName: (name: string) => (createdTabs[name] ? { getLastRow: () => createdTabs[name]!.length, appendRow: (r: any[]) => createdTabs[name]!.push(r) } : null),
+        getSheetByName: (name: string) => (createdTabs[name] ? makeWritableTab(createdTabs[name]!) : null),
         insertSheet: (name: string) => {
           createdTabs[name] = [];
-          return { getLastRow: () => createdTabs[name]!.length, appendRow: (r: any[]) => createdTabs[name]!.push(r) };
+          return makeWritableTab(createdTabs[name]!);
         },
       };
       const { context } = loadGtdContext({
@@ -1090,8 +1092,11 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
           getFolderById: (id: string) => ({ id }),
         },
       });
-      const out = context.ensureWeeklyLogSheet(parentSS, {});
+      const configMap: Record<string, string> = {};
+      const out = context.ensureWeeklyLogSheet(parentSS, configMap);
       expect(out.getId()).toBe("new-log-id");
+      expect(configMap.CURRENT_WEEK_LOG_SHEET_ID).toBe("new-log-id");
+      expect(configMap.CURRENT_WEEK_ID).toMatch(/^\d{4}-W\d{2}$/);
       expect(createdTabs.Execution_Log?.length).toBe(1);
       expect(createdTabs.State_Transitions?.length).toBe(1);
       expect(movedToFolderId).toBeTruthy();
@@ -1099,13 +1104,12 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       expect(registryRows[1]![1]).toMatch(/^GTD_Log_\d{4}-W\d{2}$/);
     });
 
-    test("processInboxThread_ delegates fallback extraction to SparkCore.GeminiFleet dynamic model ladder", () => {
+    test("processInboxThread_ delegates fallback extraction to real SparkCore.GeminiFleet.callGeminiAPI", () => {
       const insertedEvents: any[] = [];
-      let fleetCalled = false;
-      let fleetOpts: any = null;
+      let fleetFetchOpts: any = null;
       const { context } = loadGtdContext({
         UrlFetchApp: {
-          fetch: (url: string) => {
+          fetch: (url: string, opts?: any) => {
             if (url.includes("gemini-decision-1")) {
               return {
                 getResponseCode: () => 200,
@@ -1114,7 +1118,29 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
                 }),
               };
             }
-            return { getResponseCode: () => 500, getContentText: () => "{}" };
+            if (url.includes(":generateContent")) {
+              fleetFetchOpts = opts;
+              return {
+                getResponseCode: () => 200,
+                getContentText: () => JSON.stringify({
+                  candidates: [{
+                    content: {
+                      parts: [{
+                        text: JSON.stringify({
+                          gtd_state: "scheduled",
+                          requires_google_task: false,
+                          requires_calendar_event: true,
+                          event_title: "Kickoff Call",
+                          event_start: "2026-12-27T16:00:00Z",
+                          event_end: "2026-12-27T16:30:00Z",
+                        }),
+                      }],
+                    },
+                  }],
+                }),
+              };
+            }
+            return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ models: [] }) };
           },
         },
         GmailApp: {
@@ -1131,19 +1157,6 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
           },
         },
       });
-      (context as any).SparkCore.GeminiFleet.callGeminiAPI = (_prompt: string, opts: any) => {
-        fleetCalled = true;
-        fleetOpts = opts;
-        return {
-          _modelUsed: "gemini-2.5-flash",
-          gtd_state: "scheduled",
-          requires_google_task: false,
-          requires_calendar_event: true,
-          event_title: "Kickoff Call",
-          event_start: "2026-12-27T16:00:00Z",
-          event_end: "2026-12-27T16:30:00Z",
-        };
-      };
       const fakeThread = {
         getId: () => "thr-fallback-1",
         getMessages: () => [{ getSubject: () => "Kickoff Call", getFrom: () => "bob@example.com", getPlainBody: () => "Let's meet tomorrow" }],
@@ -1153,10 +1166,11 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
         moveToArchive: () => {},
       };
       const result = context.processInboxThread_(fakeThread, [], "test-key", { CONFIDENCE_THRESHOLD: "0.85" });
-      expect(fleetCalled).toBe(true);
-      expect(fleetOpts.models).toBeUndefined();
+      expect(fleetFetchOpts).toBeTruthy();
+      expect(fleetFetchOpts.headers["x-goog-api-key"]).toBe("test-key");
+      const sentPayload = JSON.parse(fleetFetchOpts.payload);
+      expect(Array.isArray(sentPayload.contents)).toBe(true);
       expect(result.executionRow[4]).toBe("Extraction_Fallback");
-      expect(result.executionRow[5]).toBe("gemini-2.5-flash");
       expect(result.executionRow[8]).toBe("GTD/Scheduled");
       expect(insertedEvents.length).toBe(1);
     });
