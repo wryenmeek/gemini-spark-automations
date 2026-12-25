@@ -512,9 +512,9 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
   var outputTokens = 0;
 
   if (needsFallback) {
-    fallback = callGeminiExtractionFallback_(emailText, apiKey, configMap.EXTRACTION_MODEL || 'gemini-2.5-flash');
+    fallback = callGeminiExtractionFallback_(emailText, apiKey, configMap.EXTRACTION_MODEL || null);
     if (fallback) {
-      modelUsed = fallback.model || 'gemini-2.5-flash';
+      modelUsed = fallback.model || fallback._modelUsed || 'dynamic-ladder';
       inputTokens = fallback.inputTokens || 0;
       outputTokens = fallback.outputTokens || 0;
       if (fallback.gtd_state && stateMap[fallback.gtd_state]) {
@@ -567,12 +567,10 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
 }
 
 /**
- * Tier 2 fallback: calls gemini-2.5-flash for structured JSON extraction when
- * Decisions API confidence is below threshold or a Task/Calendar event is needed.
+ * Tier 2 fallback: delegates structured JSON extraction to SparkCore.GeminiFleet's
+ * dynamic model ladder (Flash-first discovery, 429 daily quota tracking & failover).
  */
-function callGeminiExtractionFallback_(emailText, apiKey, model) {
-  var targetModel = model || 'gemini-2.5-flash';
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + targetModel + ':generateContent?key=' + encodeURIComponent(apiKey);
+function callGeminiExtractionFallback_(emailText, apiKey, explicitModel) {
   var prompt =
     'Extract GTD triage JSON with keys: gtd_state (next_action|waiting_for|scheduled|someday|done), ' +
     'requires_google_task (boolean), requires_calendar_event (boolean), task_title (string|null), ' +
@@ -580,28 +578,21 @@ function callGeminiExtractionFallback_(emailText, apiKey, model) {
     emailText;
 
   try {
-    var resp = UrlFetchApp.fetch(url, {
-      method: 'post',
-      contentType: 'application/json',
-      muteHttpExceptions: true,
-      payload: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { responseMimeType: 'application/json', temperature: 0.0 }
-      })
-    });
-    if (resp.getResponseCode() !== 200) {
-      Logger.log('[WARN] Gemini extraction fallback HTTP ' + resp.getResponseCode());
+    if (typeof SparkCore === 'undefined' || !SparkCore.GeminiFleet || typeof SparkCore.GeminiFleet.callGeminiAPI !== 'function') {
+      Logger.log('[WARN] SparkCore.GeminiFleet.callGeminiAPI unavailable for extraction fallback.');
       return null;
     }
-    var data = JSON.parse(resp.getContentText() || '{}');
-    var rawText = (data.candidates && data.candidates[0] && data.candidates[0].content &&
-      data.candidates[0].content.parts && data.candidates[0].content.parts[0] &&
-      data.candidates[0].content.parts[0].text) || '{}';
-    var parsed = JSON.parse(rawText);
-    var usage = data.usageMetadata || {};
-    parsed.model = targetModel;
-    parsed.inputTokens = usage.promptTokenCount || 0;
-    parsed.outputTokens = usage.candidatesTokenCount || 0;
+    var opts = {
+      apiKey: apiKey,
+      responseMimeType: 'application/json',
+      temperature: 0.0
+    };
+    if (explicitModel) {
+      opts.models = [explicitModel];
+    }
+    var parsed = SparkCore.GeminiFleet.callGeminiAPI(prompt, opts);
+    if (!parsed || typeof parsed !== 'object') return null;
+    parsed.model = parsed._modelUsed || explicitModel || 'dynamic-ladder';
     return parsed;
   } catch (err) {
     Logger.log('[WARN] Gemini extraction fallback failed: ' + err.message);

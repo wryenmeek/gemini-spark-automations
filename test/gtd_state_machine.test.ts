@@ -1099,13 +1099,13 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       expect(registryRows[1]![1]).toMatch(/^GTD_Log_\d{4}-W\d{2}$/);
     });
 
-    test("processInboxThread_ invokes gemini-2.5-flash fallback when confidence is below threshold", () => {
-      const fetchedUrls: string[] = [];
+    test("processInboxThread_ delegates fallback extraction to SparkCore.GeminiFleet dynamic model ladder", () => {
       const insertedEvents: any[] = [];
+      let fleetCalled = false;
+      let fleetOpts: any = null;
       const { context } = loadGtdContext({
         UrlFetchApp: {
           fetch: (url: string) => {
-            fetchedUrls.push(url);
             if (url.includes("gemini-decision-1")) {
               return {
                 getResponseCode: () => 200,
@@ -1114,26 +1114,7 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
                 }),
               };
             }
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify({
-                candidates: [{
-                  content: {
-                    parts: [{
-                      text: JSON.stringify({
-                        gtd_state: "scheduled",
-                        requires_google_task: false,
-                        requires_calendar_event: true,
-                        event_title: "Kickoff Call",
-                        event_start: "2026-12-27T16:00:00Z",
-                        event_end: "2026-12-27T16:30:00Z",
-                      }),
-                    }],
-                  },
-                }],
-                usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 18 },
-              }),
-            };
+            return { getResponseCode: () => 500, getContentText: () => "{}" };
           },
         },
         GmailApp: {
@@ -1150,6 +1131,19 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
           },
         },
       });
+      (context as any).SparkCore.GeminiFleet.callGeminiAPI = (_prompt: string, opts: any) => {
+        fleetCalled = true;
+        fleetOpts = opts;
+        return {
+          _modelUsed: "gemini-2.5-flash",
+          gtd_state: "scheduled",
+          requires_google_task: false,
+          requires_calendar_event: true,
+          event_title: "Kickoff Call",
+          event_start: "2026-12-27T16:00:00Z",
+          event_end: "2026-12-27T16:30:00Z",
+        };
+      };
       const fakeThread = {
         getId: () => "thr-fallback-1",
         getMessages: () => [{ getSubject: () => "Kickoff Call", getFrom: () => "bob@example.com", getPlainBody: () => "Let's meet tomorrow" }],
@@ -1159,12 +1153,11 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
         moveToArchive: () => {},
       };
       const result = context.processInboxThread_(fakeThread, [], "test-key", { CONFIDENCE_THRESHOLD: "0.85" });
-      expect(fetchedUrls.some((u) => u.includes("gemini-2.5-flash"))).toBe(true);
+      expect(fleetCalled).toBe(true);
+      expect(fleetOpts.models).toBeUndefined();
       expect(result.executionRow[4]).toBe("Extraction_Fallback");
       expect(result.executionRow[5]).toBe("gemini-2.5-flash");
       expect(result.executionRow[8]).toBe("GTD/Scheduled");
-      expect(result.executionRow[10]).toBe(42);
-      expect(result.executionRow[11]).toBe(18);
       expect(insertedEvents.length).toBe(1);
     });
   });
