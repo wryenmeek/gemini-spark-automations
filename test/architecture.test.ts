@@ -283,4 +283,151 @@ describe("SparkCore Architecture Guardrails", () => {
       expect(excluded).toContain(kw);
     }
   });
+
+  test("6. Dynamic Model Ladder Guard: consumer projects do not bypass SparkCore.GeminiFleet with direct :generateContent calls", async () => {
+    const violations: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (!fs.existsSync(codePath)) continue;
+      const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (line.includes(":generateContent")) {
+          violations.push(`${entry.name}/Code.gs:${i + 1}: ${line.trim()}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  test("7. Doc/Code Mirror & BOM Guard: synced docs match Code.gs and carry no UTF-8 BOM", async () => {
+    const pairs: Array<[string, string]> = [
+      ["projects/receipts-ingestion/Code.gs", "docs/Receipts_Ingestion_Automation_Code.gs.md"],
+      ["projects/drive-tagging/Code.gs", "docs/Drive_Tagging_Automation_Code.gs.md"],
+      ["projects/knowledge-graph-ingestion/Code.gs", "docs/Knowledge_Graph_Automation_Code.gs.md"],
+      ["projects/writing-style-index/Code.gs", "docs/Writing_Style_Index_Automation_Code.gs.md"],
+    ];
+    const bomViolations: string[] = [];
+    const syncViolations: string[] = [];
+
+    for (const [codeRel, docRel] of pairs) {
+      const codeBuf = fs.readFileSync(path.join(repoRoot, codeRel));
+      const docBuf = fs.readFileSync(path.join(repoRoot, docRel));
+      if (codeBuf.length >= 3 && codeBuf[0] === 0xef && codeBuf[1] === 0xbb && codeBuf[2] === 0xbf) {
+        bomViolations.push(codeRel);
+      }
+      if (docBuf.length >= 3 && docBuf[0] === 0xef && docBuf[1] === 0xbb && docBuf[2] === 0xbf) {
+        bomViolations.push(docRel);
+      }
+      const codeText = codeBuf.toString("utf8").trim();
+      const docText = docBuf.toString("utf8");
+      const match = docText.match(/```(?:javascript|js)?\r?\n([\s\S]*?)```/);
+      if (!match || match[1]!.trim() !== codeText) {
+        syncViolations.push(`${docRel} out of sync with ${codeRel}`);
+      }
+    }
+    expect(bomViolations).toEqual([]);
+    expect(syncViolations).toEqual([]);
+  });
+
+  test("8. Consumer Manifest Parity: projects/*/appsscript.json declares Advanced Services used in Code.gs", async () => {
+    const servicePatterns: Array<[string, RegExp]> = [
+      ["drive", /\bDrive\.[A-Z]/],
+      ["gmail", /\bGmail\.[A-Z]/],
+      ["calendar", /\bCalendar\.[A-Z]/],
+      ["tasks", /\bTasks\.[A-Z]/],
+      ["sheets", /\bSheets\.[A-Z]/],
+    ];
+    const missing: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      const manifestPath = path.join(projectsRoot, entry.name, "appsscript.json");
+      if (!fs.existsSync(codePath) || !fs.existsSync(manifestPath)) continue;
+      const code = fs.readFileSync(codePath, "utf8");
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      const enabled = new Set<string>(
+        ((manifest.dependencies && manifest.dependencies.enabledAdvancedServices) || []).map((s: any) =>
+          String(s.serviceId || "").toLowerCase(),
+        ),
+      );
+      for (const [serviceId, pattern] of servicePatterns) {
+        if (pattern.test(code) && !enabled.has(serviceId)) {
+          missing.push(`${entry.name}: uses ${serviceId} Advanced Service but omits it from appsscript.json`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  test("9. Error Handling Guard: silent empty catch blocks do not increase beyond baseline", async () => {
+    const BASELINE_MAX_EMPTY_CATCHES = 18;
+    const emptyCatchRe = /catch\s*(?:\([^)]*\))?\s*\{\s*\}/g;
+    let total = 0;
+    const targets: string[] = [];
+    for (const f of fs.readdirSync(coreSrcDir)) {
+      if (/\.(js|gs)$/.test(f)) targets.push(path.join(coreSrcDir, f));
+    }
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (fs.existsSync(codePath)) targets.push(codePath);
+    }
+    for (const filePath of targets) {
+      const content = fs.readFileSync(filePath, "utf8");
+      const matches = content.match(emptyCatchRe);
+      if (matches) {
+        total += matches.length;
+      }
+    }
+    expect(total).toBeLessThanOrEqual(BASELINE_MAX_EMPTY_CATCHES);
+  });
+
+  test("10. Batch Write Guard: raw appendRow() calls do not increase beyond baseline", async () => {
+    const BASELINE_MAX_APPEND_ROWS = 26;
+    const violations: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (!fs.existsSync(codePath)) continue;
+      const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (/\.appendRow\s*\(/.test(line) && !line.trim().startsWith("//")) {
+          violations.push(`${entry.name}/Code.gs:${i + 1}: ${line.trim()}`);
+        }
+      }
+    }
+    expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_APPEND_ROWS);
+  });
+
+  test("11. Hardcoded Generative Model Literals Guard: count does not increase beyond baseline", async () => {
+    const BASELINE_MAX_MODEL_LITERALS = 38;
+    const allowlist = new Set(["gemini-decision-1"]);
+    const modelRe = /['"](gemini-\d+(?:\.\d+)?-[a-z0-9.-]+)['"]/g;
+    const violations: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (!fs.existsSync(codePath)) continue;
+      const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (line.trim().startsWith("//")) continue;
+        let m: RegExpExecArray | null;
+        while ((m = modelRe.exec(line)) !== null) {
+          if (!allowlist.has(m[1]!)) {
+            violations.push(`${entry.name}/Code.gs:${i + 1}: ${m[1]}`);
+          }
+        }
+      }
+    }
+    expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_MODEL_LITERALS);
+  });
 });
