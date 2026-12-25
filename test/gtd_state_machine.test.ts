@@ -1377,5 +1377,59 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       expect(alerts.length).toBe(1);
       expect(alerts[0].title).toBe("URGENT: GTD Paid Subscription Audit Failure");
     });
+
+    test("skips Not a Subscription, only re-surfaces Keep on newer Upcoming Renewal, preserves emailCount on resurface, and expands grid", () => {
+      // Header row 6 + 3 rows => maxRows = 9 (grid full before appending 1 new row).
+      const audit = makeAuditSheet(
+        [
+          ["notasub@store.test", "Retail", "Recurring Receipt", "$20.00", "Monthly", 1, "Old", "2026-12-01", "None", "2026-11-01", "2026-12-01", "Not a Subscription", "2026-12-01", "Ignore"],
+          ["keep-stale@cloud.test", "Stale Keep", "Upcoming Renewal", "$10.00", "Monthly", 1, "Old renewal", "2026-12-20", "None", "2026-11-01", "2026-12-20", "Keep", "2026-12-21", "Keep it"],
+          ["keep-new@cloud.test", "New Keep", "Recurring Receipt", "$10.00", "Monthly", 1, "Old", "2026-12-01", "None", "2026-11-01", "2026-12-01", "Keep", "2026-12-10", "Watch"],
+        ],
+        9
+      );
+
+      const threads = [
+        makeSubscriptionThread([
+          makePaidMsg({ from: "Retail <notasub@store.test>", subject: "Monthly charge $20.00", body: "Subscription receipt" }),
+          makePaidMsg({ from: "Stale Keep <keep-stale@cloud.test>", subject: "Upcoming renewal", body: "Your subscription renews on Jan 1 for $10.00", date: "2026-12-20T12:00:00Z" }),
+          makePaidMsg({ from: "New Keep <keep-new@cloud.test>", subject: "Subscription receipt", body: "Charged $10.00 monthly", date: "2026-12-22T12:00:00Z" }),
+          makePaidMsg({ from: "New Keep <keep-new@cloud.test>", subject: "Upcoming renewal", body: "Your subscription renews on Jan 1 for $12.00", date: "2026-12-23T12:00:00Z" }),
+          makePaidMsg({ from: "Brand New <new@paid.test>", subject: "Monthly charge $7.99", body: "Subscription receipt", date: "2026-12-24T12:00:00Z" }),
+        ]),
+      ];
+
+      const { gmail, calls } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+      const { context } = loadGtdContext({
+        SpreadsheetApp: { openById: () => makePaidSS(audit.sheet) },
+        GmailApp: gmail,
+      });
+
+      const res = context.runWeeklyPaidSubscriptionAudit();
+      expect(res.status).toBe("SUCCESS");
+      expect(res.skipped).toBe(2);
+      expect(res.resurfaced).toBe(1);
+      expect(res.updated).toBe(1);
+      expect(res.inserted).toBe(1);
+
+      // Base query runs when under the 250-thread cap (no redundant second RPC)
+      expect(calls.search.map((c) => c.q)).toEqual([
+        "newer_than:7d -in:spam -in:trash",
+      ]);
+
+      // Not a Subscription and stale Upcoming Renewal stay untouched
+      expect(audit.rows[0]![11]).toBe("Not a Subscription");
+      expect(audit.rows[1]![11]).toBe("Keep");
+
+      // Newer Upcoming Renewal re-surfaces Keep and preserves emailCount (both messages counted)
+      expect(audit.rows[2]![11]).toBe("Pending");
+      expect(audit.rows[2]![2]).toBe("Upcoming Renewal");
+      expect(audit.rows[2]![5]).toBe(2);
+      expect(audit.rows[2]![12]).toBe("");
+
+      // Grid expanded past maxRows = 9 to append new row at row 10
+      expect(audit.stats.insertRowsAfterCalls).toEqual([[9, 1]]);
+      expect(audit.rows[3]![0]).toBe("new@paid.test");
+    });
   });
 });

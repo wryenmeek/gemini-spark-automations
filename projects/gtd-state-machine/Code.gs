@@ -1234,14 +1234,29 @@ function loadExistingPaidSubscriptionIndex_(sheet) {
     if (!email) continue;
     byEmail[email] = {
       rowIndex: startRow + i,
-      firstSeen: row[9] || '',
+      signal: String(row[2] || '').trim(),
+      latestDate: String(row[7] || '').trim(),
+      firstSeen: String(row[9] || '').trim(),
       decision: String(row[11] || 'Pending').trim() || 'Pending',
-      decisionDate: row[12] || '',
+      decisionDate: String(row[12] || '').trim(),
       notes: String(row[13] || '')
     };
   }
 
   return { byEmail: byEmail };
+}
+
+/**
+ * Returns true if a detected signal should re-surface a skipped (Keep/Canceled/Not a Subscription) row.
+ * Price Increase always re-surfaces; Upcoming Renewal re-surfaces only when newer than the prior
+ * decision date and latest recorded date.
+ */
+function shouldResurfacePaidSignal_(existingEntry, signal, msgDateStr, resurfaceSet) {
+  if (!existingEntry || !resurfaceSet.has(signal)) return false;
+  if (signal === 'Price Increase') return true;
+  if (existingEntry.decisionDate && msgDateStr <= existingEntry.decisionDate) return false;
+  if (existingEntry.latestDate && msgDateStr <= existingEntry.latestDate) return false;
+  return true;
 }
 
 /**
@@ -1284,95 +1299,102 @@ function runWeeklyPaidSubscriptionAudit() {
 
     var aggregates = {};
     var budgetExpired = false;
-    var query = 'newer_than:7d -in:spam -in:trash';
+    var seenThreadIds = {};
+    var queries = ['newer_than:7d -in:spam -in:trash'];
 
-    for (var offset = 0; offset < GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS; offset += GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE) {
-      if (isBudgetExpired_(budget)) {
-        budgetExpired = true;
-        Logger.log('[BUDGET] Paid subscription audit budget reached at offset ' + offset);
-        break;
-      }
+    for (var qIdx = 0; qIdx < queries.length && !budgetExpired; qIdx++) {
+      var query = queries[qIdx];
 
-      var pageSize = Math.min(
-        GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE,
-        GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS - offset
-      );
-      var threads = GmailApp.search(query, offset, pageSize);
-      if (!threads || threads.length === 0) break;
-      var messagesByThread = GmailApp.getMessagesForThreads(threads) || [];
-
-      for (var t = 0; t < threads.length; t++) {
+      for (var offset = 0; offset < GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS; offset += GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE) {
         if (isBudgetExpired_(budget)) {
           budgetExpired = true;
-          Logger.log('[BUDGET] Paid subscription audit budget reached after ' + scannedThreads + ' threads');
+          Logger.log('[BUDGET] Paid subscription audit budget reached at offset ' + offset);
           break;
         }
-        scannedThreads++;
-        var messages = messagesByThread[t] || [];
 
-        for (var m = 0; m < messages.length; m++) {
-          var msg = messages[m];
-          var parsedSender = parseSenderAddress(msg.getFrom());
-          if (!parsedSender.email) continue;
+        var pageSize = Math.min(
+          GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE,
+          GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS - offset
+        );
+        var threads = GmailApp.search(query, offset, pageSize);
+        if (!threads || threads.length === 0) break;
+        var messagesByThread = GmailApp.getMessagesForThreads(threads) || [];
 
-          var msgSubject = String(msg.getSubject() || '');
-          var msgBody = typeof msg.getPlainBody === 'function' ? String(msg.getPlainBody() || '') : '';
-          var detected = classifyPaidSubscriptionSignal_(msgSubject, msgBody, parsedSender.email, parsedSender.name);
-          if (!detected) continue;
+        for (var t = 0; t < threads.length; t++) {
+          if (isBudgetExpired_(budget)) {
+            budgetExpired = true;
+            Logger.log('[BUDGET] Paid subscription audit budget reached after ' + scannedThreads + ' threads');
+            break;
+          }
+          var thread = threads[t];
+          var threadId = (thread && typeof thread.getId === 'function') ? thread.getId() : '';
+          if (threadId && seenThreadIds[threadId]) continue;
+          if (threadId) seenThreadIds[threadId] = true;
 
-          var existingEntry = existing.byEmail[parsedSender.email];
-          var shouldResurface = resurfaceSet.has(detected.signal);
-          if (existingEntry && skipSet.has(existingEntry.decision) && !shouldResurface) {
+          scannedThreads++;
+          var messages = messagesByThread[t] || [];
+
+          for (var m = 0; m < messages.length; m++) {
+            var msg = messages[m];
+            var parsedSender = parseSenderAddress(msg.getFrom());
+            if (!parsedSender.email) continue;
+
+            var msgSubject = String(msg.getSubject() || '');
+            var msgBody = typeof msg.getPlainBody === 'function' ? String(msg.getPlainBody() || '') : '';
+            var detected = classifyPaidSubscriptionSignal_(msgSubject, msgBody, parsedSender.email, parsedSender.name);
+            if (!detected) continue;
+
+            var existingEntry = existing.byEmail[parsedSender.email];
+            var msgDate = typeof msg.getDate === 'function' ? msg.getDate() : new Date();
+            var msgDateStr = Utilities.formatDate(msgDate, 'America/New_York', 'yyyy-MM-dd');
+            var matchedRule = matchSenderRule(msg, rules);
+            var ruleMatchLabel = matchedRule ? (matchedRule.ruleId + ' (' + matchedRule.ruleName + ')') : 'None';
+            var triggersResurface = Boolean(
+              existingEntry &&
+              skipSet.has(existingEntry.decision) &&
+              shouldResurfacePaidSignal_(existingEntry, detected.signal, msgDateStr, resurfaceSet)
+            );
+
             if (!aggregates[parsedSender.email]) {
-              aggregates[parsedSender.email] = { skipped: true };
+              aggregates[parsedSender.email] = {
+                resurfaced: false,
+                email: parsedSender.email,
+                name: parsedSender.name,
+                signal: detected.signal,
+                amount: detected.amount,
+                billingCycle: detected.billingCycle,
+                emailCount: 0,
+                latestSubject: msgSubject,
+                latestDateStr: msgDateStr,
+                latestDateMs: msgDate.getTime(),
+                senderRulesMatch: ruleMatchLabel
+              };
             }
-            continue;
-          }
 
-          var msgDate = typeof msg.getDate === 'function' ? msg.getDate() : new Date();
-          var msgDateStr = Utilities.formatDate(msgDate, 'America/New_York', 'yyyy-MM-dd');
-          var matchedRule = matchSenderRule(msg, rules);
-          var ruleMatchLabel = matchedRule ? (matchedRule.ruleId + ' (' + matchedRule.ruleName + ')') : 'None';
-
-          if (!aggregates[parsedSender.email] || aggregates[parsedSender.email].skipped) {
-            aggregates[parsedSender.email] = {
-              skipped: false,
-              resurfaced: Boolean(existingEntry && skipSet.has(existingEntry.decision) && shouldResurface),
-              email: parsedSender.email,
-              name: parsedSender.name,
-              signal: detected.signal,
-              amount: detected.amount,
-              billingCycle: detected.billingCycle,
-              emailCount: 0,
-              latestSubject: msgSubject,
-              latestDateStr: msgDateStr,
-              latestDateMs: msgDate.getTime(),
-              senderRulesMatch: ruleMatchLabel
-            };
-          }
-
-          var agg = aggregates[parsedSender.email];
-          agg.emailCount++;
-          if (msgDate.getTime() >= agg.latestDateMs) {
-            agg.latestDateMs = msgDate.getTime();
-            agg.latestDateStr = msgDateStr;
-            agg.latestSubject = msgSubject;
-            if (detected.amount) agg.amount = detected.amount;
-            if (detected.billingCycle !== 'Unknown') agg.billingCycle = detected.billingCycle;
-          }
-          if (resurfaceSet.has(detected.signal)) {
-            agg.signal = detected.signal;
-            if (existingEntry && skipSet.has(existingEntry.decision)) {
+            var agg = aggregates[parsedSender.email];
+            agg.emailCount++;
+            if (msgDate.getTime() >= agg.latestDateMs) {
+              agg.latestDateMs = msgDate.getTime();
+              agg.latestDateStr = msgDateStr;
+              agg.latestSubject = msgSubject;
+              if (detected.amount) agg.amount = detected.amount;
+              if (detected.billingCycle !== 'Unknown') agg.billingCycle = detected.billingCycle;
+            }
+            if (triggersResurface) {
+              agg.signal = detected.signal;
               agg.resurfaced = true;
             }
-          }
-          if (agg.senderRulesMatch === 'None' && ruleMatchLabel !== 'None') {
-            agg.senderRulesMatch = ruleMatchLabel;
+            if (agg.senderRulesMatch === 'None' && ruleMatchLabel !== 'None') {
+              agg.senderRulesMatch = ruleMatchLabel;
+            }
           }
         }
-      }
 
-      if (budgetExpired || threads.length < pageSize) break;
+        if (budgetExpired || threads.length < pageSize) break;
+        if (qIdx === 0 && offset + pageSize >= GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS) {
+          queries.push('newer_than:7d -in:spam -in:trash label:"financial receipts"');
+        }
+      }
     }
 
     var inserted = 0;
@@ -1383,53 +1405,50 @@ function runWeeklyPaidSubscriptionAudit() {
     var rowUpdates = [];
     var emails = Object.keys(aggregates).sort();
 
+    function buildPaidBaseCols_(record) {
+      return [
+        SparkCore.SheetKit.sanitizeCellValue(record.email),
+        SparkCore.SheetKit.sanitizeCellValue(record.name),
+        SparkCore.SheetKit.sanitizeCellValue(record.signal),
+        SparkCore.SheetKit.sanitizeCellValue(record.amount),
+        SparkCore.SheetKit.sanitizeCellValue(record.billingCycle),
+        record.emailCount,
+        SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
+        record.latestDateStr,
+        SparkCore.SheetKit.sanitizeCellValue(record.senderRulesMatch)
+      ];
+    }
+
     for (var e = 0; e < emails.length; e++) {
       var emailKey = emails[e];
       var record = aggregates[emailKey];
-      if (record.skipped) {
+      var prev = existing.byEmail[emailKey];
+
+      if (prev && skipSet.has(prev.decision) && !record.resurfaced) {
         skipped++;
         continue;
       }
 
-      var prev = existing.byEmail[emailKey];
       if (prev) {
         var nextDecision = record.resurfaced ? 'Pending' : prev.decision;
         if (record.resurfaced) resurfaced++;
-        var updatedRow = [
-          SparkCore.SheetKit.sanitizeCellValue(record.email),
-          SparkCore.SheetKit.sanitizeCellValue(record.name),
-          SparkCore.SheetKit.sanitizeCellValue(record.signal),
-          SparkCore.SheetKit.sanitizeCellValue(record.amount),
-          SparkCore.SheetKit.sanitizeCellValue(record.billingCycle),
-          record.emailCount,
-          SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
-          record.latestDateStr,
-          SparkCore.SheetKit.sanitizeCellValue(record.senderRulesMatch),
-          prev.firstSeen || todayStr,
+        var updatedRow = buildPaidBaseCols_(record).concat([
+          SparkCore.SheetKit.sanitizeCellValue(prev.firstSeen || todayStr),
           todayStr,
-          nextDecision,
-          record.resurfaced ? '' : prev.decisionDate,
+          SparkCore.SheetKit.sanitizeCellValue(nextDecision),
+          SparkCore.SheetKit.sanitizeCellValue(record.resurfaced ? '' : prev.decisionDate),
           SparkCore.SheetKit.sanitizeCellValue(prev.notes)
-        ];
+        ]);
         rowUpdates.push({ rowIndex: prev.rowIndex, values: updatedRow });
         updated++;
       } else {
-        newRows.push([
-          SparkCore.SheetKit.sanitizeCellValue(record.email),
-          SparkCore.SheetKit.sanitizeCellValue(record.name),
-          SparkCore.SheetKit.sanitizeCellValue(record.signal),
-          SparkCore.SheetKit.sanitizeCellValue(record.amount),
-          SparkCore.SheetKit.sanitizeCellValue(record.billingCycle),
-          record.emailCount,
-          SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
-          record.latestDateStr,
-          SparkCore.SheetKit.sanitizeCellValue(record.senderRulesMatch),
+        newRows.push(buildPaidBaseCols_(record).concat([
           todayStr,
           todayStr,
           'Pending',
           '',
           ''
-        ]);
+        ]));
         inserted++;
       }
     }
