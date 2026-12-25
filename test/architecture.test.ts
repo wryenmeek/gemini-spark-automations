@@ -430,4 +430,103 @@ describe("SparkCore Architecture Guardrails", () => {
     }
     expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_MODEL_LITERALS);
   });
+
+  test("12. Documentation Triad Coverage Guard: projects/*/Code.gs without a matching *_Code.gs.md mirror do not increase", () => {
+    const BASELINE_MAX_UNMIRRORED = 2;
+    const docsDir = path.join(repoRoot, "docs");
+    const docFiles = fs.readdirSync(docsDir);
+    const unmirrored: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (!fs.existsSync(codePath)) continue;
+      const normalized = entry.name.toLowerCase().replace(/-/g, "_");
+      const hasMirror = docFiles.some((f) => {
+        const lower = f.toLowerCase();
+        return lower.endsWith("_code.gs.md") && lower.includes(normalized.split("_")[0]!);
+      });
+      if (!hasMirror) unmirrored.push(entry.name);
+    }
+    expect(unmirrored.length).toBeLessThanOrEqual(BASELINE_MAX_UNMIRRORED);
+  });
+
+  test("13. N+1 Gmail RPC Guard: raw thread.getMessages() calls do not increase beyond baseline", () => {
+    const BASELINE_MAX_THREAD_GET_MESSAGES = 5;
+    const violations: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (!fs.existsSync(codePath)) continue;
+      const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (/\.getMessages\s*\(\s*\)/.test(line) && !line.trim().startsWith("//")) {
+          violations.push(`${entry.name}/Code.gs:${i + 1}: ${line.trim()}`);
+        }
+      }
+    }
+    expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_THREAD_GET_MESSAGES);
+  });
+
+  test("14. Batch Append Guard: raw .setValues() calls do not increase beyond baseline", () => {
+    const BASELINE_MAX_SET_VALUES = 25;
+    const violations: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (!fs.existsSync(codePath)) continue;
+      const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (/\.setValues\s*\(/.test(line) && !line.trim().startsWith("//")) {
+          violations.push(`${entry.name}/Code.gs:${i + 1}: ${line.trim()}`);
+        }
+      }
+    }
+    expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_SET_VALUES);
+  });
+
+  test("15. Formula-Injection Sanitization Guard: projects using batchAppendRows without sanitizeCellValue do not increase", () => {
+    const BASELINE_MAX_UNSANITIZED_BATCH_APPEND = 1;
+    const violations: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (!fs.existsSync(codePath)) continue;
+      const code = fs.readFileSync(codePath, "utf8");
+      if (code.includes("batchAppendRows") && !code.includes("sanitizeCellValue")) {
+        violations.push(`${entry.name}/Code.gs uses batchAppendRows without sanitizeCellValue`);
+      }
+    }
+    expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_UNSANITIZED_BATCH_APPEND);
+  });
+
+  test("16. Execution Budget & PAUSED Gate Guard: gtd-state-machine audit handlers enforce PAUSED and budget checks", () => {
+    const code = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.gs"), "utf8");
+    for (const fnName of ["runWeeklySubscriptionAudit", "runWeeklyPaidSubscriptionAudit"]) {
+      const start = code.indexOf(`function ${fnName}()`);
+      expect(start).toBeGreaterThan(-1);
+      const nextFn = code.indexOf("\nfunction ", start + 1);
+      const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+      expect(body).toContain("SYSTEM_STATE_MACHINE");
+      expect(body).toContain("createExecutionBudget");
+      expect(body).toContain("isBudgetExpired_");
+    }
+  });
+
+  test("17. Telemetry & Alert Wiring Guard: gtd-state-machine audit handlers log Run_Telemetry and raise task alerts", () => {
+    const code = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.gs"), "utf8");
+    for (const fnName of ["runWeeklySubscriptionAudit", "runWeeklyPaidSubscriptionAudit"]) {
+      const start = code.indexOf(`function ${fnName}()`);
+      expect(start).toBeGreaterThan(-1);
+      const nextFn = code.indexOf("\nfunction ", start + 1);
+      const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+      expect(body).toContain("logRunTelemetry_");
+      expect(body).toContain("createTaskAlert");
+    }
+  });
 });
