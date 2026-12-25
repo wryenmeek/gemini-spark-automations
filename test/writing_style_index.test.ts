@@ -1606,3 +1606,86 @@ describe("Writing Style Index — folder date-cutoff exclusions (#21)", () => {
     expect(context.isFolderExcludedByCutoff("1kTNBcq1JIztGdxVUMWW8loiKoweQtdub", {}, cutoffs)).toBe(false);
   });
 });
+
+describe("Writing Style Index — reopened #8/#10 regression checks", () => {
+  test("testDryRun() succeeds on happy path with Tasks and read-only service probes (#8)", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const calls: string[] = [];
+    const { context, logs } = loadWritingStyle({
+      ss,
+      mocks: {
+        Tasks: {
+          Tasklists: {
+            list: () => {
+              calls.push("Tasks.Tasklists.list");
+              return { items: [{ id: "@default" }] };
+            },
+          },
+        },
+        Drive: {
+          Revisions: {
+            list: () => {
+              calls.push("Drive.Revisions.list");
+              return { revisions: [] };
+            },
+          },
+          Comments: {
+            list: () => {
+              calls.push("Drive.Comments.list");
+              return { comments: [] };
+            },
+          },
+        },
+        Gmail: {
+          Users: {
+            Messages: {
+              list: () => {
+                calls.push("Gmail.Users.Messages.list");
+                return { messages: [] };
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(() => context.testDryRun()).not.toThrow();
+    expect(calls).toContain("Tasks.Tasklists.list");
+    expect(calls).toContain("Drive.Revisions.list");
+    expect(calls).toContain("Drive.Comments.list");
+    expect(calls).toContain("Gmail.Users.Messages.list");
+    expect(logs.some((l) => l.includes("ERROR"))).toBe(false);
+  });
+
+  test("isCurrentUserAuthor rejects mismatched emailAddress even when displayName matches (#10)", () => {
+    const { context } = loadWritingStyle();
+    const cfg = { PRIMARY_USER_EMAIL: OWNER, AUTHOR_DISPLAY_NAMES: ["Wryen Meek"] };
+    expect(context.isCurrentUserAuthor({ displayName: "Wryen Meek", emailAddress: "other@example.com" }, cfg)).toBe(false);
+    expect(context.isCurrentUserAuthor({ displayName: "Wryen Meek", emailAddress: OWNER }, cfg)).toBe(true);
+    expect(context.isCurrentUserAuthor({ displayName: "Wryen Meek" }, cfg)).toBe(true);
+    expect(context.isCurrentUserAuthor({ me: true, emailAddress: "other@example.com" }, cfg)).toBe(true);
+  });
+
+  test("listRevisionAuthors appends null sentinel when truncated at MAX_REVISION_PAGES (#10)", () => {
+    let pageCalls = 0;
+    const { context } = loadWritingStyle({
+      mocks: {
+        Drive: {
+          Revisions: {
+            list: () => {
+              pageCalls++;
+              return {
+                nextPageToken: `tok-${pageCalls}`,
+                revisions: [{ id: String(pageCalls), lastModifyingUser: { emailAddress: OWNER } }],
+              };
+            },
+          },
+        },
+      },
+    });
+    const authors = context.listRevisionAuthors("BIG_FILE");
+    expect(pageCalls).toBe(10);
+    expect(authors[authors.length - 1]).toBeNull();
+  });
+});

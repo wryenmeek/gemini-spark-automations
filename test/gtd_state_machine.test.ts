@@ -1015,4 +1015,157 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       expect(telemetry.rows[1]![8]).toBe(proto + "docs.google.com/spreadsheets/d/" + GTD_CONTROL_PLANE_ID + "/edit");
     });
   });
+
+  describe("Issue #1 gaps: extraction fallback, Calendar sync & weekly log rotation", () => {
+    test("ensureGtdCalendarEventForThread deduplicates on privateExtendedProperty gtdThreadId", () => {
+      const inserted: any[] = [];
+      const existingByQuery: Record<string, any[]> = {};
+      const { context } = loadGtdContext({
+        Calendar: {
+          Events: {
+            list: (_calId: string, opts: any) => ({
+              items: existingByQuery[opts.privateExtendedProperty] || [],
+            }),
+            insert: (ev: any) => {
+              inserted.push(ev);
+              existingByQuery[`gtdThreadId=${ev.extendedProperties.private.gtdThreadId}`] = [ev];
+              return ev;
+            },
+          },
+        },
+      });
+
+      const first = context.ensureGtdCalendarEventForThread(
+        "thr-123",
+        "Design Review",
+        "2026-12-26T15:00:00Z",
+        "2026-12-26T15:30:00Z",
+        "From: alice@example.com",
+      );
+      const second = context.ensureGtdCalendarEventForThread(
+        "thr-123",
+        "Design Review",
+        "2026-12-26T15:00:00Z",
+        "2026-12-26T15:30:00Z",
+        "From: alice@example.com",
+      );
+      expect(inserted.length).toBe(1);
+      expect(first.extendedProperties.private.gtdThreadId).toBe("thr-123");
+      expect(second.extendedProperties.private.gtdThreadId).toBe("thr-123");
+    });
+
+    test("ensureWeeklyLogSheet creates GTD_Log_YYYY-Www and registers in Weekly_Log_Registry", () => {
+      const registryRows: any[][] = [["Week", "Name", "ID", "URL", "Created"]];
+      const createdTabs: Record<string, any[][]> = {};
+      let movedToFolderId: string | null = null;
+      const registrySheet = {
+        getLastRow: () => registryRows.length,
+        getMaxRows: () => 50,
+        getMaxColumns: () => 10,
+        insertRowsAfter: () => {},
+        insertColumnsAfter: () => {},
+        getRange: (r: number, c: number, nr: number, nc: number) => ({
+          setNumberFormat: () => {},
+          setValues: (vals: any[][]) => {
+            for (const row of vals) registryRows.push(row);
+          },
+        }),
+      };
+      const parentSS = {
+        getSheetByName: (name: string) => (name === "Weekly_Log_Registry" ? registrySheet : null),
+      };
+      const fakeLogSS = {
+        getId: () => "new-log-id",
+        getUrl: () => "https://docs.google.com/spreadsheets/d/new-log-id/edit",
+        getSheetByName: (name: string) => (createdTabs[name] ? { getLastRow: () => createdTabs[name]!.length, appendRow: (r: any[]) => createdTabs[name]!.push(r) } : null),
+        insertSheet: (name: string) => {
+          createdTabs[name] = [];
+          return { getLastRow: () => createdTabs[name]!.length, appendRow: (r: any[]) => createdTabs[name]!.push(r) };
+        },
+      };
+      const { context } = loadGtdContext({
+        SpreadsheetApp: { create: () => fakeLogSS },
+        DriveApp: {
+          getFileById: () => ({ moveTo: (f: any) => { movedToFolderId = f.id; } }),
+          getFolderById: (id: string) => ({ id }),
+        },
+      });
+      const out = context.ensureWeeklyLogSheet(parentSS, {});
+      expect(out.getId()).toBe("new-log-id");
+      expect(createdTabs.Execution_Log?.length).toBe(1);
+      expect(createdTabs.State_Transitions?.length).toBe(1);
+      expect(movedToFolderId).toBeTruthy();
+      expect(registryRows.length).toBe(2);
+      expect(registryRows[1]![1]).toMatch(/^GTD_Log_\d{4}-W\d{2}$/);
+    });
+
+    test("processInboxThread_ invokes gemini-2.5-flash fallback when confidence is below threshold", () => {
+      const fetchedUrls: string[] = [];
+      const insertedEvents: any[] = [];
+      const { context } = loadGtdContext({
+        UrlFetchApp: {
+          fetch: (url: string) => {
+            fetchedUrls.push(url);
+            if (url.includes("gemini-decision-1")) {
+              return {
+                getResponseCode: () => 200,
+                getContentText: () => JSON.stringify({
+                  choices: [{ answer: "next_action", probabilities: { next_action: 0.55 } }],
+                }),
+              };
+            }
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify({
+                candidates: [{
+                  content: {
+                    parts: [{
+                      text: JSON.stringify({
+                        gtd_state: "scheduled",
+                        requires_google_task: false,
+                        requires_calendar_event: true,
+                        event_title: "Kickoff Call",
+                        event_start: "2026-12-27T16:00:00Z",
+                        event_end: "2026-12-27T16:30:00Z",
+                      }),
+                    }],
+                  },
+                }],
+                usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 18 },
+              }),
+            };
+          },
+        },
+        GmailApp: {
+          getUserLabelByName: (name: string) => ({ getName: () => name }),
+          createLabel: (name: string) => ({ getName: () => name }),
+        },
+        Calendar: {
+          Events: {
+            list: () => ({ items: [] }),
+            insert: (ev: any) => {
+              insertedEvents.push(ev);
+              return ev;
+            },
+          },
+        },
+      });
+      const fakeThread = {
+        getId: () => "thr-fallback-1",
+        getMessages: () => [{ getSubject: () => "Kickoff Call", getFrom: () => "bob@example.com", getPlainBody: () => "Let's meet tomorrow" }],
+        getLabels: () => [],
+        addLabel: () => {},
+        removeLabel: () => {},
+        moveToArchive: () => {},
+      };
+      const result = context.processInboxThread_(fakeThread, [], "test-key", { CONFIDENCE_THRESHOLD: "0.85" });
+      expect(fetchedUrls.some((u) => u.includes("gemini-2.5-flash"))).toBe(true);
+      expect(result.executionRow[4]).toBe("Extraction_Fallback");
+      expect(result.executionRow[5]).toBe("gemini-2.5-flash");
+      expect(result.executionRow[8]).toBe("GTD/Scheduled");
+      expect(result.executionRow[10]).toBe(42);
+      expect(result.executionRow[11]).toBe(18);
+      expect(insertedEvents.length).toBe(1);
+    });
+  });
 });

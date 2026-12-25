@@ -504,13 +504,35 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
   };
   var targetState = stateMap[decision.gtd_state] || 'GTD/Next-Action';
   var threshold = parseFloat(configMap.CONFIDENCE_THRESHOLD || String(GTD_CONFIG.CONFIDENCE_THRESHOLD));
-  var tier = (decision.confidence < threshold || decision.requires_calendar_event || decision.requires_google_task)
-    ? 'Extraction_Fallback'
-    : 'Decisions_API';
+  var needsFallback = decision.confidence < threshold || decision.requires_calendar_event || decision.requires_google_task;
+  var tier = needsFallback ? 'Extraction_Fallback' : 'Decisions_API';
+  var modelUsed = 'gemini-decision-1';
+  var fallback = null;
+  var inputTokens = 0;
+  var outputTokens = 0;
+
+  if (needsFallback) {
+    fallback = callGeminiExtractionFallback_(emailText, apiKey, configMap.EXTRACTION_MODEL || 'gemini-2.5-flash');
+    if (fallback) {
+      modelUsed = fallback.model || 'gemini-2.5-flash';
+      inputTokens = fallback.inputTokens || 0;
+      outputTokens = fallback.outputTokens || 0;
+      if (fallback.gtd_state && stateMap[fallback.gtd_state]) {
+        targetState = stateMap[fallback.gtd_state];
+      }
+    }
+  }
 
   applyExclusiveGtdLabel(thread, targetState);
-  if (decision.requires_google_task) {
-    ensureGtdTaskForThread(threadId, subject, null, 'From: ' + sender);
+  if (decision.requires_google_task || (fallback && fallback.requires_google_task)) {
+    var taskTitle = (fallback && fallback.task_title) || subject;
+    ensureGtdTaskForThread(threadId, taskTitle, null, 'From: ' + sender);
+  }
+  if ((decision.requires_calendar_event || (fallback && fallback.requires_calendar_event)) && typeof Calendar !== 'undefined') {
+    var eventTitle = (fallback && fallback.event_title) || subject;
+    var eventStart = (fallback && fallback.event_start) || null;
+    var eventEnd = (fallback && fallback.event_end) || null;
+    ensureGtdCalendarEventForThread(threadId, eventTitle, eventStart, eventEnd, 'From: ' + sender);
   }
   if (String(configMap.AUTO_ARCHIVE_MATCHED || 'TRUE').toUpperCase() === 'TRUE') {
     thread.moveToArchive();
@@ -523,13 +545,13 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
       SparkCore.SheetKit.sanitizeCellValue(subject),
       SparkCore.SheetKit.sanitizeCellValue(sender),
       tier,
-      'gemini-decision-1',
+      modelUsed,
       JSON.stringify(decision.probabilities),
       decision.confidence,
       targetState,
       'Labeled ' + targetState,
-      0,
-      0,
+      inputTokens,
+      outputTokens,
       decision.latencyMs
     ],
     transitionRow: [
@@ -538,10 +560,82 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
       SparkCore.SheetKit.sanitizeCellValue(subject),
       'Inbox',
       targetState,
-      tier + ' (gemini-decision-1)',
+      tier + ' (' + modelUsed + ')',
       'Auto-Triaged (' + tier + ')'
     ]
   };
+}
+
+/**
+ * Tier 2 fallback: calls gemini-2.5-flash for structured JSON extraction when
+ * Decisions API confidence is below threshold or a Task/Calendar event is needed.
+ */
+function callGeminiExtractionFallback_(emailText, apiKey, model) {
+  var targetModel = model || 'gemini-2.5-flash';
+  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + targetModel + ':generateContent?key=' + encodeURIComponent(apiKey);
+  var prompt =
+    'Extract GTD triage JSON with keys: gtd_state (next_action|waiting_for|scheduled|someday|done), ' +
+    'requires_google_task (boolean), requires_calendar_event (boolean), task_title (string|null), ' +
+    'event_title (string|null), event_start (ISO string|null), event_end (ISO string|null).\n\n' +
+    emailText;
+
+  try {
+    var resp = UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      muteHttpExceptions: true,
+      payload: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.0 }
+      })
+    });
+    if (resp.getResponseCode() !== 200) {
+      Logger.log('[WARN] Gemini extraction fallback HTTP ' + resp.getResponseCode());
+      return null;
+    }
+    var data = JSON.parse(resp.getContentText() || '{}');
+    var rawText = (data.candidates && data.candidates[0] && data.candidates[0].content &&
+      data.candidates[0].content.parts && data.candidates[0].content.parts[0] &&
+      data.candidates[0].content.parts[0].text) || '{}';
+    var parsed = JSON.parse(rawText);
+    var usage = data.usageMetadata || {};
+    parsed.model = targetModel;
+    parsed.inputTokens = usage.promptTokenCount || 0;
+    parsed.outputTokens = usage.candidatesTokenCount || 0;
+    return parsed;
+  } catch (err) {
+    Logger.log('[WARN] Gemini extraction fallback failed: ' + err.message);
+    return null;
+  }
+}
+
+/**
+ * Idempotently creates a Google Calendar event keyed by extendedProperties.private.gtdThreadId.
+ */
+function ensureGtdCalendarEventForThread(threadId, summary, startIso, endIso, description) {
+  if (!threadId || typeof Calendar === 'undefined' || !Calendar.Events) return null;
+  try {
+    var existing = Calendar.Events.list('primary', {
+      privateExtendedProperty: 'gtdThreadId=' + threadId,
+      singleEvents: false,
+      maxResults: 5
+    });
+    if (existing && existing.items && existing.items.length > 0) {
+      return existing.items[0];
+    }
+    var startDate = startIso ? new Date(startIso) : new Date(Date.now() + 24 * 60 * 60 * 1000);
+    var endDate = endIso ? new Date(endIso) : new Date(startDate.getTime() + 30 * 60 * 1000);
+    return Calendar.Events.insert({
+      summary: summary || 'GTD Scheduled Item',
+      description: (description ? description + '\n' : '') + '[GTD-Thread: ' + threadId + ']',
+      start: { dateTime: startDate.toISOString() },
+      end: { dateTime: endDate.toISOString() },
+      extendedProperties: { private: { gtdThreadId: String(threadId) } }
+    }, 'primary');
+  } catch (err) {
+    Logger.log('[WARN] ensureGtdCalendarEventForThread failed for ' + threadId + ': ' + err.message);
+    return null;
+  }
 }
 
 function getCompletedGtdTaskThreadIds_() {
@@ -575,10 +669,56 @@ function readSystemConfig_(ss) {
   return map;
 }
 
+function getIsoWeekKey_(date) {
+  var d = date ? new Date(date.getTime()) : new Date();
+  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+  var yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  var weekNo = Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
+  return d.getUTCFullYear() + '-W' + (weekNo < 10 ? '0' : '') + weekNo;
+}
+
 function ensureWeeklyLogSheet(ss, configMap) {
   var sheetId = configMap.CURRENT_WEEK_LOG_SHEET_ID;
-  if (!sheetId) return null;
-  return SpreadsheetApp.openById(sheetId);
+  if (sheetId) {
+    return SpreadsheetApp.openById(sheetId);
+  }
+  if (!GTD_CONFIG.LOGS_FOLDER_ID || typeof DriveApp === 'undefined') return null;
+
+  var weekKey = getIsoWeekKey_(new Date());
+  var logName = 'GTD_Log_' + weekKey;
+  var logSs = SpreadsheetApp.create(logName);
+  var execSheet = logSs.getSheetByName('Execution_Log') || logSs.insertSheet('Execution_Log');
+  if (execSheet.getLastRow() === 0) {
+    execSheet.appendRow([
+      'Timestamp', 'Thread ID', 'Subject', 'Sender', 'Tier', 'Model',
+      'Probabilities', 'Confidence', 'Target State', 'Action',
+      'Input Tokens', 'Output Tokens', 'Latency Ms'
+    ]);
+  }
+  var transSheet = logSs.getSheetByName('State_Transitions') || logSs.insertSheet('State_Transitions');
+  if (transSheet.getLastRow() === 0) {
+    transSheet.appendRow(['Timestamp', 'Thread ID', 'Subject', 'From', 'To', 'Reason', 'Outcome']);
+  }
+
+  try {
+    var file = DriveApp.getFileById(logSs.getId());
+    var folder = DriveApp.getFolderById(GTD_CONFIG.LOGS_FOLDER_ID);
+    file.moveTo(folder);
+  } catch (err) {
+    Logger.log('[WARN] Could not move weekly log into LOGS_FOLDER_ID: ' + err.message);
+  }
+
+  var registry = ss.getSheetByName('Weekly_Log_Registry');
+  if (registry) {
+    SparkCore.SheetKit.batchAppendRows(registry, [[
+      weekKey,
+      logName,
+      logSs.getId(),
+      logSs.getUrl(),
+      new Date().toISOString()
+    ]]);
+  }
+  return logSs;
 }
 
 /**

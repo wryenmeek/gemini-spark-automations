@@ -432,24 +432,6 @@ function runScanBatch() {
         continue;
       }
 
-      // Zero-Token Self-Referential Style Artifact & Calendar Auto-Reply Gatekeeper
-      if (isExcludedTitlePrefix(fileName, config.EXCLUDED_TITLE_PREFIXES)) {
-        rejectedRows.push([
-          fileName,
-          todayStr,
-          'Wryen Meek / Automated System',
-          'Zero-Token Gatekeeper Filter',
-          'Self & Operations',
-          'Self-Referential Style Artifact / Calendar Auto-Reply',
-          'Structured Reference / Template',
-          'Functional & Objective',
-          'Excluded by title prefix (self-referential style guide, corpus sample, or calendar auto-reply).',
-          fileUrl,
-          'Excluded [FolderID:' + parentId + ']'
-        ]);
-        continue;
-      }
-
       // Zero-Token Folder & Title Gatekeeper
       if (
         isFolderExcluded(file, config.EXCLUDED_FOLDER_IDS) ||
@@ -708,9 +690,10 @@ function runScanBatch() {
     }
     // A quota, auth or transient halt leaves the backfill cursor before the file it stopped on, so that file is retried.
     const keepBackfillCursor = haltReason === 'quota' || haltReason === 'auth' || haltReason === 'transient';
+    const hasPendingBackfillToken = !!scriptProps.getProperty('BACKFILL_CONTINUATION_TOKEN');
     const backfillRemaining = historicalFiles
       ? (keepBackfillCursor ? true : saveBackfillCursor(scriptProps, historicalFiles))
-      : false;
+      : hasPendingBackfillToken;
     const madeProgress = rejectedRows.length + masterRows.length + queueRows.length > 0;
     if (haltReason === 'quota') {
       clearBackfillContinuationTriggers();
@@ -718,7 +701,7 @@ function runScanBatch() {
     } else if (haltReason === 'auth') {
       clearBackfillContinuationTriggers();
       Logger.log('[HALT] Gemini API key/auth error; continuation chain stopped. Cursors kept for the next scheduled run.');
-    } else if ((!deltaExhausted || backfillRemaining) && madeProgress) {
+    } else if ((!deltaExhausted || backfillRemaining) && (madeProgress || haltReason === 'budget')) {
       scheduleBackfillContinuation(config.CONTINUATION_DELAY_MS || 60 * 1000);
     } else {
       clearBackfillContinuationTriggers();
@@ -937,6 +920,10 @@ function listRevisionAuthors(fileId) {
       pageToken = res ? res.nextPageToken : null;
       pages++;
     } while (pageToken && pages < MAX_REVISION_PAGES);
+    if (pageToken) {
+      // Truncated revision history: do not silently classify as SOLE_AUTHOR.
+      users.push(null);
+    }
     return users;
   } catch (e) {
     Logger.log('[AUTHORSHIP] Drive.Revisions.list unavailable for ' + fileId + ': ' + e.toString());
@@ -945,13 +932,16 @@ function listRevisionAuthors(fileId) {
 }
 
 /**
- * True when a Drive user object is Wryen: me flag, primary email, or a configured display name.
+ * True when a Drive user object is Wryen: me flag, primary email, or a configured display name
+ * (only when Drive omits emailAddress).
  */
 function isCurrentUserAuthor(user, config) {
   if (!user) return false;
   if (user.me === true) return true;
   const email = String((config && config.PRIMARY_USER_EMAIL) || DEFAULT_CONFIG.PRIMARY_USER_EMAIL).toLowerCase();
-  if (user.emailAddress && String(user.emailAddress).toLowerCase() === email) return true;
+  if (user.emailAddress) {
+    return String(user.emailAddress).toLowerCase() === email;
+  }
   const names = ((config && config.AUTHOR_DISPLAY_NAMES) || DEFAULT_CONFIG.AUTHOR_DISPLAY_NAMES || [])
     .map(function(n) { return String(n).toLowerCase(); });
   return !!user.displayName && names.indexOf(String(user.displayName).toLowerCase()) !== -1;
@@ -997,7 +987,7 @@ function syncApprovedReviewsFromQueue() {
           strategicNotes: row[9]
         };
 
-        masterSheet.appendRow([
+        appendRowsInBatch(masterSheet, [[
           title,
           year,
           classification.audience,
@@ -1007,7 +997,7 @@ function syncApprovedReviewsFromQueue() {
           classification.exemplaryQuote,
           url,
           classification.strategicNotes
-        ]);
+        ]]);
 
         try {
           const approvedFile = DriveApp.getFileById(fileId);
