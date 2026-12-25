@@ -283,4 +283,22 @@ describe("SparkCore Architecture Guardrails", () => {
       expect(excluded).toContain(kw);
     }
   });
+
+  test("6. Dynamic Model Ladder Guard: consumer projects do not bypass SparkCore.GeminiFleet with direct :generateContent calls", async () => {
+    const violations: string[] = [];
+    const projectsRoot = path.join(repoRoot, "projects");
+    for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      if (!fs.existsSync(codePath)) continue;
+      const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (line.includes(":generateContent")) {
+          violations.push(`${entry.name}/Code.gs:${i + 1}: ${line.trim()}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });
