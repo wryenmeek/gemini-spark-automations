@@ -1433,4 +1433,86 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       expect(audit.rows[3]![0]).toBe("new@paid.test");
     });
   });
+
+  test("callGeminiDecisionsApi sends POST /v1beta/decisions with x-goog-api-key and parses answers + usage", () => {
+    let capturedUrl = "";
+    let capturedOpts: any = null;
+
+    const { context } = loadGtdContext({
+      UrlFetchApp: {
+        fetch: (url: string, opts: any) => {
+          capturedUrl = url;
+          capturedOpts = opts;
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                answers: {
+                  gtd_state: {
+                    type: "choice",
+                    choice: "done",
+                    confidence: 0.96,
+                    probabilities: { done: 0.96, someday: 0.03, next_action: 0.01 },
+                  },
+                  requires_calendar_event: {
+                    type: "noul",
+                    noul: 0.02,
+                    confidence: 0.98,
+                  },
+                  requires_google_task: {
+                    type: "noul",
+                    noul: 0.05,
+                    confidence: 0.95,
+                  },
+                },
+                usage: {
+                  total_input_tokens: 412,
+                  total_output_tokens: 0,
+                  total_tokens: 412,
+                },
+              }),
+          };
+        },
+      },
+    });
+
+    const res = context.callGeminiDecisionsApi("Subject: Monthly statement", "test_api_key");
+
+    expect(capturedUrl).toBe("https://generativelanguage.googleapis.com/v1beta/decisions");
+    expect(capturedOpts.method).toBe("post");
+    expect(capturedOpts.contentType).toBe("application/json");
+    expect(capturedOpts.headers["x-goog-api-key"]).toBe("test_api_key");
+
+    const body = JSON.parse(capturedOpts.payload);
+    expect(body.model).toBe("gemini-decision-1");
+    expect(body.input).toBe("Subject: Monthly statement");
+    expect(body.questions.gtd_state.type).toBe("choice");
+    expect(typeof body.questions.gtd_state.instructions).toBe("string");
+    expect(body.questions.gtd_state.criteria.next_action).toBeDefined();
+    expect(body.questions.requires_calendar_event.type).toBe("noul");
+    expect(body.questions.requires_google_task.type).toBe("noul");
+
+    expect(res.gtd_state).toBe("done");
+    expect(res.confidence).toBe(0.96);
+    expect(res.probabilities).toEqual({ done: 0.96, someday: 0.03, next_action: 0.01 });
+    expect(res.requires_calendar_event).toBe(false);
+    expect(res.requires_google_task).toBe(false);
+    expect(res.inputTokens).toBe(412);
+    expect(res.outputTokens).toBe(0);
+  });
+
+  test("callGeminiDecisionsApi throws descriptive error on non-200 response", () => {
+    const { context } = loadGtdContext({
+      UrlFetchApp: {
+        fetch: () => ({
+          getResponseCode: () => 404,
+          getContentText: () => '{"error":{"code":404,"message":"Not Found"}}',
+        }),
+      },
+    });
+
+    expect(() => context.callGeminiDecisionsApi("Test email", "test_api_key")).toThrow(
+      'Decisions API failed [404]: {"error":{"code":404,"message":"Not Found"}}'
+    );
+  });
 });
