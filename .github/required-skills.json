@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "pattern": "projects/**",
+      "required_skills": ["code-review", "tdd"],
+      "enforcement": "advisory",
+      "reason": "Apps Script production pipelines require code review and test coverage checks."
+    },
+    {
+      "pattern": "core/**",
+      "required_skills": ["code-review", "tdd"],
+      "enforcement": "advisory",
+      "reason": "SparkCore shared library changes affect all production pipelines."
+    }
+  ]
+}
