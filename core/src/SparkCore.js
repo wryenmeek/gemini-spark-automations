@@ -113,17 +113,17 @@ function getSecondsUntilUtcMidnight() {
   return fleet.getSecondsUntilUtcMidnight();
 }
 function isDiscoverableModelName(modelName) {
-  var fleet = _getFleet();
+  var fleet = getFleet_();
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
   return fleet.isDiscoverableModelName(modelName);
 }
 function callDecisionsAPI(input, questions, apiKey, options) {
-  var fleet = _getFleet();
+  var fleet = getFleet_();
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
   return fleet.callDecisionsAPI(input, questions, apiKey, options);
 }
 function getChoiceDecision(results, questionId) {
-  var fleet = _getFleet();
+  var fleet = getFleet_();
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
   return fleet.getChoiceDecision(results, questionId);
 }

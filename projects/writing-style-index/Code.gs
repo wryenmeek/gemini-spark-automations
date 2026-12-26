@@ -512,7 +512,9 @@ function runScanBatch() {
         if (isOwned) {
           try {
             tagAsAiGenerated(fileId, 'gemini_decision', []);
-          } catch (_tagErr) {}
+          } catch (_tagErr) {
+            Logger.log('[WARN] tagAsAiGenerated failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+          }
         }
         rejectedRows.push([
           fileName,
