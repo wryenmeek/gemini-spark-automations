@@ -680,4 +680,58 @@ describe("SparkCore Architecture Guardrails", () => {
     expect(gtdTestSource).not.toContain("function runWeeklyAudit_(policy)");
     expect(gtdTestSource).not.toContain("runWeeklyAudit_");
   });
+
+  test("22. Docs Line-Ending & Line-1 Hygiene Guard: Entity_Extraction docs have no CRLF or trailing whitespace on line 1", () => {
+    const targets = [
+      "docs/Entity_Extraction_Automation_Code.gs.md",
+      "docs/Entity_Extraction_QA_Procedures.md",
+    ];
+    for (const rel of targets) {
+      const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+      expect(content.startsWith("\uFEFF")).toBe(false);
+      const firstLine = content.split("\n")[0] ?? "";
+      expect(firstLine.endsWith("\r")).toBe(false);
+      expect(firstLine).toBe(firstLine.trimEnd());
+    }
+  });
+
+  test("23. Index Section 3 Category Numbering Guard: numbered category headings in 00_GEMINI_SPARK_INDEX.md are unique or share a Section 2 subgraph", () => {
+    const content = fs.readFileSync(path.join(repoRoot, "docs/00_GEMINI_SPARK_INDEX.md"), "utf8");
+    const sec2Start = content.indexOf("## 2.");
+    const sec3Start = content.indexOf("## 3.");
+    const sec4Start = content.indexOf("## 4.");
+    expect(sec2Start).toBeGreaterThan(-1);
+    expect(sec3Start).toBeGreaterThan(sec2Start);
+    expect(sec4Start).toBeGreaterThan(sec3Start);
+
+    const sec2 = content.slice(sec2Start, sec3Start);
+    const sec3 = content.slice(sec3Start, sec4Start);
+
+    const subgraphTitles = new Map<string, string>();
+    for (const m of sec2.matchAll(/subgraph\s+\w+\["(\d+)\.\s*([^"]+)"\]/g)) {
+      subgraphTitles.set(m[1]!, m[2]!);
+    }
+
+    const labelsByNumber = new Map<string, Set<string>>();
+    for (const m of sec3.matchAll(/^\|\s*\*\*(\d+)\.\s*([^*]+?)\*\*\s*\|/gm)) {
+      const num = m[1]!;
+      const label = m[2]!.trim();
+      const set = labelsByNumber.get(num) ?? new Set<string>();
+      set.add(label);
+      labelsByNumber.set(num, set);
+    }
+
+    expect(labelsByNumber.size).toBeGreaterThan(0);
+
+    const conflicts: string[] = [];
+    for (const [num, labels] of labelsByNumber.entries()) {
+      if (labels.size <= 1) continue;
+      const subgraphTitle = subgraphTitles.get(num) ?? "";
+      const unmatched = [...labels].filter((label) => !subgraphTitle.includes(label));
+      if (unmatched.length > 0) {
+        conflicts.push(`Category ${num} has conflicting labels: ${[...labels].join(", ")}`);
+      }
+    }
+    expect(conflicts).toEqual([]);
+  });
 });

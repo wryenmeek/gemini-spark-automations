@@ -1,4 +1,4 @@
-﻿Quality Assurance & Validation Procedures: Universal Entity & Schema Extraction Pipeline
+Quality Assurance & Validation Procedures: Universal Entity & Schema Extraction Pipeline
 * System Location: Google Drive / gemini-spark & local project /Users/wryen/Documents/Gemini/entity-extraction-automation
 * Technical Spec: Entity_Extraction_Automation_Code.gs.md
 * Governing Standard: Automation_Architecture_Learnings_and_Best_Practices.md
