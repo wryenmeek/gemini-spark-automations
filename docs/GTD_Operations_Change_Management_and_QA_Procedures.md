@@ -4,7 +4,7 @@ This document covers operational controls, change management, and QA verificatio
 
 ## 1. Operational Architecture
 - **Tier 1 (Deterministic):** `loadSenderRules()` and `matchSenderRule()` evaluate `Sender_Rules` and enforce mutually exclusive `GTD/*` labels (`applyExclusiveGtdLabel()`).
-- **Tier 2 (Decisions API):** `callGeminiDecisionsApi()` classifies unmatched threads via `gemini-decision-1`.
+- **Tier 2 (Decisions API):** `callGeminiDecisionsApi()` delegates to `SparkCore.callDecisionsAPI()` to classify unmatched threads via `gemini-decision-1`, inheriting Pacific-midnight daily-quota 429 ban tracking and normalized `HTTP_<code>` error reasons.
 - **Tier 2 Fallback (Dynamic Model Ladder):** When confidence is below `CONFIDENCE_THRESHOLD` or a Task/Calendar event is required, `callGeminiExtractionFallback_()` delegates structured JSON extraction to `SparkCore.GeminiFleet.callGeminiAPI()`.
 - **Idempotent Sync:**
   - Google Tasks: `ensureGtdTaskForThread()` deduplicates via `[GTD-Thread: <threadId>]`.
