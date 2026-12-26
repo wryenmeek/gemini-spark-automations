@@ -52,7 +52,7 @@ var GeminiFleet = (function() {
     return !EXCLUDED_KEYWORDS.some(function(keyword) { return lower.includes(keyword); });
   }
 
-  // Gemini Decisions API (`:decide`) model: classification answers with 0 output tokens.
+  // Gemini Decisions API (`/v1beta/decisions`) model: classification answers with 0 output tokens.
   const DECISIONS_MODEL = "gemini-decision-1";
 
   /**
@@ -536,16 +536,16 @@ var GeminiFleet = (function() {
   }
 
   /**
-   * Calls the Gemini Decisions API (`models/<model>:decide`), which answers classification
-   * questions with 0 output tokens. Request and response follow the shape used by
-   * projects/gtd-state-machine (`decisionsConfig.questions` in, `decisionsResult` out).
+   * Calls the Gemini Decisions API (`/v1beta/decisions`), which answers classification
+   * questions with 0 output tokens. Request and response follow the `/v1beta/decisions`
+   * schema (`{ model, input, questions }` in, `{ answers, usage }` out).
    *
-   * Never throws: returns { ok: true, model, latencyMs, results } on HTTP 200 with a
-   * `decisionsResult` object, otherwise { ok: false, reason, status? } so callers can fall
+   * Never throws: returns { ok: true, model, latencyMs, results, usage? } on HTTP 200 with an
+   * `answers` object, otherwise { ok: false, reason, status? } so callers can fall
    * back to their generative path. A daily-quota 429 bans the model until Pacific midnight
    * (shared with callGeminiAPI), and banned models are skipped without a network call.
    */
-  function callDecisionsAPI(contents, questions, apiKey, options) {
+  function callDecisionsAPI(input, questions, apiKey, options) {
     options = options || {};
     const model = String(options.model || DECISIONS_MODEL).trim().replace(/^models\//, "");
     if (!apiKey) return { ok: false, reason: "NO_API_KEY" };
@@ -553,7 +553,7 @@ var GeminiFleet = (function() {
     if (isModelDailyExhausted(model)) return { ok: false, reason: "DAILY_QUOTA_BANNED" };
     if (typeof UrlFetchApp === "undefined") return { ok: false, reason: "NO_URLFETCH" };
 
-    const url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":decide";
+    const url = "https://generativelanguage.googleapis.com/v1beta/decisions";
     const start = Date.now();
     try {
       const response = UrlFetchApp.fetch(url, {
@@ -562,7 +562,7 @@ var GeminiFleet = (function() {
         headers: {
           "x-goog-api-key": apiKey
         },
-        payload: JSON.stringify({ contents: contents, decisionsConfig: { questions: questions } }),
+        payload: JSON.stringify({ model: model, input: input, questions: questions }),
         muteHttpExceptions: true
       });
       const code = response.getResponseCode();
@@ -578,11 +578,17 @@ var GeminiFleet = (function() {
         return { ok: false, reason: "HTTP_" + code, status: code };
       }
       const json = JSON.parse(text);
-      const results = json && json.decisionsResult;
+      const results = json && json.answers;
       if (!results || typeof results !== "object") {
         return { ok: false, reason: "MALFORMED_RESPONSE", status: code };
       }
-      return { ok: true, model: model, latencyMs: Date.now() - start, results: results };
+      return {
+        ok: true,
+        model: model,
+        latencyMs: Date.now() - start,
+        results: results,
+        usage: json && json.usage && typeof json.usage === "object" ? json.usage : {}
+      };
     } catch (e) {
       if (typeof Logger !== "undefined") {
         Logger.log('[DECISIONS] Exception calling "' + model + '": ' + e.toString());
@@ -592,7 +598,7 @@ var GeminiFleet = (function() {
   }
 
   /**
-   * Reads one choiceQuestion answer from a Decisions API result.
+   * Reads one choice answer from a Decisions API `/v1beta/decisions` `answers` map.
    * Returns { selectedOptionId, confidence, probabilities } or null when the answer is
    * missing or malformed, so callers never mistake a parse gap for a real answer.
    * A confidence that is missing or outside 0.0 - 1.0 also returns null: the live scale is not
@@ -600,12 +606,12 @@ var GeminiFleet = (function() {
    */
   function getChoiceDecision(results, questionId) {
     const answer = results && results[questionId];
-    if (!answer || typeof answer.selectedOptionId !== "string" || !answer.selectedOptionId) return null;
+    if (!answer || typeof answer.choice !== "string" || !answer.choice) return null;
     if (answer.confidence === undefined || answer.confidence === null || answer.confidence === "") return null;
     const confidence = Number(answer.confidence);
     if (!isFinite(confidence) || confidence < 0 || confidence > 1) return null;
     return {
-      selectedOptionId: answer.selectedOptionId,
+      selectedOptionId: answer.choice,
       confidence: confidence,
       probabilities: answer.probabilities && typeof answer.probabilities === "object" ? answer.probabilities : {}
     };

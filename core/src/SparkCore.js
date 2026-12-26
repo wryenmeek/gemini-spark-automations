@@ -117,10 +117,10 @@ function isDiscoverableModelName(modelName) {
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
   return fleet.isDiscoverableModelName(modelName);
 }
-function callDecisionsAPI(contents, questions, apiKey, options) {
+function callDecisionsAPI(input, questions, apiKey, options) {
   var fleet = _getFleet();
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
-  return fleet.callDecisionsAPI(contents, questions, apiKey, options);
+  return fleet.callDecisionsAPI(input, questions, apiKey, options);
 }
 function getChoiceDecision(results, questionId) {
   var fleet = _getFleet();

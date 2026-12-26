@@ -179,24 +179,25 @@ describe("GeminiFleet discovery filter (issue #3)", () => {
   });
 });
 
-describe("GeminiFleet.callDecisionsAPI (gemini-decision-1 :decide)", () => {
-  const questions = { q: { choiceQuestion: { options: [{ id: "a", description: "A" }] } } };
-  const contents = [{ parts: [{ text: "hello" }] }];
+describe("GeminiFleet.callDecisionsAPI (gemini-decision-1 /v1beta/decisions)", () => {
+  const questions = { q: { type: "choice", instructions: "Pick one.", criteria: { a: "A" } } };
+  const input = "hello";
 
-  test("posts decisionsConfig to :decide with header auth and returns decisionsResult", () => {
+  test("posts model/input/questions to /v1beta/decisions with header auth and returns answers", () => {
     const { context, calls } = loadContext(() => ({
       code: 200,
-      body: { decisionsResult: { q: { selectedOptionId: "a", confidence: 0.93, probabilities: { a: 0.93 } } } },
+      body: { answers: { q: { choice: "a", confidence: 0.93, probabilities: { a: 0.93 } } }, usage: { total_input_tokens: 12, total_output_tokens: 0 } },
     }));
-    const res = context.SparkCore.callDecisionsAPI(contents, questions, "secret-key");
+    const res = context.SparkCore.callDecisionsAPI(input, questions, "secret-key");
 
     expect(res.ok).toBe(true);
     expect(res.model).toBe("gemini-decision-1");
+    expect(res.usage).toEqual({ total_input_tokens: 12, total_output_tokens: 0 });
     expect(calls.length).toBe(1);
-    expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:decide");
+    expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/decisions");
     expect(calls[0]!.url).not.toContain("key=");
     expect(calls[0]!.options.headers["x-goog-api-key"]).toBe("secret-key");
-    expect(JSON.parse(calls[0]!.options.payload)).toEqual({ contents, decisionsConfig: { questions } });
+    expect(JSON.parse(calls[0]!.options.payload)).toEqual({ model: "gemini-decision-1", input, questions });
     expect(context.SparkCore.getChoiceDecision(res.results, "q")).toEqual({
       selectedOptionId: "a",
       confidence: 0.93,
@@ -218,10 +219,10 @@ describe("GeminiFleet.callDecisionsAPI (gemini-decision-1 :decide)", () => {
     ];
     for (const [handler, reason] of cases) {
       const { context } = loadContext(handler);
-      expect(context.GeminiFleet.callDecisionsAPI(contents, questions, "k")).toEqual(expect.objectContaining({ ok: false, reason }));
+      expect(context.GeminiFleet.callDecisionsAPI(input, questions, "k")).toEqual(expect.objectContaining({ ok: false, reason }));
     }
     const { context, calls } = loadContext(() => ({ code: 200, body: {} }));
-    expect(context.GeminiFleet.callDecisionsAPI(contents, questions, "").reason).toBe("NO_API_KEY");
+    expect(context.GeminiFleet.callDecisionsAPI(input, questions, "").reason).toBe("NO_API_KEY");
     expect(calls.length).toBe(0);
   });
 
@@ -229,11 +230,11 @@ describe("GeminiFleet.callDecisionsAPI (gemini-decision-1 :decide)", () => {
     const { context, calls, props } = loadContext(() => ({ code: 429, body: "Quota exceeded: requests per day limit: 0" }));
     const fleet = context.GeminiFleet;
 
-    expect(fleet.callDecisionsAPI(contents, questions, "k").reason).toBe("DAILY_QUOTA");
+    expect(fleet.callDecisionsAPI(input, questions, "k").reason).toBe("DAILY_QUOTA");
     expect(fleet.isModelDailyExhausted("gemini-decision-1")).toBe(true);
     expect(props["DAILY_EXHAUSTED_gemini-decision-1"]).toBeDefined();
 
-    expect(fleet.callDecisionsAPI(contents, questions, "k").reason).toBe("DAILY_QUOTA_BANNED");
+    expect(fleet.callDecisionsAPI(input, questions, "k").reason).toBe("DAILY_QUOTA_BANNED");
     expect(calls.length).toBe(1);
   });
 
@@ -243,17 +244,17 @@ describe("GeminiFleet.callDecisionsAPI (gemini-decision-1 :decide)", () => {
     expect(get(undefined, "q")).toBeNull();
     expect(get({}, "q")).toBeNull();
     expect(get({ q: { confidence: 0.9 } }, "q")).toBeNull();
-    expect(get({ q: { selectedOptionId: "a" } }, "q")).toBeNull();
+    expect(get({ q: { choice: "a" } }, "q")).toBeNull();
   });
 
   test("getChoiceDecision returns null when confidence is outside 0.0 - 1.0", () => {
     const { context } = loadContext(() => ({ code: 404, body: "" }));
     const get = context.GeminiFleet.getChoiceDecision;
     for (const bad of [55, 95, 1.01, -0.1, "high", null, Number.NaN]) {
-      expect(get({ q: { selectedOptionId: "a", confidence: bad } }, "q")).toBeNull();
+      expect(get({ q: { choice: "a", confidence: bad } }, "q")).toBeNull();
     }
     for (const good of [0, 0.5, 1, "0.9"]) {
-      expect(get({ q: { selectedOptionId: "a", confidence: good } }, "q")?.confidence).toBe(Number(good));
+      expect(get({ q: { choice: "a", confidence: good } }, "q")?.confidence).toBe(Number(good));
     }
   });
 });
@@ -262,8 +263,8 @@ describe("GeminiFleet.callDecisionsAPI (gemini-decision-1 :decide)", () => {
 // writing-style-index pipeline
 // ---------------------------------------------------------------------------
 
-function decideResponse(selectedOptionId: string, confidence: number) {
-  return { code: 200, body: { decisionsResult: { rule1_authorship: { selectedOptionId, confidence, probabilities: {} } } } };
+function decideResponse(choice: string, confidence: number) {
+  return { code: 200, body: { answers: { rule1_authorship: { choice, confidence, probabilities: {} } } } };
 }
 
 describe("writing-style-index prescreenRule1WithDecisions", () => {
@@ -275,7 +276,7 @@ describe("writing-style-index prescreenRule1WithDecisions", () => {
     return { verdict, calls: loaded.calls, logs: loaded.logs, loaded };
   }
 
-  test("shadow mode calls :decide and logs the verdict but returns null", () => {
+  test("shadow mode calls /v1beta/decisions and logs the verdict but returns null", () => {
     const run = prescreen(() => decideResponse("ai_generated", 0.97), (p) => (p["RULE1_DECISIONS_PRESCREEN"] = "shadow"));
     expect(run.verdict).toBeNull();
     expect(run.calls.length).toBe(1);
@@ -294,9 +295,12 @@ describe("writing-style-index prescreenRule1WithDecisions", () => {
   test("a confident ai_generated answer is a Rule 1 rejection", () => {
     const { verdict, calls } = prescreen(() => decideResponse("ai_generated", 0.97));
     expect(verdict).toEqual({ isAiGenerated: true, hasAmbiguity: false, selected: "ai_generated", confidence: 0.97 });
-    expect(calls.map((c) => c.url.split("/models/")[1])).toEqual(["gemini-decision-1:decide"]);
+    expect(calls.map((c) => c.url)).toEqual(["https://generativelanguage.googleapis.com/v1beta/decisions"]);
     const body = JSON.parse(calls[0]!.options.payload);
-    expect(body.decisionsConfig.questions.rule1_authorship.choiceQuestion.options.map((o: any) => o.id)).toEqual([
+    expect(body.questions.rule1_authorship.type).toBe("choice");
+    expect(typeof body.questions.rule1_authorship.instructions).toBe("string");
+    expect(body.questions.rule1_authorship.instructions.length).toBeGreaterThan(0);
+    expect(Object.keys(body.questions.rule1_authorship.criteria)).toEqual([
       "human_authored",
       "ai_generated",
       "ambiguous",
@@ -317,7 +321,7 @@ describe("writing-style-index prescreenRule1WithDecisions", () => {
 
   test("errors, missing answers, a missing key, or the off switch return null (full extraction path)", () => {
     expect(prescreen(() => ({ code: 503, body: "unavailable" })).verdict).toBeNull();
-    expect(prescreen(() => ({ code: 200, body: { decisionsResult: {} } })).verdict).toBeNull();
+    expect(prescreen(() => ({ code: 200, body: { answers: {} } })).verdict).toBeNull();
     const noKey = prescreen(() => decideResponse("ai_generated", 0.99), (p) => delete p["GEMINI_API_KEY"]);
     expect(noKey.verdict).toBeNull();
     expect(noKey.calls.length).toBe(0);
@@ -406,8 +410,8 @@ describe("writing-style-index scanAndIndexWritingSamples with the Rule 1 pre-scr
     let searchCount = 0;
     const loaded = loadContext(
       (url, options) => {
-        if (url.includes(":decide")) {
-          const text: string = JSON.parse(options.payload).contents[0].parts[0].text;
+        if (url.includes("/v1beta/decisions")) {
+          const text: string = JSON.parse(options.payload).input;
           return decide(text.split("\n")[0]!.replace("Document Title: ", ""));
         }
         if (url.includes(":generateContent")) {
@@ -454,7 +458,7 @@ describe("writing-style-index scanAndIndexWritingSamples with the Rule 1 pre-scr
     return {
       sheets,
       logs: loaded.logs,
-      decideCalls: loaded.calls.filter((c) => endpoint(c) === "decide").length,
+      decideCalls: loaded.calls.filter((c) => c.url.includes("/v1beta/decisions")).length,
       generateCalls: loaded.calls.filter((c) => endpoint(c) === "generateContent").length,
     };
   }

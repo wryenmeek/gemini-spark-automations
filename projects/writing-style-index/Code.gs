@@ -1546,7 +1546,7 @@ function classifySampleWithGemini(textContent, documentTitle, config, budget) {
  * Only an 'ai_generated' answer at or above AI_REJECTION_CONFIDENCE_THRESHOLD (System_Config,
  * independent of CONFIDENCE_THRESHOLD) skips extraction; lower-confidence AI or 'ambiguous'
  * answers set hasAmbiguity so the sample still gets extracted but routes to Review_Queue.
- * RULE1_DECISIONS_PRESCREEN = 'shadow' calls :decide and logs the verdict but returns null, so a
+ * RULE1_DECISIONS_PRESCREEN = 'shadow' calls /v1beta/decisions and logs the verdict but returns null, so a
  * live test can compare verdicts with full extraction before the pre-screen acts on any file.
  * After the first failed call in a run (other than a daily-quota ban, which the ban itself skips),
  * the pre-screen stays off for the rest of that run, so a wrong endpoint or a per-minute limit
@@ -1563,19 +1563,19 @@ function prescreenRule1WithDecisions(textContent, documentTitle, config) {
 
   const questions = {
     rule1_authorship: {
-      choiceQuestion: {
-        options: [
-          { id: 'human_authored', description: "Prose written by Wryen Meek in Wryen's own first-person voice." },
-          { id: 'ai_generated', description: 'LLM/GenAI output, automated transcript, AI-drafted legal or regulatory filing or cross-reference table, templated strategy/remediation memo, or text referring to Wryen in the third person (e.g. Mr. Meek, Geoffrey Wryen Meek).' },
-          { id: 'ambiguous', description: 'Co-authored, boilerplate charter, AI-assisted, or human authorship uncertain.' }
-        ]
+      type: 'choice',
+      instructions: 'Classify the authorship of this document sample for Rule 1 style-index screening.',
+      criteria: {
+        human_authored: "Prose written by Wryen Meek in Wryen's own first-person voice.",
+        ai_generated: 'LLM/GenAI output, automated transcript, AI-drafted legal or regulatory filing or cross-reference table, templated strategy/remediation memo, or text referring to Wryen in the third person (e.g. Mr. Meek, Geoffrey Wryen Meek).',
+        ambiguous: 'Co-authored, boilerplate charter, AI-assisted, or human authorship uncertain.'
       }
     }
   };
-  const contents = [{ parts: [{ text: 'Document Title: ' + documentTitle + '\n\nText Sample:\n' + textContent }] }];
+  const input = 'Document Title: ' + documentTitle + '\n\nText Sample:\n' + textContent;
 
   try {
-    const res = SparkCore.callDecisionsAPI(contents, questions, apiKey);
+    const res = SparkCore.callDecisionsAPI(input, questions, apiKey);
     const answer = res && res.ok ? SparkCore.getChoiceDecision(res.results, 'rule1_authorship') : null;
     if (!answer) {
       const reason = res && res.reason ? res.reason : 'NO_ANSWER';
