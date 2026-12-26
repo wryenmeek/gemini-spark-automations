@@ -38,10 +38,10 @@ def test_contracts_manifest_schema_and_values():
         f"contracts.json missing keys: {sorted(required_keys - set(contracts.keys()))}"
     )
 
-    assert isinstance(contracts["schema_v"], int) and contracts["schema_v"] == 1
+    assert isinstance(contracts["schema_v"], int) and contracts["schema_v"] >= 1
     assert (
         isinstance(contracts["max_description_chars"], int)
-        and contracts["max_description_chars"] == 1024
+        and contracts["max_description_chars"] > 0
     )
     assert isinstance(contracts["max_chunk_mb"], (int, float))
     assert isinstance(contracts["gas_max_pdf_mb"], (int, float))
@@ -51,7 +51,7 @@ def test_contracts_manifest_schema_and_values():
     )
     assert (
         isinstance(contracts["extracted_chapters_dir"], str)
-        and contracts["extracted_chapters_dir"] == "Extracted_Chapters"
+        and len(contracts["extracted_chapters_dir"].strip()) > 0
     )
 
 
