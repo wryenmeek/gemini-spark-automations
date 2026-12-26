@@ -1,17 +1,86 @@
 {
-  "version": 1,
   "rules": [
     {
-      "pattern": "projects/**",
-      "required_skills": ["code-review", "tdd"],
-      "enforcement": "advisory",
-      "reason": "Apps Script production pipelines require code review and test coverage checks."
+      "pattern": "contracts.json",
+      "required_skills": [
+        "domain-modeling"
+      ],
+      "enforcement": "advisory"
     },
     {
-      "pattern": "core/**",
-      "required_skills": ["code-review", "tdd"],
-      "enforcement": "advisory",
-      "reason": "SparkCore shared library changes affect all production pipelines."
+      "pattern": "tests/**/*.py",
+      "required_skills": [
+        "tdd"
+      ],
+      "enforcement": "advisory"
+    },
+    {
+      "pattern": "scripts/*.py",
+      "required_skills": [
+        "code-review",
+        "setup-matt-pocock-skills",
+        "ce-simplify-code"
+      ],
+      "enforcement": "advisory"
+    },
+    {
+      "pattern": "test/*.ts",
+      "required_skills": [
+        "tdd",
+        "code-review",
+        "setup-matt-pocock-skills"
+      ],
+      "enforcement": "advisory"
+    },
+    {
+      "pattern": "index.ts",
+      "required_skills": [
+        "code-review",
+        "setup-matt-pocock-skills"
+      ],
+      "enforcement": "advisory"
+    },
+    {
+      "pattern": "core/*.js",
+      "required_skills": [
+        "code-review",
+        "setup-matt-pocock-skills",
+        "ce-simplify-code",
+        "codebase-design"
+      ],
+      "enforcement": "advisory"
+    },
+    {
+      "pattern": "projects/*/*.gs",
+      "required_skills": [
+        "code-review",
+        "setup-matt-pocock-skills",
+        "ce-simplify-code"
+      ],
+      "enforcement": "advisory"
+    },
+    {
+      "pattern": "*.sh",
+      "required_skills": [
+        "code-review",
+        "setup-matt-pocock-skills"
+      ],
+      "enforcement": "advisory"
+    },
+    {
+      "pattern": ".github/workflows/*.{yml,yaml}",
+      "required_skills": [
+        "local-action-verification"
+      ],
+      "enforcement": "advisory"
+    },
+    {
+      "pattern": "*.md",
+      "required_skills": [
+        "ce-doc-review",
+        "writing-for-agents"
+      ],
+      "enforcement": "advisory"
     }
   ]
 }
