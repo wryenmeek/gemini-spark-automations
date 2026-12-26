@@ -682,6 +682,19 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(text).toContain("Welcome to Slide 1");
       expect(text).toContain("Key Architecture Objectives");
     });
+
+    test("isFolderExcluded logs [WARN] via Logger.log when getParents throws", () => {
+      const { context, logs } = loadCoreContext();
+      const throwingFile = {
+        getParents: () => {
+          throw new Error("Drive permission denied");
+        },
+      };
+
+      const excluded = context.DriveUtils.isFolderExcluded(throwingFile, ["folder_abc"]);
+      expect(excluded).toBe(false);
+      expect(logs.some((msg) => msg.includes("[WARN]") && msg.includes("Drive permission denied"))).toBe(true);
+    });
   });
 
   // -------------------------------------------------------------

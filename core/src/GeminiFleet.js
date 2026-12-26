@@ -169,7 +169,11 @@ var GeminiFleet = (function() {
 
       DEFAULT_MODEL_LADDER.forEach(function(m) {
         if (cache) {
-          try { cache.remove("DAILY_EXHAUSTED_" + m); } catch (_) {}
+          try {
+            cache.remove("DAILY_EXHAUSTED_" + m);
+          } catch (e) {
+            if (typeof Logger !== "undefined") Logger.log('[WARN] Failed to remove cache entry for "' + m + '": ' + e.toString());
+          }
         }
       });
 
@@ -180,9 +184,17 @@ var GeminiFleet = (function() {
           Object.keys(allProps).forEach(function(k) {
             if (k.indexOf("DAILY_EXHAUSTED_") === 0) {
               if (cache) {
-                try { cache.remove(k); } catch (_) {}
+                try {
+                  cache.remove(k);
+                } catch (e) {
+                  if (typeof Logger !== "undefined") Logger.log('[WARN] Failed to remove cache entry "' + k + '": ' + e.toString());
+                }
               }
-              try { props.deleteProperty(k); } catch (_) {}
+              try {
+                props.deleteProperty(k);
+              } catch (e) {
+                if (typeof Logger !== "undefined") Logger.log('[WARN] Failed to delete script property "' + k + '": ' + e.toString());
+              }
             }
           });
         }
@@ -267,7 +279,11 @@ var GeminiFleet = (function() {
                   cache.put(cacheKey, JSON.stringify(discovered), 21600); // 6 hours
                 }
               }
-            } catch (_) {}
+            } catch (e) {
+              if (typeof Logger !== "undefined") {
+                Logger.log("[WARN] CacheService put failed for discovered models: " + e.toString());
+              }
+            }
             if (typeof Logger !== "undefined") {
               Logger.log("[MODEL_DISCOVERY] Discovered " + discovered.length + " Gemini models: [" + discovered.join(", ") + "]");
             }
