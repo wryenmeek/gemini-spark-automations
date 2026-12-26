@@ -404,7 +404,11 @@ var SheetKit = (function() {
       if (typeof PropertiesService !== "undefined" && typeof PropertiesService.getScriptProperties === "function") {
         scriptProps = PropertiesService.getScriptProperties();
       }
-    } catch (_e) {}
+    } catch (e) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[WARN] Failed to access ScriptProperties for spooling: " + e.toString());
+      }
+    }
 
     let spooledRows = [];
     if (scriptProps) {

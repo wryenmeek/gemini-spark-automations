@@ -134,7 +134,11 @@ var DriveMetadata = (function() {
       if (parsedExisting) {
         existing = parsedExisting;
       }
-    } catch (_e) {}
+    } catch (e) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[WARN] Failed to read existing Drive metadata for file " + fileId + ": " + e.toString());
+      }
+    }
 
     const merged = Object.assign({}, existing, metadata);
     const hasTagInput = Array.isArray(existing.tags) || Array.isArray(metadata.tags) || Array.isArray(extraTags);
