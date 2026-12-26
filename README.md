@@ -8,14 +8,14 @@ This repository contains the production source code, unit tests, clasp bindings,
 ├── core/                                     # SparkCore: Reusable Google Apps Script Library
 │   ├── appsscript.json                       # Standalone Library manifest & scopes
 │   ├── .clasp.json                           # Clasp configuration for standalone deployment
+│   ├── index.js                              # CommonJS / module entry point
 │   └── src/
-│       ├── GeminiFleet.js                    # Full-fleet model discovery, Flash-first ladder, 429 daily quota tracking
+│       ├── GeminiFleet.js                    # Full-fleet model discovery, Flash-first ladder, 429 daily quota tracking, Decisions API
 │       ├── DriveMetadata.js                  # Direct-to-storage Schema v1 JSONL file descriptions (zero-token screening)
 │       ├── DriveUtils.js                     # Safe doc creation, recursive BFS crawler, 25+ char ID extraction
 │       ├── SheetKit.js                       # Queue deduplication, float year & Excel date normalizers, chunked appends
 │       ├── Harness.js                        # 4-minute execution timer budget supervisor & error dispatching
-│       ├── SparkCore.js                      # Cohesive namespace & direct facade methods
-│       └── index.js                          # CommonJS / module entry point
+│       └── SparkCore.js                      # Cohesive namespace & direct facade methods
 ├── projects/                                 # Production Pipeline Implementations
 │   ├── receipts-ingestion/                   # Zero-token Gmail-to-Drive financial receipts pipeline
 │   ├── writing-style-index/                  # Tone & prose analysis, rejection learning, monthly taxonomy clustering
@@ -29,7 +29,14 @@ This repository contains the production source code, unit tests, clasp bindings,
 │   └── prechunk_oversized_books.py           # Legacy rulebook prechunker engine
 ├── spark-wheels/                             # Airgapped Python Wheel Depot & Offline Runner
 ├── docs/                                     # Engineering Specifications, SOPs & Governance Rubrics
-│   └── IMPLEMENTATION_PLAN.md                # System Architecture, Subsystem Requirements & CI Design
+│   ├── IMPLEMENTATION_PLAN.md                # System Architecture, Subsystem Requirements & CI Design
+│   ├── adr/                                  # Architectural Decision Records (0001–0009)
+│   └── agents/                               # Issue tracker, triage labels & domain doc conventions
+├── contracts.json                            # Shared cross-tier constants (GAS & Python)
+├── GLOSSARY.md                               # Canonical domain terminology
+├── AGENTS.md                                 # Agent navigation, commands, guardrails & Infigraph caveats
+├── CLAUDE.md                                 # Pointer to AGENTS.md
+├── .github/required-skills.json              # Antigravity Guard skill governance rules
 ├── test/
 │   ├── core.test.ts                          # SparkCore unit tests
 │   ├── apps_script.test.ts                   # Production pipeline regression tests
@@ -54,7 +61,7 @@ This repository contains the production source code, unit tests, clasp bindings,
 
 ### 1. `GeminiFleet`
 - **Dynamic Full-Fleet Discovery:** Queries `GET /v1beta/models`, keeps only `gemini-*` chat models (dropping `embedding`, `image`, `tts`, `lyria`, `robotics`, Live/audio and Decisions endpoints), and ranks candidate models Flash-first (`2.5-flash` -> `2.5-flash-lite` -> `3.5-flash` -> `2.5-pro` -> `4-argon`).
-- **Canonical Model Ladder (`DEFAULT_MODEL_LADDER`):** Exports the centralized 18-tier model prioritization ladder, accessible via `SparkCore.DEFAULT_MODEL_LADDER` and `SparkCore.getDynamicModelLadder(apiKey, configLadder)`.
+- **Canonical Model Ladder (`DEFAULT_MODEL_LADDER`):** Exports the centralized 10-entry Flash-first model prioritization ladder, accessible via `SparkCore.DEFAULT_MODEL_LADDER` and `SparkCore.getDynamicModelLadder(apiKey, configLadder)`.
 - **429 Quota Tracking:** Distinguishes transient per-minute rate limits (RPM) from hard daily exhaustion (RPD). Automatically bans exhausted models across `CacheService` and `ScriptProperties` until midnight Pacific time, when the Gemini daily quota resets.
 - **Decisions API Seam (`/v1beta/decisions`):** Exposes `SparkCore.callDecisionsAPI(input, questions, apiKey, options)` and `SparkCore.getChoiceDecision(results, questionId)` for 0-output-token classification calls (`gemini-decision-1`), sharing the same Pacific-midnight daily-quota 429 ban tracking as `callGeminiAPI`.
 - **Failover Cascade:** Automatically cascades across fallback models when quotas are exhausted, injecting `_modelUsed` provenance onto returned JSON.
