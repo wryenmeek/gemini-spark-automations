@@ -646,4 +646,32 @@ describe("SparkCore Architecture Guardrails", () => {
 
     enforceRatchet("core-manifest-service-scope-parity", violations);
   });
+
+  test("19. Execution Budget & PAUSED Gate Guard: gtd-state-machine audit runner enforces PAUSED and budget checks", () => {
+    const code = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.gs"), "utf8");
+    const start = code.indexOf("function runWeeklyAudit_(policy)");
+    expect(start).toBeGreaterThan(-1);
+    const nextFn = code.indexOf("\nfunction ", start + 1);
+    const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+    expect(body).toContain("SYSTEM_STATE_MACHINE");
+    expect(body).toContain("createExecutionBudget");
+    expect(body).toContain("isBudgetExpired_");
+    for (const fnName of ["runWeeklySubscriptionAudit", "runWeeklyPaidSubscriptionAudit"]) {
+      const fnStart = code.indexOf(`function ${fnName}()`);
+      expect(fnStart).toBeGreaterThan(-1);
+      const fnNext = code.indexOf("\nfunction ", fnStart + 1);
+      const fnBody = fnNext === -1 ? code.slice(fnStart) : code.slice(fnStart, fnNext);
+      expect(fnBody).toContain("runWeeklyAudit_(");
+    }
+  });
+
+  test("20. Telemetry & Alert Wiring Guard: gtd-state-machine audit runner logs Run_Telemetry and raises task alerts", () => {
+    const code = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.gs"), "utf8");
+    const start = code.indexOf("function runWeeklyAudit_(policy)");
+    expect(start).toBeGreaterThan(-1);
+    const nextFn = code.indexOf("\nfunction ", start + 1);
+    const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+    expect(body).toContain("logRunTelemetry_");
+    expect(body).toContain("createTaskAlert");
+  });
 });

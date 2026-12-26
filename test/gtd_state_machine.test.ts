@@ -1437,27 +1437,30 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
   describe("audit handler structural guardrails", () => {
     test("audit handlers enforce PAUSED state machine gate and execution budget checks", () => {
       const code = fs.readFileSync(path.join(import.meta.dir, "..", "projects/gtd-state-machine/Code.gs"), "utf8");
+      const start = code.indexOf("function runWeeklyAudit_(policy)");
+      expect(start).toBeGreaterThan(-1);
+      const nextFn = code.indexOf("\nfunction ", start + 1);
+      const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+      expect(body).toContain("SYSTEM_STATE_MACHINE");
+      expect(body).toContain("createExecutionBudget");
+      expect(body).toContain("isBudgetExpired_");
       for (const fnName of ["runWeeklySubscriptionAudit", "runWeeklyPaidSubscriptionAudit"]) {
-        const start = code.indexOf(`function ${fnName}()`);
-        expect(start).toBeGreaterThan(-1);
-        const nextFn = code.indexOf("\nfunction ", start + 1);
-        const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
-        expect(body).toContain("SYSTEM_STATE_MACHINE");
-        expect(body).toContain("createExecutionBudget");
-        expect(body).toContain("isBudgetExpired_");
+        const fnStart = code.indexOf(`function ${fnName}()`);
+        expect(fnStart).toBeGreaterThan(-1);
+        const fnNext = code.indexOf("\nfunction ", fnStart + 1);
+        const fnBody = fnNext === -1 ? code.slice(fnStart) : code.slice(fnStart, fnNext);
+        expect(fnBody).toContain("runWeeklyAudit_(");
       }
     });
 
     test("audit handlers wire Run_Telemetry logging and Google Tasks alerts", () => {
       const code = fs.readFileSync(path.join(import.meta.dir, "..", "projects/gtd-state-machine/Code.gs"), "utf8");
-      for (const fnName of ["runWeeklySubscriptionAudit", "runWeeklyPaidSubscriptionAudit"]) {
-        const start = code.indexOf(`function ${fnName}()`);
-        expect(start).toBeGreaterThan(-1);
-        const nextFn = code.indexOf("\nfunction ", start + 1);
-        const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
-        expect(body).toContain("logRunTelemetry_");
-        expect(body).toContain("createTaskAlert");
-      }
+      const start = code.indexOf("function runWeeklyAudit_(policy)");
+      expect(start).toBeGreaterThan(-1);
+      const nextFn = code.indexOf("\nfunction ", start + 1);
+      const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+      expect(body).toContain("logRunTelemetry_");
+      expect(body).toContain("createTaskAlert");
     });
   });
 });

@@ -396,7 +396,7 @@ function matchSenderRule(message, rules) {
  * Calls Gemini Decisions API (gemini-decision-1) with 0 output tokens.
  */
 function callGeminiDecisionsApi(emailText, apiKey) {
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:decide?key=' + apiKey;
+  var url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:decide';
   var payload = {
     contents: [{ parts: [{ text: emailText }] }],
     decisionsConfig: {
@@ -430,6 +430,7 @@ function callGeminiDecisionsApi(emailText, apiKey) {
   var resp = UrlFetchApp.fetch(url, {
     method: 'post',
     contentType: 'application/json',
+    headers: { 'x-goog-api-key': apiKey },
     payload: JSON.stringify(payload),
     muteHttpExceptions: true
   });
@@ -898,12 +899,13 @@ function writeSubscriptionAuditUpdates_(sheet, updates) {
 }
 
 /**
- * Tier 1 zero-token weekly subscription audit scanner (Fridays ~3:00 PM EST).
- * Scans the past 7 days for List-Unsubscribe headers, cross-references Sender_Rules,
- * skips Keep/Unsubscribed/Filter Promoted senders, and upserts Pending rows into
- * GTD_Control_Plane -> Subscription_Audit for the Friday 4:00 PM Tier 2 chat report.
+ * Shared deep runner for weekly Gmail audit scanners.
+ * Encapsulates the SYSTEM_STATE_MACHINE PAUSED gate, Control Plane tab check,
+ * paginated GmailApp.search + getMessagesForThreads loop with 4-minute execution
+ * budget, thread-ID deduplication, optional fallback query on cap, sorted upsert,
+ * batched updates/appends, fail-soft Run_Telemetry logging, and task alerts.
  */
-function runWeeklySubscriptionAudit() {
+function runWeeklyAudit_(policy) {
   var runTimestamp = new Date().toISOString();
   var budget = SparkCore.Harness.createExecutionBudget(GTD_CONFIG.MAX_RUN_TIME_MS);
   var auditSheet = null;
@@ -913,221 +915,265 @@ function runWeeklySubscriptionAudit() {
     var ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
     var configMap = readSystemConfig_(ss);
     if (String(configMap.SYSTEM_STATE_MACHINE || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
-      Logger.log('[INFO] GTD State Machine is paused via System_Config; skipping subscription audit.');
+      Logger.log('[INFO] GTD State Machine is paused via System_Config; skipping ' + policy.title.toLowerCase() + '.');
       logRunTelemetry_({
         runTimestamp: runTimestamp,
         status: 'PAUSED',
         outputLink: auditSheetLink_(null),
-        summary: 'Subscription audit skipped: SYSTEM_STATE_MACHINE is not ACTIVE.'
+        summary: policy.title + ' skipped: SYSTEM_STATE_MACHINE is not ACTIVE.'
       });
       return { status: 'PAUSED' };
     }
 
-    auditSheet = ss.getSheetByName(GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB);
+    auditSheet = ss.getSheetByName(policy.tabName);
     if (!auditSheet) {
-      throw new Error('Missing tab: ' + GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB);
+      throw new Error('Missing tab: ' + policy.tabName);
     }
 
     var rules = loadSenderRules(ss);
-    var existing = loadExistingSubscriptionIndex_(auditSheet);
+    var existing = policy.loadExisting(auditSheet);
     var todayStr = Utilities.formatDate(new Date(), 'America/New_York', 'yyyy-MM-dd');
-    var skipSet = new Set(GTD_CONFIG.SUBSCRIPTION_SKIP_DECISIONS);
+    var skipSet = new Set(policy.skipDecisions);
+    var ctx = {
+      rules: rules,
+      existing: existing,
+      todayStr: todayStr,
+      skipSet: skipSet,
+      aggregates: {}
+    };
 
-    var aggregates = {};
     var budgetExpired = false;
-    var query = 'newer_than:7d -in:spam -in:trash';
+    var seenThreadIds = {};
+    var queries = ['newer_than:7d -in:spam -in:trash'];
 
-    for (var offset = 0; offset < GTD_CONFIG.SUBSCRIPTION_SCAN_MAX_THREADS; offset += GTD_CONFIG.SUBSCRIPTION_SCAN_BATCH_SIZE) {
-      if (isBudgetExpired_(budget)) {
-        budgetExpired = true;
-        Logger.log('[BUDGET] Subscription audit budget reached at offset ' + offset);
-        break;
-      }
+    for (var qIdx = 0; qIdx < queries.length && !budgetExpired; qIdx++) {
+      var query = queries[qIdx];
 
-      var pageSize = Math.min(
-        GTD_CONFIG.SUBSCRIPTION_SCAN_BATCH_SIZE,
-        GTD_CONFIG.SUBSCRIPTION_SCAN_MAX_THREADS - offset
-      );
-      var threads = GmailApp.search(query, offset, pageSize);
-      if (!threads || threads.length === 0) break;
-      // One batched Gmail RPC per page instead of thread.getMessages() per thread.
-      var messagesByThread = GmailApp.getMessagesForThreads(threads) || [];
-
-      for (var t = 0; t < threads.length; t++) {
+      for (var offset = 0; offset < policy.scanMaxThreads; offset += policy.scanBatchSize) {
         if (isBudgetExpired_(budget)) {
           budgetExpired = true;
-          Logger.log('[BUDGET] Subscription audit budget reached after ' + scannedThreads + ' threads');
+          Logger.log('[BUDGET] ' + policy.title + ' budget reached at offset ' + offset);
           break;
         }
-        var thread = threads[t];
-        scannedThreads++;
 
-        var labelNames = (thread.getLabels ? thread.getLabels() : []).map(function(l) {
-          return l.getName();
-        });
-        var messages = messagesByThread[t] || [];
+        var pageSize = Math.min(policy.scanBatchSize, policy.scanMaxThreads - offset);
+        var threads = GmailApp.search(query, offset, pageSize);
+        if (!threads || threads.length === 0) break;
+        // One batched Gmail RPC per page instead of thread.getMessages() per thread.
+        var messagesByThread = GmailApp.getMessagesForThreads(threads) || [];
 
-        for (var m = 0; m < messages.length; m++) {
-          var msg = messages[m];
-          var listUnsub = typeof msg.getHeader === 'function' ? msg.getHeader('List-Unsubscribe') : '';
-          var listUnsubPost = typeof msg.getHeader === 'function' ? msg.getHeader('List-Unsubscribe-Post') : '';
-          var unsubType = classifyListUnsubscribe(listUnsub, listUnsubPost);
-          if (!unsubType) continue;
-
-          var parsedSender = parseSenderAddress(msg.getFrom());
-          if (!parsedSender.email) continue;
-
-          var existingEntry = existing.byEmail[parsedSender.email];
-          if (existingEntry && skipSet.has(existingEntry.decision)) {
-            if (!aggregates[parsedSender.email]) {
-              aggregates[parsedSender.email] = { skipped: true };
-            }
-            continue;
+        for (var t = 0; t < threads.length; t++) {
+          if (isBudgetExpired_(budget)) {
+            budgetExpired = true;
+            Logger.log('[BUDGET] ' + policy.title + ' budget reached after ' + scannedThreads + ' threads');
+            break;
           }
+          var thread = threads[t];
+          var threadId = (thread && typeof thread.getId === 'function') ? thread.getId() : '';
+          if (threadId && seenThreadIds[threadId]) continue;
+          if (threadId) seenThreadIds[threadId] = true;
 
-          var msgDate = typeof msg.getDate === 'function' ? msg.getDate() : new Date();
-          var msgSubject = String(msg.getSubject() || '');
-          var isUnread = typeof msg.isUnread === 'function' ? Boolean(msg.isUnread()) : false;
-          var matchedRule = matchSenderRule(msg, rules);
-          var ruleMatchLabel = matchedRule ? (matchedRule.ruleId + ' (' + matchedRule.ruleName + ')') : 'None';
+          scannedThreads++;
+          var labelNames = (thread.getLabels ? thread.getLabels() : []).map(function(l) {
+            return l.getName();
+          });
+          var messages = messagesByThread[t] || [];
 
-          if (!aggregates[parsedSender.email]) {
-            aggregates[parsedSender.email] = {
-              skipped: false,
-              email: parsedSender.email,
-              name: parsedSender.name,
-              category: classifySubscriptionCategory(parsedSender.email, parsedSender.name, msgSubject, labelNames),
-              emailCount: 0,
-              unreadCount: 0,
-              latestSubject: msgSubject,
-              latestDateMs: msgDate.getTime(),
-              listUnsubType: unsubType,
-              senderRulesMatch: ruleMatchLabel
-            };
-          }
-
-          var agg = aggregates[parsedSender.email];
-          agg.emailCount++;
-          if (isUnread) agg.unreadCount++;
-
-          if (msgDate.getTime() >= agg.latestDateMs) {
-            agg.latestDateMs = msgDate.getTime();
-            agg.latestSubject = msgSubject;
-            agg.listUnsubType = unsubType;
-          }
-          if (agg.senderRulesMatch === 'None' && ruleMatchLabel !== 'None') {
-            agg.senderRulesMatch = ruleMatchLabel;
+          for (var m = 0; m < messages.length; m++) {
+            policy.processMessage(messages[m], labelNames, ctx);
           }
         }
-      }
 
-      if (budgetExpired || threads.length < pageSize) break;
-    }
-
-    var inserted = 0;
-    var updated = 0;
-    var skipped = 0;
-    var pendingQueued = 0;
-    var ruleFlagged = 0;
-    var newRows = [];
-    var rowUpdates = [];
-    var emails = Object.keys(aggregates).sort();
-
-    for (var e = 0; e < emails.length; e++) {
-      var emailKey = emails[e];
-      var record = aggregates[emailKey];
-      if (record.skipped) {
-        skipped++;
-        continue;
-      }
-
-      var unreadRate = record.emailCount > 0 ? (record.unreadCount / record.emailCount) : 0;
-      var prev = existing.byEmail[emailKey];
-      if (!prev || prev.decision === 'Pending') pendingQueued++;
-      if (record.senderRulesMatch !== 'None') ruleFlagged++;
-
-      if (prev) {
-        var updatedRow = [
-          SparkCore.SheetKit.sanitizeCellValue(record.email),
-          SparkCore.SheetKit.sanitizeCellValue(record.name),
-          record.category,
-          record.emailCount,
-          record.unreadCount,
-          unreadRate,
-          SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
-          record.listUnsubType,
-          record.senderRulesMatch,
-          prev.firstSeen || todayStr,
-          todayStr,
-          prev.decision,
-          prev.decisionDate,
-          prev.notes
-        ];
-        rowUpdates.push({ rowIndex: prev.rowIndex, values: updatedRow });
-        updated++;
-      } else {
-        newRows.push([
-          SparkCore.SheetKit.sanitizeCellValue(record.email),
-          SparkCore.SheetKit.sanitizeCellValue(record.name),
-          record.category,
-          record.emailCount,
-          record.unreadCount,
-          unreadRate,
-          SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
-          record.listUnsubType,
-          record.senderRulesMatch,
-          todayStr,
-          todayStr,
-          'Pending',
-          '',
-          ''
-        ]);
-        inserted++;
+        if (budgetExpired || threads.length < pageSize) break;
+        if (qIdx === 0 && policy.fallbackQuery && offset + pageSize >= policy.scanMaxThreads) {
+          queries.push(policy.fallbackQuery);
+        }
       }
     }
 
-    writeSubscriptionAuditUpdates_(auditSheet, rowUpdates);
-    if (newRows.length > 0) {
-      appendSubscriptionAuditRows_(auditSheet, existing.nextAppendRow, newRows);
+    var upsertResult = policy.buildUpserts(ctx);
+    writeSubscriptionAuditUpdates_(auditSheet, upsertResult.rowUpdates);
+    if (upsertResult.newRows.length > 0) {
+      SparkCore.SheetKit.batchAppendRows(auditSheet, upsertResult.newRows);
     }
 
-    var summary = {
-      status: 'SUCCESS',
-      scannedThreads: scannedThreads,
-      detectedSenders: inserted + updated + skipped,
-      inserted: inserted,
-      updated: updated,
-      skipped: skipped,
-      pendingQueued: pendingQueued,
-      ruleFlagged: ruleFlagged,
-      budgetExpired: budgetExpired
-    };
-    Logger.log('[SUBSCRIPTION_AUDIT] ' + JSON.stringify(summary));
+    var finalized = policy.finalize(upsertResult, scannedThreads, budgetExpired);
+    Logger.log('[' + policy.logTag + '] ' + JSON.stringify(finalized.summary));
     logRunTelemetry_({
       runTimestamp: runTimestamp,
       status: budgetExpired ? 'PARTIAL' : 'SUCCESS',
       itemsProcessed: scannedThreads,
-      itemsQueued: pendingQueued,
+      itemsQueued: finalized.itemsQueued,
       outputLink: auditSheetLink_(auditSheet),
-      summary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedSenders + ' subscription senders (' +
-        inserted + ' inserted, ' + updated + ' updated, ' + skipped + ' skipped); ' +
-        pendingQueued + ' Pending queued for review; ' + ruleFlagged + ' Sender_Rules matches' +
-        (budgetExpired ? '; stopped early at execution budget.' : '.')
+      summary: finalized.telemetrySummary
     });
-    return summary;
+    return finalized.summary;
   } catch (err) {
     var errMessage = String(err && err.message ? err.message : err);
-    SparkCore.Harness.createTaskAlert('URGENT: GTD Subscription Audit Failure', errMessage);
+    SparkCore.Harness.createTaskAlert(policy.alertTitle, errMessage);
     logRunTelemetry_({
       runTimestamp: runTimestamp,
       status: 'FAILED',
       itemsProcessed: scannedThreads,
       errors: errMessage.slice(0, 500),
       outputLink: auditSheetLink_(auditSheet),
-      summary: 'Subscription audit failed after scanning ' + scannedThreads + ' threads.'
+      summary: policy.title + ' failed after scanning ' + scannedThreads + ' threads.'
     });
     throw err;
   }
+}
+
+/**
+ * Tier 1 zero-token weekly subscription audit scanner (Fridays ~3:00 PM EST).
+ * Scans the past 7 days for List-Unsubscribe headers, cross-references Sender_Rules,
+ * skips Keep/Unsubscribed/Filter Promoted senders, and upserts Pending rows into
+ * GTD_Control_Plane -> Subscription_Audit for the Friday 4:00 PM Tier 2 chat report.
+ */
+function runWeeklySubscriptionAudit() {
+  return runWeeklyAudit_({
+    title: 'Subscription audit',
+    logTag: 'SUBSCRIPTION_AUDIT',
+    tabName: GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB,
+    scanBatchSize: GTD_CONFIG.SUBSCRIPTION_SCAN_BATCH_SIZE,
+    scanMaxThreads: GTD_CONFIG.SUBSCRIPTION_SCAN_MAX_THREADS,
+    skipDecisions: GTD_CONFIG.SUBSCRIPTION_SKIP_DECISIONS,
+    alertTitle: 'URGENT: GTD Subscription Audit Failure',
+    loadExisting: loadExistingSubscriptionIndex_,
+    processMessage: function(msg, labelNames, ctx) {
+      var listUnsub = typeof msg.getHeader === 'function' ? msg.getHeader('List-Unsubscribe') : '';
+      var listUnsubPost = typeof msg.getHeader === 'function' ? msg.getHeader('List-Unsubscribe-Post') : '';
+      var unsubType = classifyListUnsubscribe(listUnsub, listUnsubPost);
+      if (!unsubType) return;
+
+      var parsedSender = parseSenderAddress(msg.getFrom());
+      if (!parsedSender.email) return;
+
+      var existingEntry = ctx.existing.byEmail[parsedSender.email];
+      if (existingEntry && ctx.skipSet.has(existingEntry.decision)) {
+        if (!ctx.aggregates[parsedSender.email]) {
+          ctx.aggregates[parsedSender.email] = { skipped: true };
+        }
+        return;
+      }
+
+      var msgDate = typeof msg.getDate === 'function' ? msg.getDate() : new Date();
+      var msgSubject = String(msg.getSubject() || '');
+      var isUnread = typeof msg.isUnread === 'function' ? Boolean(msg.isUnread()) : false;
+      var matchedRule = matchSenderRule(msg, ctx.rules);
+      var ruleMatchLabel = matchedRule ? (matchedRule.ruleId + ' (' + matchedRule.ruleName + ')') : 'None';
+
+      if (!ctx.aggregates[parsedSender.email]) {
+        ctx.aggregates[parsedSender.email] = {
+          skipped: false,
+          email: parsedSender.email,
+          name: parsedSender.name,
+          category: classifySubscriptionCategory(parsedSender.email, parsedSender.name, msgSubject, labelNames),
+          emailCount: 0,
+          unreadCount: 0,
+          latestSubject: msgSubject,
+          latestDateMs: msgDate.getTime(),
+          listUnsubType: unsubType,
+          senderRulesMatch: ruleMatchLabel
+        };
+      }
+
+      var agg = ctx.aggregates[parsedSender.email];
+      agg.emailCount++;
+      if (isUnread) agg.unreadCount++;
+
+      if (msgDate.getTime() >= agg.latestDateMs) {
+        agg.latestDateMs = msgDate.getTime();
+        agg.latestSubject = msgSubject;
+        agg.listUnsubType = unsubType;
+      }
+      if (agg.senderRulesMatch === 'None' && ruleMatchLabel !== 'None') {
+        agg.senderRulesMatch = ruleMatchLabel;
+      }
+    },
+    buildUpserts: function(ctx) {
+      var inserted = 0;
+      var updated = 0;
+      var skipped = 0;
+      var pendingQueued = 0;
+      var ruleFlagged = 0;
+      var newRows = [];
+      var rowUpdates = [];
+      var emails = Object.keys(ctx.aggregates).sort();
+
+      for (var e = 0; e < emails.length; e++) {
+        var emailKey = emails[e];
+        var record = ctx.aggregates[emailKey];
+        if (record.skipped) {
+          skipped++;
+          continue;
+        }
+
+        var unreadRate = record.emailCount > 0 ? (record.unreadCount / record.emailCount) : 0;
+        var prev = ctx.existing.byEmail[emailKey];
+        if (!prev || prev.decision === 'Pending') pendingQueued++;
+        if (record.senderRulesMatch !== 'None') ruleFlagged++;
+
+        var baseCols = [
+          SparkCore.SheetKit.sanitizeCellValue(record.email),
+          SparkCore.SheetKit.sanitizeCellValue(record.name),
+          record.category,
+          record.emailCount,
+          record.unreadCount,
+          unreadRate,
+          SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
+          record.listUnsubType,
+          record.senderRulesMatch
+        ];
+        if (prev) {
+          rowUpdates.push({
+            rowIndex: prev.rowIndex,
+            values: baseCols.concat([
+              prev.firstSeen || ctx.todayStr,
+              ctx.todayStr,
+              prev.decision,
+              prev.decisionDate,
+              prev.notes
+            ])
+          });
+          updated++;
+        } else {
+          newRows.push(baseCols.concat([ctx.todayStr, ctx.todayStr, 'Pending', '', '']));
+          inserted++;
+        }
+      }
+
+      return {
+        inserted: inserted,
+        updated: updated,
+        skipped: skipped,
+        pendingQueued: pendingQueued,
+        ruleFlagged: ruleFlagged,
+        newRows: newRows,
+        rowUpdates: rowUpdates
+      };
+    },
+    finalize: function(r, scannedThreads, budgetExpired) {
+      var summary = {
+        status: 'SUCCESS',
+        scannedThreads: scannedThreads,
+        detectedSenders: r.inserted + r.updated + r.skipped,
+        inserted: r.inserted,
+        updated: r.updated,
+        skipped: r.skipped,
+        pendingQueued: r.pendingQueued,
+        ruleFlagged: r.ruleFlagged,
+        budgetExpired: budgetExpired
+      };
+      return {
+        summary: summary,
+        itemsQueued: r.pendingQueued,
+        telemetrySummary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedSenders + ' subscription senders (' +
+          r.inserted + ' inserted, ' + r.updated + ' updated, ' + r.skipped + ' skipped); ' +
+          r.pendingQueued + ' Pending queued for review; ' + r.ruleFlagged + ' Sender_Rules matches' +
+          (budgetExpired ? '; stopped early at execution budget.' : '.')
+      };
+    }
+  });
 }
 
 /**
@@ -1259,231 +1305,152 @@ function shouldResurfacePaidSignal_(existingEntry, signal, msgDateStr, resurface
  * safely via SparkCore.SheetKit.batchAppendRows.
  */
 function runWeeklyPaidSubscriptionAudit() {
-  var runTimestamp = new Date().toISOString();
-  var budget = SparkCore.Harness.createExecutionBudget(GTD_CONFIG.MAX_RUN_TIME_MS);
-  var auditSheet = null;
-  var scannedThreads = 0;
+  var resurfaceSet = new Set(GTD_CONFIG.PAID_SUBSCRIPTION_RESURFACE_SIGNALS);
 
-  try {
-    var ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
-    var configMap = readSystemConfig_(ss);
-    if (String(configMap.SYSTEM_STATE_MACHINE || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
-      Logger.log('[INFO] GTD State Machine is paused via System_Config; skipping paid subscription audit.');
-      logRunTelemetry_({
-        runTimestamp: runTimestamp,
-        status: 'PAUSED',
-        outputLink: auditSheetLink_(null),
-        summary: 'Paid subscription audit skipped: SYSTEM_STATE_MACHINE is not ACTIVE.'
-      });
-      return { status: 'PAUSED' };
-    }
+  return runWeeklyAudit_({
+    title: 'Paid subscription audit',
+    logTag: 'PAID_SUBSCRIPTION_AUDIT',
+    tabName: GTD_CONFIG.PAID_SUBSCRIPTION_AUDIT_TAB,
+    scanBatchSize: GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE,
+    scanMaxThreads: GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS,
+    fallbackQuery: 'newer_than:7d -in:spam -in:trash label:"financial receipts"',
+    skipDecisions: GTD_CONFIG.PAID_SUBSCRIPTION_SKIP_DECISIONS,
+    alertTitle: 'URGENT: GTD Paid Subscription Audit Failure',
+    loadExisting: loadExistingPaidSubscriptionIndex_,
+    processMessage: function(msg, _labelNames, ctx) {
+      var parsedSender = parseSenderAddress(msg.getFrom());
+      if (!parsedSender.email) return;
 
-    auditSheet = ss.getSheetByName(GTD_CONFIG.PAID_SUBSCRIPTION_AUDIT_TAB);
-    if (!auditSheet) {
-      throw new Error('Missing tab: ' + GTD_CONFIG.PAID_SUBSCRIPTION_AUDIT_TAB);
-    }
+      var msgSubject = String(msg.getSubject() || '');
+      var msgBody = typeof msg.getPlainBody === 'function' ? String(msg.getPlainBody() || '') : '';
+      var detected = classifyPaidSubscriptionSignal_(msgSubject, msgBody, parsedSender.email, parsedSender.name);
+      if (!detected) return;
 
-    var rules = loadSenderRules(ss);
-    var existing = loadExistingPaidSubscriptionIndex_(auditSheet);
-    var todayStr = Utilities.formatDate(new Date(), 'America/New_York', 'yyyy-MM-dd');
-    var skipSet = new Set(GTD_CONFIG.PAID_SUBSCRIPTION_SKIP_DECISIONS);
-    var resurfaceSet = new Set(GTD_CONFIG.PAID_SUBSCRIPTION_RESURFACE_SIGNALS);
+      var existingEntry = ctx.existing.byEmail[parsedSender.email];
+      var msgDate = typeof msg.getDate === 'function' ? msg.getDate() : new Date();
+      var msgDateStr = Utilities.formatDate(msgDate, 'America/New_York', 'yyyy-MM-dd');
+      var matchedRule = matchSenderRule(msg, ctx.rules);
+      var ruleMatchLabel = matchedRule ? (matchedRule.ruleId + ' (' + matchedRule.ruleName + ')') : 'None';
+      var triggersResurface = Boolean(
+        existingEntry &&
+        ctx.skipSet.has(existingEntry.decision) &&
+        shouldResurfacePaidSignal_(existingEntry, detected.signal, msgDateStr, resurfaceSet)
+      );
 
-    var aggregates = {};
-    var budgetExpired = false;
-    var seenThreadIds = {};
-    var queries = ['newer_than:7d -in:spam -in:trash'];
-
-    for (var qIdx = 0; qIdx < queries.length && !budgetExpired; qIdx++) {
-      var query = queries[qIdx];
-
-      for (var offset = 0; offset < GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS; offset += GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE) {
-        if (isBudgetExpired_(budget)) {
-          budgetExpired = true;
-          Logger.log('[BUDGET] Paid subscription audit budget reached at offset ' + offset);
-          break;
-        }
-
-        var pageSize = Math.min(
-          GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE,
-          GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS - offset
-        );
-        var threads = GmailApp.search(query, offset, pageSize);
-        if (!threads || threads.length === 0) break;
-        var messagesByThread = GmailApp.getMessagesForThreads(threads) || [];
-
-        for (var t = 0; t < threads.length; t++) {
-          if (isBudgetExpired_(budget)) {
-            budgetExpired = true;
-            Logger.log('[BUDGET] Paid subscription audit budget reached after ' + scannedThreads + ' threads');
-            break;
-          }
-          var thread = threads[t];
-          var threadId = (thread && typeof thread.getId === 'function') ? thread.getId() : '';
-          if (threadId && seenThreadIds[threadId]) continue;
-          if (threadId) seenThreadIds[threadId] = true;
-
-          scannedThreads++;
-          var messages = messagesByThread[t] || [];
-
-          for (var m = 0; m < messages.length; m++) {
-            var msg = messages[m];
-            var parsedSender = parseSenderAddress(msg.getFrom());
-            if (!parsedSender.email) continue;
-
-            var msgSubject = String(msg.getSubject() || '');
-            var msgBody = typeof msg.getPlainBody === 'function' ? String(msg.getPlainBody() || '') : '';
-            var detected = classifyPaidSubscriptionSignal_(msgSubject, msgBody, parsedSender.email, parsedSender.name);
-            if (!detected) continue;
-
-            var existingEntry = existing.byEmail[parsedSender.email];
-            var msgDate = typeof msg.getDate === 'function' ? msg.getDate() : new Date();
-            var msgDateStr = Utilities.formatDate(msgDate, 'America/New_York', 'yyyy-MM-dd');
-            var matchedRule = matchSenderRule(msg, rules);
-            var ruleMatchLabel = matchedRule ? (matchedRule.ruleId + ' (' + matchedRule.ruleName + ')') : 'None';
-            var triggersResurface = Boolean(
-              existingEntry &&
-              skipSet.has(existingEntry.decision) &&
-              shouldResurfacePaidSignal_(existingEntry, detected.signal, msgDateStr, resurfaceSet)
-            );
-
-            if (!aggregates[parsedSender.email]) {
-              aggregates[parsedSender.email] = {
-                resurfaced: false,
-                email: parsedSender.email,
-                name: parsedSender.name,
-                signal: detected.signal,
-                amount: detected.amount,
-                billingCycle: detected.billingCycle,
-                emailCount: 0,
-                latestSubject: msgSubject,
-                latestDateStr: msgDateStr,
-                latestDateMs: msgDate.getTime(),
-                senderRulesMatch: ruleMatchLabel
-              };
-            }
-
-            var agg = aggregates[parsedSender.email];
-            agg.emailCount++;
-            if (msgDate.getTime() >= agg.latestDateMs) {
-              agg.latestDateMs = msgDate.getTime();
-              agg.latestDateStr = msgDateStr;
-              agg.latestSubject = msgSubject;
-              if (detected.amount) agg.amount = detected.amount;
-              if (detected.billingCycle !== 'Unknown') agg.billingCycle = detected.billingCycle;
-            }
-            if (triggersResurface) {
-              agg.signal = detected.signal;
-              agg.resurfaced = true;
-            }
-            if (agg.senderRulesMatch === 'None' && ruleMatchLabel !== 'None') {
-              agg.senderRulesMatch = ruleMatchLabel;
-            }
-          }
-        }
-
-        if (budgetExpired || threads.length < pageSize) break;
-        if (qIdx === 0 && offset + pageSize >= GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS) {
-          queries.push('newer_than:7d -in:spam -in:trash label:"financial receipts"');
-        }
-      }
-    }
-
-    var inserted = 0;
-    var updated = 0;
-    var skipped = 0;
-    var resurfaced = 0;
-    var newRows = [];
-    var rowUpdates = [];
-    var emails = Object.keys(aggregates).sort();
-
-    function buildPaidBaseCols_(record) {
-      return [
-        SparkCore.SheetKit.sanitizeCellValue(record.email),
-        SparkCore.SheetKit.sanitizeCellValue(record.name),
-        SparkCore.SheetKit.sanitizeCellValue(record.signal),
-        SparkCore.SheetKit.sanitizeCellValue(record.amount),
-        SparkCore.SheetKit.sanitizeCellValue(record.billingCycle),
-        record.emailCount,
-        SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
-        record.latestDateStr,
-        SparkCore.SheetKit.sanitizeCellValue(record.senderRulesMatch)
-      ];
-    }
-
-    for (var e = 0; e < emails.length; e++) {
-      var emailKey = emails[e];
-      var record = aggregates[emailKey];
-      var prev = existing.byEmail[emailKey];
-
-      if (prev && skipSet.has(prev.decision) && !record.resurfaced) {
-        skipped++;
-        continue;
+      if (!ctx.aggregates[parsedSender.email]) {
+        ctx.aggregates[parsedSender.email] = {
+          resurfaced: false,
+          email: parsedSender.email,
+          name: parsedSender.name,
+          signal: detected.signal,
+          amount: detected.amount,
+          billingCycle: detected.billingCycle,
+          emailCount: 0,
+          latestSubject: msgSubject,
+          latestDateStr: msgDateStr,
+          latestDateMs: msgDate.getTime(),
+          senderRulesMatch: ruleMatchLabel
+        };
       }
 
-      if (prev) {
-        var nextDecision = record.resurfaced ? 'Pending' : prev.decision;
-        if (record.resurfaced) resurfaced++;
-        var updatedRow = buildPaidBaseCols_(record).concat([
-          SparkCore.SheetKit.sanitizeCellValue(prev.firstSeen || todayStr),
-          todayStr,
-          SparkCore.SheetKit.sanitizeCellValue(nextDecision),
-          SparkCore.SheetKit.sanitizeCellValue(record.resurfaced ? '' : prev.decisionDate),
-          SparkCore.SheetKit.sanitizeCellValue(prev.notes)
-        ]);
-        rowUpdates.push({ rowIndex: prev.rowIndex, values: updatedRow });
-        updated++;
-      } else {
-        newRows.push(buildPaidBaseCols_(record).concat([
-          todayStr,
-          todayStr,
-          'Pending',
-          '',
-          ''
-        ]));
-        inserted++;
+      var agg = ctx.aggregates[parsedSender.email];
+      agg.emailCount++;
+      if (msgDate.getTime() >= agg.latestDateMs) {
+        agg.latestDateMs = msgDate.getTime();
+        agg.latestDateStr = msgDateStr;
+        agg.latestSubject = msgSubject;
+        if (detected.amount) agg.amount = detected.amount;
+        if (detected.billingCycle !== 'Unknown') agg.billingCycle = detected.billingCycle;
       }
-    }
+      if (triggersResurface) {
+        agg.signal = detected.signal;
+        agg.resurfaced = true;
+      }
+      if (agg.senderRulesMatch === 'None' && ruleMatchLabel !== 'None') {
+        agg.senderRulesMatch = ruleMatchLabel;
+      }
+    },
+    buildUpserts: function(ctx) {
+      var inserted = 0;
+      var updated = 0;
+      var skipped = 0;
+      var resurfaced = 0;
+      var newRows = [];
+      var rowUpdates = [];
+      var emails = Object.keys(ctx.aggregates).sort();
 
-    writeSubscriptionAuditUpdates_(auditSheet, rowUpdates);
-    if (newRows.length > 0) {
-      SparkCore.SheetKit.batchAppendRows(auditSheet, newRows);
-    }
+      function buildPaidBaseCols_(record) {
+        return [
+          SparkCore.SheetKit.sanitizeCellValue(record.email),
+          SparkCore.SheetKit.sanitizeCellValue(record.name),
+          SparkCore.SheetKit.sanitizeCellValue(record.signal),
+          SparkCore.SheetKit.sanitizeCellValue(record.amount),
+          SparkCore.SheetKit.sanitizeCellValue(record.billingCycle),
+          record.emailCount,
+          SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
+          record.latestDateStr,
+          SparkCore.SheetKit.sanitizeCellValue(record.senderRulesMatch)
+        ];
+      }
 
-    var summary = {
-      status: 'SUCCESS',
-      scannedThreads: scannedThreads,
-      detectedServices: inserted + updated + skipped,
-      inserted: inserted,
-      updated: updated,
-      skipped: skipped,
-      resurfaced: resurfaced,
-      budgetExpired: budgetExpired
-    };
-    Logger.log('[PAID_SUBSCRIPTION_AUDIT] ' + JSON.stringify(summary));
-    logRunTelemetry_({
-      runTimestamp: runTimestamp,
-      status: budgetExpired ? 'PARTIAL' : 'SUCCESS',
-      itemsProcessed: scannedThreads,
-      itemsQueued: inserted + resurfaced,
-      outputLink: auditSheetLink_(auditSheet),
-      summary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedServices +
-        ' paid services (' + inserted + ' inserted, ' + updated + ' updated, ' +
-        skipped + ' skipped, ' + resurfaced + ' resurfaced)' +
-        (budgetExpired ? '; stopped early at execution budget.' : '.')
-    });
-    return summary;
-  } catch (err) {
-    var errMessage = String(err && err.message ? err.message : err);
-    SparkCore.Harness.createTaskAlert('URGENT: GTD Paid Subscription Audit Failure', errMessage);
-    logRunTelemetry_({
-      runTimestamp: runTimestamp,
-      status: 'FAILED',
-      itemsProcessed: scannedThreads,
-      errors: errMessage.slice(0, 500),
-      outputLink: auditSheetLink_(auditSheet),
-      summary: 'Paid subscription audit failed after scanning ' + scannedThreads + ' threads.'
-    });
-    throw err;
-  }
+      for (var e = 0; e < emails.length; e++) {
+        var emailKey = emails[e];
+        var record = ctx.aggregates[emailKey];
+        var prev = ctx.existing.byEmail[emailKey];
+
+        if (prev && ctx.skipSet.has(prev.decision) && !record.resurfaced) {
+          skipped++;
+          continue;
+        }
+
+        if (prev) {
+          var nextDecision = record.resurfaced ? 'Pending' : prev.decision;
+          if (record.resurfaced) resurfaced++;
+          rowUpdates.push({
+            rowIndex: prev.rowIndex,
+            values: buildPaidBaseCols_(record).concat([
+              SparkCore.SheetKit.sanitizeCellValue(prev.firstSeen || ctx.todayStr),
+              ctx.todayStr,
+              SparkCore.SheetKit.sanitizeCellValue(nextDecision),
+              SparkCore.SheetKit.sanitizeCellValue(record.resurfaced ? '' : prev.decisionDate),
+              SparkCore.SheetKit.sanitizeCellValue(prev.notes)
+            ])
+          });
+          updated++;
+        } else {
+          newRows.push(buildPaidBaseCols_(record).concat([ctx.todayStr, ctx.todayStr, 'Pending', '', '']));
+          inserted++;
+        }
+      }
+
+      return {
+        inserted: inserted,
+        updated: updated,
+        skipped: skipped,
+        resurfaced: resurfaced,
+        newRows: newRows,
+        rowUpdates: rowUpdates
+      };
+    },
+    finalize: function(r, scannedThreads, budgetExpired) {
+      var summary = {
+        status: 'SUCCESS',
+        scannedThreads: scannedThreads,
+        detectedServices: r.inserted + r.updated + r.skipped,
+        inserted: r.inserted,
+        updated: r.updated,
+        skipped: r.skipped,
+        resurfaced: r.resurfaced,
+        budgetExpired: budgetExpired
+      };
+      return {
+        summary: summary,
+        itemsQueued: r.inserted + r.resurfaced,
+        telemetrySummary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedServices +
+          ' paid services (' + r.inserted + ' inserted, ' + r.updated + ' updated, ' +
+          r.skipped + ' skipped, ' + r.resurfaced + ' resurfaced)' +
+          (budgetExpired ? '; stopped early at execution budget.' : '.')
+      };
+    }
+  });
 }
