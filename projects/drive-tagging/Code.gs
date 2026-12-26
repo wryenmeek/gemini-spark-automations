@@ -6,29 +6,12 @@
 const CONFIG = {
   SPREADSHEET_ID: '1XE78-Gae0a5DfkuC0lJcy62XjreqPIPovy8LuoAT3gA',
   PRIMARY_USER_EMAIL: 'wryenmeek@gmail.com',
-  GEMINI_MODEL: 'gemini-2.5-flash',
+  GEMINI_MODEL: (typeof SparkCore !== "undefined" && SparkCore.DEFAULT_MODEL_LADDER && SparkCore.DEFAULT_MODEL_LADDER.length > 0)
+    ? SparkCore.DEFAULT_MODEL_LADDER[0]
+    : '',
   MODEL_LADDER: (typeof SparkCore !== "undefined" && SparkCore.DEFAULT_MODEL_LADDER && SparkCore.DEFAULT_MODEL_LADDER.length > 0)
     ? SparkCore.DEFAULT_MODEL_LADDER
-    : [
-        "gemini-2.5-flash",              // Tier 1: Primary workhorse (optimal extraction & reasoning)
-        "gemini-2.5-flash-lite",         // Tier 2: Separate high-speed rate-limit quota bucket
-        "gemini-flash-latest",          // Tier 3: Rolling latest production flash release
-        "gemini-flash-lite-latest",     // Tier 4: Rolling latest lite flash release
-        "gemini-3.5-flash",             // Tier 5: Next-gen 3.5 flash cluster
-        "gemini-3.5-flash-lite",        // Tier 6: Next-gen 3.5 lite cluster
-        "gemini-3.1-flash-lite",        // Tier 7: Gen 3.1 lite cluster
-        "gemini-3.1-flash-lite-preview",// Tier 8: Gen 3.1 preview cluster
-        "gemini-3-flash-preview",       // Tier 9: Gen 3 preview cluster
-        "gemini-3.6-flash",             // Tier 10: Gen 3.6 flash cluster
-        "gemini-3.7-flash",             // Tier 11: Gen 3.7 flash cluster
-        "gemini-3.8-flash",             // Tier 12: Gen 3.8 flash cluster
-        "gemini-omni-flash-preview",    // Tier 13: Omni multimodal preview cluster
-        "gemini-omni-1.1-flash",        // Tier 14: Omni 1.1 flash cluster
-        "gemini-2.5-pro",               // Tier 15: Deep reasoning pro cluster
-        "gemini-pro-latest",            // Tier 16: Rolling latest production pro release
-        "gemini-3.1-pro-preview",       // Tier 17: Gen 3.1 pro preview cluster
-        "gemini-4-argon"                // Tier 18: Advanced flagship frontier cluster
-      ],
+    : [],
   CONFIDENCE_THRESHOLD: 0.90, // Auto-approve if >= 0.90 and no new tags proposed
   BATCH_SIZE: 10,             // Max files processed per execution
   WORD_LIMIT: 1500,           // Max words sent to Gemini API for text/docs
@@ -173,20 +156,20 @@ function scanAndTagDriveFiles() {
     } else {
       // Queue for Human Review in Review_Queue
       const allSuggestedTags = [].concat(aiResult.existing_tags || [], aiResult.new_tags || []);
-      queueSheet.appendRow([
-        file.getName(),
+      SparkCore.SheetKit.batchAppendRows(queueSheet, [[
+        SparkCore.SheetKit.sanitizeCellValue(file.getName()),
         file.getUrl(),
         fileId,
-        aiResult.doc_type,
-        (aiResult.existing_tags || []).join(', '),
-        (aiResult.new_tags || []).join(', '),
+        SparkCore.SheetKit.sanitizeCellValue(aiResult.doc_type),
+        SparkCore.SheetKit.sanitizeCellValue((aiResult.existing_tags || []).join(', ')),
+        SparkCore.SheetKit.sanitizeCellValue((aiResult.new_tags || []).join(', ')),
         aiResult.confidence,
         'Pending',
-        aiResult.doc_type,              // Editable Final Approved Doc Type
-        allSuggestedTags.join(', '),    // Editable Final Approved Tags
-        aiResult.reasoning,
+        SparkCore.SheetKit.sanitizeCellValue(aiResult.doc_type),              // Editable Final Approved Doc Type
+        SparkCore.SheetKit.sanitizeCellValue(allSuggestedTags.join(', ')),    // Editable Final Approved Tags
+        SparkCore.SheetKit.sanitizeCellValue(aiResult.reasoning),
         'PENDING_REVIEW'
-      ]);
+      ]]);
       Logger.log('Queued file for human review: ' + file.getName());
     }
 
@@ -239,7 +222,11 @@ function syncApprovedTagsFromSheet() {
         // Add any newly approved tags to Tag_Taxonomy_Master
         finalTagsArray.forEach(tag => {
           if (!existingTaxonomy.has(tag.toLowerCase())) {
-            taxonomySheet.appendRow([tag, 'Approved Extension', 'Added via Review_Queue approval']);
+            SparkCore.SheetKit.batchAppendRows(taxonomySheet, [[
+              SparkCore.SheetKit.sanitizeCellValue(tag),
+              'Approved Extension',
+              'Added via Review_Queue approval'
+            ]]);
             existingTaxonomy.add(tag.toLowerCase());
           }
         });
@@ -247,15 +234,15 @@ function syncApprovedTagsFromSheet() {
         // Log to Evals_and_Corrections_Log if human modified the AI suggestions
         const aiSuggestedTags = String(row[4] || '').trim();
         if (humanAction === 'Approved with Corrections' || aiSuggestedTags !== finalTagsString || row[3] !== finalDocType) {
-          evalsSheet.appendRow([
+          SparkCore.SheetKit.batchAppendRows(evalsSheet, [[
             fileId,
-            row[0],
-            String(row[10] || ''),
+            SparkCore.SheetKit.sanitizeCellValue(row[0]),
+            SparkCore.SheetKit.sanitizeCellValue(String(row[10] || '')),
             JSON.stringify({ doc_type: row[3], existing_tags: row[4], new_tags: row[5] }),
             JSON.stringify({ doc_type: finalDocType, tags: finalTagsArray }),
             humanAction === 'Approved with Corrections' ? 'Correction' : 'Tag Refinement',
             new Date()
-          ]);
+          ]]);
         }
       } catch (err) {
         Logger.log('Error syncing file ' + fileId + ': ' + err.toString());

@@ -1523,7 +1523,7 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.gs)", () => {
     expect(cfg.apiKey).toBe("AIzaSyFakeKey123");
     expect(cfg.sourceFolderId).toBe("source_folder_456");
     expect(cfg.seedsFolderId).toBe("1v9uyJ_rnGGUsuytisYKH6YcM1nF60dkT");
-    expect(cfg.modelName).toBe("gemini-2.5-flash");
+    expect(cfg.modelName).toBe(context.SparkCore.DEFAULT_MODEL_LADDER[0]);
   });
 
   test("testKGIngestionDryRun audits source folder and seed folder without modifying files", () => {
