@@ -157,17 +157,17 @@ function scanAndTagDriveFiles() {
       // Queue for Human Review in Review_Queue
       const allSuggestedTags = [].concat(aiResult.existing_tags || [], aiResult.new_tags || []);
       SparkCore.SheetKit.batchAppendRows(queueSheet, [[
-        SparkCore.SheetKit.sanitizeCellValue(file.getName()),
+        file.getName(),
         file.getUrl(),
         fileId,
-        SparkCore.SheetKit.sanitizeCellValue(aiResult.doc_type),
-        SparkCore.SheetKit.sanitizeCellValue((aiResult.existing_tags || []).join(', ')),
-        SparkCore.SheetKit.sanitizeCellValue((aiResult.new_tags || []).join(', ')),
+        aiResult.doc_type,
+        (aiResult.existing_tags || []).join(', '),
+        (aiResult.new_tags || []).join(', '),
         aiResult.confidence,
         'Pending',
-        SparkCore.SheetKit.sanitizeCellValue(aiResult.doc_type),              // Editable Final Approved Doc Type
-        SparkCore.SheetKit.sanitizeCellValue(allSuggestedTags.join(', ')),    // Editable Final Approved Tags
-        SparkCore.SheetKit.sanitizeCellValue(aiResult.reasoning),
+        aiResult.doc_type,              // Editable Final Approved Doc Type
+        allSuggestedTags.join(', '),    // Editable Final Approved Tags
+        aiResult.reasoning,
         'PENDING_REVIEW'
       ]]);
       Logger.log('Queued file for human review: ' + file.getName());
@@ -223,7 +223,7 @@ function syncApprovedTagsFromSheet() {
         finalTagsArray.forEach(tag => {
           if (!existingTaxonomy.has(tag.toLowerCase())) {
             SparkCore.SheetKit.batchAppendRows(taxonomySheet, [[
-              SparkCore.SheetKit.sanitizeCellValue(tag),
+              tag,
               'Approved Extension',
               'Added via Review_Queue approval'
             ]]);
@@ -236,8 +236,8 @@ function syncApprovedTagsFromSheet() {
         if (humanAction === 'Approved with Corrections' || aiSuggestedTags !== finalTagsString || row[3] !== finalDocType) {
           SparkCore.SheetKit.batchAppendRows(evalsSheet, [[
             fileId,
-            SparkCore.SheetKit.sanitizeCellValue(row[0]),
-            SparkCore.SheetKit.sanitizeCellValue(String(row[10] || '')),
+            row[0],
+            String(row[10] || ''),
             JSON.stringify({ doc_type: row[3], existing_tags: row[4], new_tags: row[5] }),
             JSON.stringify({ doc_type: finalDocType, tags: finalTagsArray }),
             humanAction === 'Approved with Corrections' ? 'Correction' : 'Tag Refinement',
