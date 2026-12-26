@@ -398,62 +398,56 @@ function matchSenderRule(message, rules) {
 }
 
 /**
- * Calls Gemini Decisions API (gemini-decision-1) with 0 output tokens.
+ * Calls Gemini Decisions API (gemini-decision-1) with 0 output tokens via SparkCore.callDecisionsAPI.
  */
 function callGeminiDecisionsApi(emailText, apiKey) {
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:decide';
-  var payload = {
-    contents: [{ parts: [{ text: emailText }] }],
-    decisionsConfig: {
-      questions: {
-        gtd_state: {
-          choiceQuestion: {
-            options: [
-              { id: 'next_action', description: 'Requires discrete action or email reply from Wryen.' },
-              { id: 'waiting_for', description: 'Counterparty owes response; Wryen is blocked.' },
-              { id: 'scheduled', description: 'Tied to specific event, date, or explicit deferred timestamp.' },
-              { id: 'someday', description: 'Informational, long-range idea, or non-urgent reading material.' },
-              { id: 'done', description: 'No further action required, informational receipts, automated notices.' }
-            ]
-          }
-        },
-        requires_calendar_event: {
-          noulQuestion: {
-            description: 'Contains a concrete calendar meeting or fixed-time event requiring a calendar invite.'
-          }
-        },
-        requires_google_task: {
-          noulQuestion: {
-            description: 'Requires a discrete actionable tracking item created in Google Tasks.'
-          }
-        }
+  var questions = {
+    gtd_state: {
+      type: 'choice',
+      instructions: 'Classify this email into the single best GTD state.',
+      criteria: {
+        next_action: 'Requires discrete action or email reply from Wryen.',
+        waiting_for: 'Counterparty owes response; Wryen is blocked.',
+        scheduled: 'Tied to specific event, date, or explicit deferred timestamp.',
+        someday: 'Informational, long-range idea, or non-urgent reading material.',
+        done: 'No further action required, informational receipts, automated notices.'
       }
+    },
+    requires_calendar_event: {
+      type: 'noul',
+      instructions: 'Contains a concrete calendar meeting or fixed-time event requiring a calendar invite.'
+    },
+    requires_google_task: {
+      type: 'noul',
+      instructions: 'Requires a discrete actionable tracking item created in Google Tasks.'
     }
   };
 
-  var start = Date.now();
-  var resp = UrlFetchApp.fetch(url, {
-    method: 'post',
-    contentType: 'application/json',
-    headers: { 'x-goog-api-key': apiKey },
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  });
-  var latencyMs = Date.now() - start;
-  var code = resp.getResponseCode();
-  if (code !== 200) {
-    throw new Error('Decisions API failed [' + code + ']: ' + resp.getContentText());
+  var res = SparkCore.callDecisionsAPI(emailText, questions, apiKey);
+  if (!res || !res.ok) {
+    var detail = (res && res.reason) ? res.reason : 'UNKNOWN';
+    var statusOrReason = (res && res.status !== undefined) ? res.status : detail;
+    var msg = (statusOrReason === detail)
+      ? 'Decisions API failed [' + statusOrReason + ']'
+      : 'Decisions API failed [' + statusOrReason + ']: ' + detail;
+    throw new Error(msg);
   }
 
-  var parsed = JSON.parse(resp.getContentText());
-  var dr = parsed.decisionsResult || {};
+  var answers = res.results || {};
+  var gtdAns = answers.gtd_state || {};
+  var calAns = answers.requires_calendar_event || {};
+  var taskAns = answers.requires_google_task || {};
+  var usage = res.usage || {};
+
   return {
-    latencyMs: latencyMs,
-    gtd_state: dr.gtd_state ? dr.gtd_state.selectedOptionId : 'next_action',
-    confidence: dr.gtd_state ? dr.gtd_state.confidence : 0,
-    probabilities: dr.gtd_state ? dr.gtd_state.probabilities : {},
-    requires_calendar_event: Boolean(dr.requires_calendar_event && dr.requires_calendar_event.answer === 'YES'),
-    requires_google_task: Boolean(dr.requires_google_task && dr.requires_google_task.answer === 'YES')
+    latencyMs: typeof res.latencyMs === 'number' ? res.latencyMs : 0,
+    gtd_state: gtdAns.choice || 'next_action',
+    confidence: typeof gtdAns.confidence === 'number' ? gtdAns.confidence : 0,
+    probabilities: gtdAns.probabilities || {},
+    requires_calendar_event: typeof calAns.noul === 'number' ? calAns.noul >= 0.5 : false,
+    requires_google_task: typeof taskAns.noul === 'number' ? taskAns.noul >= 0.5 : false,
+    inputTokens: typeof usage.total_input_tokens === 'number' ? usage.total_input_tokens : 0,
+    outputTokens: typeof usage.total_output_tokens === 'number' ? usage.total_output_tokens : 0
   };
 }
 

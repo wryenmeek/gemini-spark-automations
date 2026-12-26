@@ -420,8 +420,8 @@ function callGeminiDecisionsApi(emailText, apiKey) {
 
   var res = SparkCore.callDecisionsAPI(emailText, questions, apiKey);
   if (!res || !res.ok) {
-    var statusOrReason = res && res.status !== undefined ? res.status : (res && res.reason ? res.reason : 'UNKNOWN');
-    var detail = res && res.reason ? res.reason : 'UNKNOWN';
+    var detail = (res && res.reason) ? res.reason : 'UNKNOWN';
+    var statusOrReason = (res && res.status !== undefined) ? res.status : detail;
     var msg = (statusOrReason === detail)
       ? 'Decisions API failed [' + statusOrReason + ']'
       : 'Decisions API failed [' + statusOrReason + ']: ' + detail;
