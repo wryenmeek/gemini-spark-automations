@@ -126,7 +126,7 @@ flowchart TD
 
 ## 4. Metadata Schema v1 JSONL Compliance
 
-All items in `gemini-spark` must maintain a compact, machine-readable JSONL description on their Drive file resource conforming to [`contracts.json`](../contracts.json) (`schema_v: 1`, `max_description_chars: 1024`, `max_chunk_mb: 13.5`, `gas_max_pdf_mb: 15.0`, `extracted_chapters_dir: "Extracted_Chapters"`):
+All items in `gemini-spark` must maintain a compact, machine-readable JSONL description on their Drive file resource conforming to [`contracts.json`](../contracts.json) (`schema_v: 1`, `max_description_chars: 1024`; `contracts.json` also defines `max_chunk_mb: 13.5`, `gas_max_pdf_mb: 15.0`, and `extracted_chapters_dir: "Extracted_Chapters"` for PDF pre-chunking and Drive routing):
 ```json
 {"schema_v": 1, "doc_type": "<DocType>", "tags": ["<Tag1>", "<Tag2>"], "confidence": 1.0, "tagged_by": "gemini_auto"}
 ```
