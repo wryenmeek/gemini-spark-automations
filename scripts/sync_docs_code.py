@@ -6,14 +6,26 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _render_receipts(doc: str, code: str, doc_rel: str) -> str:
+class SyncTarget(NamedTuple):
+    doc_rel: str
+    code_rel: str
+    renderer: Callable[[str, str, str], str]
+
+
+def _split_js_fence(doc: str, doc_rel: str) -> tuple[str, str]:
     if "```javascript" not in doc:
         raise ValueError(f"{doc_rel}: missing ```javascript code fence marker")
     prefix, rest = doc.split("```javascript", maxsplit=1)
+    return prefix, rest
+
+
+def _render_receipts(doc: str, code: str, doc_rel: str) -> str:
+    prefix, rest = _split_js_fence(doc, doc_rel)
     if "```\n\n---" not in rest:
         raise ValueError(f"{doc_rel}: missing closing code fence separator ('```\\n\\n---')")
     suffix = rest.split("```\n\n---", maxsplit=1)[1]
@@ -21,9 +33,7 @@ def _render_receipts(doc: str, code: str, doc_rel: str) -> str:
 
 
 def _render_tail_code_block(doc: str, code: str, doc_rel: str) -> str:
-    if "```javascript" not in doc:
-        raise ValueError(f"{doc_rel}: missing ```javascript code fence marker")
-    prefix = doc.split("```javascript", maxsplit=1)[0]
+    prefix, _ = _split_js_fence(doc, doc_rel)
     return f"{prefix}```javascript\n{code}\n```\n"
 
 
@@ -41,33 +51,33 @@ def _render_writing_style(doc: str, code: str, doc_rel: str) -> str:
     return f"{prefix}{code}\n```\n"
 
 
-TARGETS = [
-    (
+TARGETS: tuple[SyncTarget, ...] = (
+    SyncTarget(
         "docs/Receipts_Ingestion_Automation_Code.gs.md",
         "projects/receipts-ingestion/Code.gs",
         _render_receipts,
     ),
-    (
+    SyncTarget(
         "docs/Drive_Tagging_Automation_Code.gs.md",
         "projects/drive-tagging/Code.gs",
         _render_tail_code_block,
     ),
-    (
+    SyncTarget(
         "docs/Knowledge_Graph_Automation_Code.gs.md",
         "projects/knowledge-graph-ingestion/Code.gs",
         _render_tail_code_block,
     ),
-    (
+    SyncTarget(
         "docs/Writing_Style_Index_Automation_Code.gs.md",
         "projects/writing-style-index/Code.gs",
         _render_writing_style,
     ),
-    (
+    SyncTarget(
         "docs/GTD_State_Machine_Automation_Code.gs.md",
         "projects/gtd-state-machine/Code.gs",
         _render_tail_code_block,
     ),
-]
+)
 
 
 def sync_targets(
@@ -75,26 +85,26 @@ def sync_targets(
     check: bool = False,
     files: list[str] | None = None,
 ) -> int:
-    selected_paths = {Path(f).as_posix().lstrip("./") for f in files} if files else None
+    selected_paths = {Path(f).as_posix().lstrip("./") for f in files} if files is not None else None
     drifted: list[str] = []
 
-    for doc_rel, code_rel, renderer in TARGETS:
+    for target in TARGETS:
         if (
             selected_paths is not None
-            and doc_rel not in selected_paths
-            and code_rel not in selected_paths
+            and target.doc_rel not in selected_paths
+            and target.code_rel not in selected_paths
         ):
             continue
 
-        doc_path = root / doc_rel
-        code_path = root / code_rel
+        doc_path = root / target.doc_rel
+        code_path = root / target.code_rel
         code = code_path.read_text(encoding="utf-8").strip()
         doc = doc_path.read_text(encoding="utf-8")
-        expected = renderer(doc, code, doc_rel)
+        expected = target.renderer(doc, code, target.doc_rel)
 
         if doc != expected:
             if check:
-                drifted.append(f"{doc_rel} <-> {code_rel}")
+                drifted.append(f"{target.doc_rel} <-> {target.code_rel}")
             else:
                 doc_path.write_text(expected, encoding="utf-8")
                 print(f"Synced {doc_path.name}")

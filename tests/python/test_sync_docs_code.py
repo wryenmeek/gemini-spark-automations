@@ -99,6 +99,7 @@ def test_sync_check_passes_when_all_five_pipelines_in_sync(tmp_path: Path) -> No
 def test_sync_check_fails_when_drifted_and_respects_files_filter(tmp_path: Path) -> None:
     root = _setup_fixture(tmp_path, in_sync=False)
     assert sync_docs_code.sync_targets(root=root, check=True) == 1
+    assert sync_docs_code.sync_targets(root=root, check=True, files=[]) == 0
     assert (
         sync_docs_code.sync_targets(
             root=root,
