@@ -43,9 +43,11 @@ def test_qa2_tier1_sender_rules_and_exclusive_labels() -> None:
 
 
 def test_qa3_decisions_api_and_dynamic_ladder_fallback() -> None:
-    """QA 3: Decisions API delegates low-confidence fallback to SparkCore.GeminiFleet."""
+    """QA 3: Decisions API delegates to SparkCore.callDecisionsAPI and fallback to GeminiFleet."""
     code = _code()
     assert "function callGeminiDecisionsApi(" in code
+    assert "SparkCore.callDecisionsAPI(" in code
+    assert "/v1beta/decisions" not in code
     assert "function callGeminiExtractionFallback_(" in code
     assert "SparkCore.GeminiFleet.callGeminiAPI" in code
     assert ":generateContent" not in code
