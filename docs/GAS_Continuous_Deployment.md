@@ -48,10 +48,11 @@ The workflow writes the secret to `~/.clasprc.json` (mode `600`, never printed) 
 2. On a trusted machine, from the repository root, sign in to a throwaway credentials folder:
 
    ```bash
-   bun install --frozen-lockfile
    CI_AUTH_DIR="$(mktemp -d)"
-   node_modules/.bin/clasp --auth "$CI_AUTH_DIR/.clasprc.json" login
+   bunx @google/clasp --auth "$CI_AUTH_DIR/.clasprc.json" login
    ```
+
+   *(No `bun install` required. If your local Bun is older than `bun.lock`'s `lockfileVersion`, run `bun upgrade` separately.)*
 
    Sign in with the account that owns SparkCore and the bound scripts. The file must contain `tokens.default.refresh_token`.
 3. Store it as a repository secret without printing it, then delete the local copy:
