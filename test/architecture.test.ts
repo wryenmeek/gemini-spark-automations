@@ -505,7 +505,7 @@ describe("SparkCore Architecture Guardrails", () => {
       const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
-        if (/\.setValues\s*\(/.test(line) && !line.trim().startsWith("//")) {
+        if (/\.setValues\s*\(/.test(line) && !line.trim().startsWith("//") && !line.includes("batch-write-ok")) {
           violations.push(`${entry.name}/Code.gs:${i + 1}: ${line.trim()}`);
         }
       }

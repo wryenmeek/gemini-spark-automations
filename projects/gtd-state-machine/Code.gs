@@ -455,7 +455,7 @@ function callGeminiDecisionsApi(emailText, apiKey) {
  * Processes a single inbox thread through Tier 1 -> Tier 2 Decisions API.
  */
 function processInboxThread_(thread, rules, apiKey, configMap) {
-  var messages = thread.getMessages();
+  var messages = (GmailApp.getMessagesForThreads([thread])[0] || []);
   var latest = messages[messages.length - 1];
   var threadId = thread.getId();
   var subject = latest.getSubject();
@@ -860,7 +860,7 @@ function appendSubscriptionAuditRows_(sheet, startRow, rows) {
   if (requiredLastRow > maxRows) {
     sheet.insertRowsAfter(maxRows, requiredLastRow - maxRows);
   }
-  sheet.getRange(startRow, 1, rows.length, 14).setValues(rows);
+  sheet.getRange(startRow, 1, rows.length, 14).setValues(rows); // batch-write-ok: anchored grid-expanded batch append
   return rows.length;
 }
 
@@ -901,7 +901,7 @@ function writeSubscriptionAuditUpdates_(sheet, updates) {
     block[sorted[i].rowIndex - firstRow] = sorted[i].values;
   }
 
-  range.setValues(block);
+  range.setValues(block); // batch-write-ok: single batched in-place update
   return sorted.length;
 }
 

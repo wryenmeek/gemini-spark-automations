@@ -1160,6 +1160,7 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
         GmailApp: {
           getUserLabelByName: (name: string) => ({ getName: () => name }),
           createLabel: (name: string) => ({ getName: () => name }),
+          getMessagesForThreads: (threads: any[]) => threads.map((t) => t.getMessages()),
         },
         Calendar: {
           Events: {
