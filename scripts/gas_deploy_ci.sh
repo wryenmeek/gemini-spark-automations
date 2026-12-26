@@ -135,7 +135,7 @@ collect_gates() {
     --jq '.check_runs[] | ["check", .name, (if .status != "completed" then "pending"
           elif (.conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped") then "pass"
           else "fail" end)] | @tsv' || return 1
-  "$gh" api "repos/$REPO/commits/$sha/status?per_page=100" \
+  "$gh" api "repos/$REPO/commits/$sha/status?per_page=100" --paginate \
     --jq '.statuses[] | ["status", .context, (if .state == "success" then "pass"
           elif .state == "pending" then "pending" else "fail" end)] | @tsv' || return 1
 }
