@@ -205,14 +205,19 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
     expect(violations).toEqual([]);
   });
 
-  test("9. Formula-Injection Sanitization Guard: changed projects using batchAppendRows must also use sanitizeCellValue", () => {
+  test("9. Formula-Injection Sanitization Guard: batchAppendRows must sanitize via SheetKit or caller", () => {
+    const sheetKit = fs.readFileSync(path.join(coreDir, "src", "SheetKit.js"), "utf8");
+    const sheetKitSanitizes = /function batchAppendRows[\s\S]*?row\.map\(sanitizeCellValue\)/.test(sheetKit);
+    expect(sheetKitSanitizes).toBe(true);
+
     const changed = ratchet.changedFiles();
     const violations: string[] = [];
     for (const proj of listProjectDirs()) {
       if (!changed.has(proj.relCode) || !fs.existsSync(proj.codePath)) continue;
       const code = fs.readFileSync(proj.codePath, "utf8");
-      if (code.includes("batchAppendRows") && !code.includes("sanitizeCellValue")) {
-        violations.push(`${proj.name}/Code.gs uses batchAppendRows without sanitizeCellValue`);
+      const usesNonSheetKitBatchAppend = /(?<!SparkCore\.SheetKit\.)batchAppendRows\s*\(/.test(code);
+      if (usesNonSheetKitBatchAppend && !code.includes("sanitizeCellValue")) {
+        violations.push(`${proj.name}/Code.gs uses non-SheetKit batchAppendRows without sanitizeCellValue`);
       }
     }
     expect(violations).toEqual([]);
