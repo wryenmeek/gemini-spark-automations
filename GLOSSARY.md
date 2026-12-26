@@ -18,3 +18,11 @@ Canonical domain terminology for `gemini-spark-automations`. Keep entries concis
 ## Governance
 
 - **Documentation Triad**: The three-part standard for every production system: (1) technical specification and code mirror, (2) operational SOP/QA procedure, and (3) live container-bound project or target asset.
+- **Control Plane**: Bound master spreadsheets serving as authoritative runtime configuration (`System_Config`), run telemetry (`Run_Telemetry`), and incident queues (`Incident_&_Dispatch_Queue`).
+- **Architecture Ratchet**: Diff-aware guardrail enforcing zero violations on touched files, blocking regressions on untouched files, and requiring baseline tightening when legacy debt is fixed.
+
+## Execution & Inference
+
+- **Tier 1 / Tier 2 Hybrid**: Execution model separating deterministic zero-token Workspace rules (Tier 1: Gmail filters, regex, Drive metadata) from probabilistic Gemini inference (Tier 2), promoting resolved exceptions back into Tier 1 rules.
+- **Dynamic Model Ladder**: Flash-first failover chain discovered at runtime via `GET /v1beta/models` (excluding specialized/non-generative models) that distinguishes transient RPM throttles from daily RPD exhaustion.
+- **Execution Budget**: Soft runtime timer (default 240s) checked inside loops and API failover so Apps Script runs yield cleanly before Google's hard 360s execution cutoff.
