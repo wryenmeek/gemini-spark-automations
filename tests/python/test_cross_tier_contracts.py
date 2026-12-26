@@ -81,9 +81,7 @@ def _parse_python_max_chunk_mb(*rel_parts):
             and node.target.id == "MAX_CHUNK_MB"
             and node.value is not None
         ):
-            if isinstance(node.value, ast.Constant) and isinstance(
-                node.value.value, (int, float)
-            ):
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, (int, float)):
                 return float(node.value.value)
     raise AssertionError(f"MAX_CHUNK_MB constant not found in {'/'.join(rel_parts)}")
 
