@@ -919,7 +919,7 @@ function runWeeklyAudit_(policy) {
     var ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
     var configMap = readSystemConfig_(ss);
     if (String(configMap.SYSTEM_STATE_MACHINE || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
-      Logger.log('[INFO] GTD State Machine is paused via System_Config; skipping ' + policy.label + '.');
+      Logger.log('[INFO] GTD State Machine is paused via System_Config; skipping ' + policy.title.toLowerCase() + '.');
       logRunTelemetry_({
         runTimestamp: runTimestamp,
         status: 'PAUSED',
@@ -948,7 +948,7 @@ function runWeeklyAudit_(policy) {
 
     var budgetExpired = false;
     var seenThreadIds = {};
-    var queries = [policy.baseQuery || 'newer_than:7d -in:spam -in:trash'];
+    var queries = ['newer_than:7d -in:spam -in:trash'];
 
     for (var qIdx = 0; qIdx < queries.length && !budgetExpired; qIdx++) {
       var query = queries[qIdx];
@@ -998,11 +998,7 @@ function runWeeklyAudit_(policy) {
     var upsertResult = policy.buildUpserts(ctx);
     writeSubscriptionAuditUpdates_(auditSheet, upsertResult.rowUpdates);
     if (upsertResult.newRows.length > 0) {
-      if (policy.appendRows) {
-        policy.appendRows(auditSheet, existing, upsertResult.newRows);
-      } else {
-        SparkCore.SheetKit.batchAppendRows(auditSheet, upsertResult.newRows);
-      }
+      SparkCore.SheetKit.batchAppendRows(auditSheet, upsertResult.newRows);
     }
 
     var finalized = policy.finalize(upsertResult, scannedThreads, budgetExpired);
@@ -1039,7 +1035,6 @@ function runWeeklyAudit_(policy) {
  */
 function runWeeklySubscriptionAudit() {
   return runWeeklyAudit_({
-    label: 'subscription audit',
     title: 'Subscription audit',
     logTag: 'SUBSCRIPTION_AUDIT',
     tabName: GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB,
@@ -1048,9 +1043,6 @@ function runWeeklySubscriptionAudit() {
     skipDecisions: GTD_CONFIG.SUBSCRIPTION_SKIP_DECISIONS,
     alertTitle: 'URGENT: GTD Subscription Audit Failure',
     loadExisting: loadExistingSubscriptionIndex_,
-    appendRows: function(sheet, existing, newRows) {
-      return appendSubscriptionAuditRows_(sheet, existing.nextAppendRow, newRows);
-    },
     processMessage: function(msg, labelNames, ctx) {
       var listUnsub = typeof msg.getHeader === 'function' ? msg.getHeader('List-Unsubscribe') : '';
       var listUnsubPost = typeof msg.getHeader === 'function' ? msg.getHeader('List-Unsubscribe-Post') : '';
@@ -1320,7 +1312,6 @@ function runWeeklyPaidSubscriptionAudit() {
   var resurfaceSet = new Set(GTD_CONFIG.PAID_SUBSCRIPTION_RESURFACE_SIGNALS);
 
   return runWeeklyAudit_({
-    label: 'paid subscription audit',
     title: 'Paid subscription audit',
     logTag: 'PAID_SUBSCRIPTION_AUDIT',
     tabName: GTD_CONFIG.PAID_SUBSCRIPTION_AUDIT_TAB,
