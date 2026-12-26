@@ -7,7 +7,7 @@ Google Apps Script monorepo: shared `SparkCore` library (`core/`) + 5 production
 - `bun install --frozen-lockfile && bun run typecheck` — Typecheck (CI uses Bun `1.4.4`).
 - `ruff check . && ruff format --check .` — Lint and check Python formatting.
 - `python3 -m pytest -v tests/python` — Run Python QA, parser, and pre-chunker tests.
-- `python3 scripts/sync_docs_code.py` — Sync `docs/*_Code.gs.md` mirrors for the 4 mirrored pipelines (`receipts-ingestion`, `drive-tagging`, `knowledge-graph-ingestion`, `writing-style-index`; excludes `gtd-state-machine`).
+- `python3 scripts/sync_docs_code.py` — Sync `docs/*_Code.gs.md` mirrors with `projects/*/Code.gs`.
 
 ## Key Guardrails & Docs
 - `test/architecture.test.ts` — `SparkCore` top-level GAS export parity, core manifest/model-ladder checks, and ratcheted debt guards.
