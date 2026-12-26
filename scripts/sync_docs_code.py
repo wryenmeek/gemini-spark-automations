@@ -65,8 +65,21 @@ def sync_writing_style():
     print(f"Synced {doc_path.name}")
 
 
+def sync_gtd_state_machine():
+    doc_path = ROOT / "docs" / "GTD_State_Machine_Automation_Code.gs.md"
+    code_path = ROOT / "projects" / "gtd-state-machine" / "Code.gs"
+    code = code_path.read_text(encoding="utf-8").strip()
+    doc = doc_path.read_text(encoding="utf-8")
+
+    prefix = doc.split("```javascript")[0]
+    new_doc = f"{prefix}```javascript\n{code}\n```\n"
+    doc_path.write_text(new_doc, encoding="utf-8")
+    print(f"Synced {doc_path.name}")
+
+
 if __name__ == "__main__":
     sync_receipts()
     sync_drive_tagging()
     sync_knowledge_graph()
     sync_writing_style()
+    sync_gtd_state_machine()
