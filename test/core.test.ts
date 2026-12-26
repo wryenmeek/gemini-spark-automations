@@ -591,6 +591,72 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(du.isTitleExcluded("", ["receipt"])).toBe(false);
     });
 
+    test("DriveUtils.isFolderExcluded walks nested ancestors, guards root/cycles, and caches lookups", () => {
+      const { context } = loadCoreContext();
+      const du = context.DriveUtils;
+
+      const makeIterator = (items: any[]) => {
+        let idx = 0;
+        return {
+          hasNext: () => idx < items.length,
+          next: () => items[idx++],
+        };
+      };
+
+      let getParentsCalls = 0;
+      const makeFolder = (id: string, parents: any[] = []) => ({
+        getId: () => id,
+        getParents: () => {
+          getParentsCalls++;
+          return makeIterator(parents);
+        },
+      });
+
+      const makeFile = (parents: any[]) => ({
+        getParents: () => makeIterator(parents),
+      });
+
+      // Nested grandchild subfolder: file -> child -> parent -> grandparent (excluded)
+      const rootFolder = makeFolder("root", []);
+      const excludedGrandparent = makeFolder("excluded_gp", [rootFolder]);
+      const parentFolder = makeFolder("parent_1", [excludedGrandparent]);
+      const childFolder = makeFolder("child_1", [parentFolder]);
+
+      expect(du.isFolderExcluded(makeFile([childFolder]), ["excluded_gp"])).toBe(true);
+      const callsAfterFirst = getParentsCalls;
+      expect(callsAfterFirst).toBeGreaterThan(0);
+
+      // Cached lookup: calling again for another file in the same child folder should not re-walk ancestors
+      expect(du.isFolderExcluded(makeFile([childFolder]), ["excluded_gp"])).toBe(true);
+      expect(getParentsCalls).toBe(callsAfterFirst);
+
+      // Root guard: even if "root" is listed in excludedFolderIds, it must not match/over-exclude
+      const safeFolder = makeFolder("safe_1", [rootFolder]);
+      expect(du.isFolderExcluded(makeFile([rootFolder]), ["root"])).toBe(false);
+      expect(du.isFolderExcluded(makeFile([safeFolder]), ["root"])).toBe(false);
+
+      // Cycle guard: cyclic folders must terminate without infinite recursion
+      const cycleA: any = { getId: () => "cycle_a" };
+      const cycleB: any = { getId: () => "cycle_b", getParents: () => makeIterator([cycleA]) };
+      cycleA.getParents = () => makeIterator([cycleB]);
+      expect(du.isFolderExcluded(makeFile([cycleA]), ["excluded_gp"])).toBe(false);
+
+      // Transient getParents() failure must not poison the exclusion cache with false
+      let throwOnce = true;
+      const flakyChild = {
+        getId: () => "flaky_child",
+        getParents: () => {
+          if (throwOnce) {
+            throwOnce = false;
+            throw new Error("Transient Drive error");
+          }
+          return makeIterator([excludedGrandparent]);
+        },
+      };
+      expect(du.isFolderExcluded(makeFile([flakyChild]), ["excluded_gp"])).toBe(false);
+      expect(du.isFolderExcluded(makeFile([flakyChild]), ["excluded_gp"])).toBe(true);
+    });
+
     test("extractFileTextSnippet handles Google Slides shapes extraction", () => {
       const mockSlide = {
         getId: () => "pres_1",

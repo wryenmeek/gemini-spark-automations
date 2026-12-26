@@ -22,7 +22,6 @@
   },
   "no-silent-empty-catch": {
     "core/src/DriveMetadata.js": 1,
-    "core/src/DriveUtils.js": 2,
     "core/src/GeminiFleet.js": 4,
     "core/src/SheetKit.js": 1,
     "projects/knowledge-graph-ingestion/Code.gs": 1,
