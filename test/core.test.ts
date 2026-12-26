@@ -1521,6 +1521,88 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(fallbackDesc).toContain('"doc_type":"Memo"');
     });
 
+    test("DriveMetadata.updateFileMetadata supports Drive API v3 update and falls back to DriveApp on error", () => {
+      let updatedPayload: any = null;
+      let fallbackDesc = "";
+
+      const { context: updateCtx } = loadCoreContext({
+        Drive: {
+          Files: {
+            update: (resource: any, fileId: string) => {
+              updatedPayload = { resource, fileId };
+            },
+          },
+        },
+        DriveApp: {
+          getFileById: () => ({
+            getId: () => "file_update_1",
+            getDescription: () => "",
+            setDescription: (d: string) => {
+              fallbackDesc = d;
+            },
+          }),
+        },
+      });
+
+      const out1 = updateCtx.DriveMetadata.updateFileMetadata("file_update_1", { doc_type: "Spec" });
+      expect(updatedPayload.fileId).toBe("file_update_1");
+      expect(updatedPayload.resource.description).toBe(out1);
+      expect(fallbackDesc).toBe("");
+
+      // Simulate Drive.Files.update throwing -> must fall back to DriveApp.setDescription
+      const { context: fbCtx } = loadCoreContext({
+        Drive: {
+          Files: {
+            update: () => {
+              throw new Error("Drive v3 API unavailable");
+            },
+          },
+        },
+        DriveApp: {
+          getFileById: () => ({
+            getId: () => "file_update_fb_1",
+            getDescription: () => "",
+            setDescription: (d: string) => {
+              fallbackDesc = d;
+            },
+          }),
+        },
+      });
+
+      const out2 = fbCtx.DriveMetadata.updateFileMetadata("file_update_fb_1", { doc_type: "Notes" });
+      expect(fallbackDesc).toBe(out2);
+      expect(fallbackDesc).toContain('"doc_type":"Notes"');
+    });
+
+    test("DriveMetadata.updateFileMetadata logs a warning when reading existing description fails and still writes metadata", () => {
+      const logs: string[] = [];
+      let savedDesc = "";
+
+      const { context: warnCtx } = loadCoreContext({
+        Logger: {
+          log: (msg: string) => {
+            logs.push(msg);
+          },
+        },
+        DriveApp: {
+          getFileById: () => ({
+            getId: () => "file_warn_1",
+            getDescription: () => {
+              throw new Error("Permission denied");
+            },
+            setDescription: (d: string) => {
+              savedDesc = d;
+            },
+          }),
+        },
+      });
+
+      const out = warnCtx.DriveMetadata.updateFileMetadata("file_warn_1", { doc_type: "Report" });
+      expect(logs.some((m) => m.includes("[WARN]") && m.includes("file_warn_1"))).toBe(true);
+      expect(savedDesc).toBe(out);
+      expect(savedDesc).toContain('"doc_type":"Report"');
+    });
+
     test("SheetKit.getIndexedFileIds aggregates unique 25+ char file IDs across multiple tabs", () => {
       const sheets: Record<string, any> = {
         "Master Index": {
@@ -1670,6 +1752,7 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(typeof context.createTaskAlert).toBe("function");
       expect(typeof context.sendEmailDigest).toBe("function");
       expect(Array.isArray(context.DEFAULT_MODEL_LADDER)).toBe(true);
+      expect(Object.isFrozen(context.DEFAULT_MODEL_LADDER)).toBe(true);
 
       // End-to-end call through top-level functions
       expect(context.extractFileId("https://drive.google.com/file/d/1a3FMHki_nWCJarJPmrovlxvMfEEI89KL/view")).toBe(
