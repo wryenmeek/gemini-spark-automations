@@ -89,3 +89,57 @@ def test_drive_metadata_matches_contracts_manifest():
     assert max_len_match and int(max_len_match.group(1)) == contracts["max_description_chars"], (
         "DriveMetadata.js MAX_DESCRIPTION_LENGTH fallback must match contracts.json max_description_chars"
     )
+
+
+def test_contracts_gas_max_pdf_mb_matches_knowledge_graph_ingestion():
+    """
+    Contract: contracts.json gas_max_pdf_mb must match KG_DEFAULTS.MAX_PDF_BYTES
+    in projects/knowledge-graph-ingestion/Code.gs so the manifest cannot drift
+    from the live Apps Script ceiling.
+    """
+    import re
+
+    kg_path = os.path.join(REPO_ROOT, "projects", "knowledge-graph-ingestion", "Code.gs")
+    with open(kg_path, "r", encoding="utf-8") as f:
+        source = f.read()
+
+    match = re.search(r"MAX_PDF_BYTES\s*:\s*(\d+)\s*\*\s*1024\s*\*\s*1024", source)
+    assert match, "Could not locate MAX_PDF_BYTES in knowledge-graph-ingestion/Code.gs"
+    gas_mb = float(match.group(1))
+    contracts = _load_contracts()
+    assert float(contracts["gas_max_pdf_mb"]) == gas_mb, (
+        f"contracts.json gas_max_pdf_mb ({contracts['gas_max_pdf_mb']}) must equal "
+        f"knowledge-graph-ingestion MAX_PDF_BYTES ({gas_mb} MB)"
+    )
+
+
+def test_python_scripts_use_shared_contracts_loader():
+    """
+    Contract: Python prechunker and scanner scripts load contracts.json via
+    scripts/_contracts.py instead of duplicating loader boilerplate or
+    hardcoding the Extracted_Chapters folder literal in code.
+    """
+    expected_folder = _load_contracts()["extracted_chapters_dir"]
+    consumer_scripts = [
+        "fleet_prechunker.py",
+        "prechunk_oversized_books.py",
+        "scan_3rd_party_archives.py",
+        "scan_suppliments.py",
+    ]
+    for name in consumer_scripts:
+        path = os.path.join(SCRIPTS_DIR, name)
+        with open(path, "r", encoding="utf-8") as f:
+            source = f.read()
+        assert "from _contracts import load_contracts" in source, (
+            f"scripts/{name} must import load_contracts from _contracts"
+        )
+        code_lines = [
+            line
+            for line in source.splitlines()
+            if not line.lstrip().startswith("#") and '"""' not in line
+        ]
+        # Exclude module docstrings by checking quoted literal outside docstrings only via simple check
+        assert not any(
+            f'"{expected_folder}"' in line and "CONTRACTS" not in line
+            for line in code_lines
+        ), f"scripts/{name} hardcodes '{expected_folder}' instead of using EXTRACTED_CHAPTERS_DIR"
