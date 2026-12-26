@@ -318,4 +318,19 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
 
     enforceRatchet("consumer-no-query-api-key", violations);
   });
+
+  test("14. SheetKit.batchAppendRows Preference: consumer projects check SparkCore.SheetKit.batchAppendRows before SparkCore.batchAppendRows", () => {
+    const targets = [
+      "projects/writing-style-index/Code.gs",
+      "projects/receipts-ingestion/Code.gs",
+    ];
+    for (const relPath of targets) {
+      const code = fs.readFileSync(path.join(repoRoot, relPath), "utf8");
+      const sheetKitIdx = code.indexOf("SparkCore.SheetKit.batchAppendRows");
+      const fallbackIdx = code.indexOf("SparkCore.batchAppendRows");
+      expect(sheetKitIdx, `${relPath} must reference SparkCore.SheetKit.batchAppendRows`).toBeGreaterThan(-1);
+      expect(fallbackIdx, `${relPath} must reference SparkCore.batchAppendRows fallback`).toBeGreaterThan(-1);
+      expect(sheetKitIdx, `${relPath} must check SparkCore.SheetKit.batchAppendRows before SparkCore.batchAppendRows`).toBeLessThan(fallbackIdx);
+    }
+  });
 });
