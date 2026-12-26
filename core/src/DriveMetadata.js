@@ -165,15 +165,21 @@ var DriveMetadata = (function() {
 
     const formatted = formatMetadata(merged);
 
-    // Try Advanced Drive API v2/v3 patch first for atomic update
+    // Try Advanced Drive API v2 (patch) or v3 (update) first for atomic update
     try {
-      if (typeof Drive !== "undefined" && Drive.Files && typeof Drive.Files.patch === "function") {
-        Drive.Files.patch({ description: formatted }, fileId);
-        return formatted;
+      if (typeof Drive !== "undefined" && Drive.Files) {
+        if (typeof Drive.Files.patch === "function") {
+          Drive.Files.patch({ description: formatted }, fileId);
+          return formatted;
+        }
+        if (typeof Drive.Files.update === "function") {
+          Drive.Files.update({ description: formatted }, fileId);
+          return formatted;
+        }
       }
     } catch (e) {
       if (typeof Logger !== "undefined") {
-        Logger.log("[WARN] Drive.Files.patch failed, falling back to DriveApp: " + e.toString());
+        Logger.log("[WARN] Drive.Files metadata update failed, falling back to DriveApp: " + e.toString());
       }
     }
 

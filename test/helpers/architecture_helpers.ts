@@ -115,14 +115,14 @@ export async function loadSimulatedGasLibrary(mocks: Record<string, any> = {}): 
       const fnMatch = line.match(/^function\s+([A-Za-z_$][\w$]*)\s*\(/);
       if (fnMatch) {
         const name = fnMatch[1]!;
-        if (!name.startsWith("_") && !name.endsWith("_")) {
+        if (!name.endsWith("_")) {
           topLevelFunctions.add(name);
         }
       }
       const varMatch = line.match(/^var\s+([A-Za-z_$][\w$]*)\b/);
       if (varMatch) {
         const name = varMatch[1]!;
-        if (!name.startsWith("_") && !name.endsWith("_")) {
+        if (!name.endsWith("_")) {
           topLevelVars.add(name);
         }
       }
