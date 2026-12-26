@@ -1124,11 +1124,18 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       const { context } = loadGtdContext({
         UrlFetchApp: {
           fetch: (url: string, opts?: any) => {
-            if (url.includes("gemini-decision-1")) {
+            if (url.includes("/v1beta/decisions")) {
               return {
                 getResponseCode: () => 200,
                 getContentText: () => JSON.stringify({
-                  choices: [{ answer: "next_action", probabilities: { next_action: 0.55 } }],
+                  answers: {
+                    gtd_state: {
+                      type: "choice",
+                      choice: "next_action",
+                      confidence: 0.55,
+                      probabilities: { next_action: 0.55 },
+                    },
+                  },
                 }),
               };
             }
@@ -1512,7 +1519,85 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     });
 
     expect(() => context.callGeminiDecisionsApi("Test email", "test_api_key")).toThrow(
-      'Decisions API failed [404]: {"error":{"code":404,"message":"Not Found"}}'
+      "Decisions API failed [404]: HTTP_404"
     );
+  });
+
+  test("callGeminiDecisionsApi handles daily quota 429 by banning model and skipping repeat fetch", () => {
+    let fetchCount = 0;
+    const cache = new Map<string, string>();
+    const { context } = loadGtdContext({
+      CacheService: {
+        getScriptCache: () => ({
+          get: (k: string) => cache.get(k) ?? null,
+          put: (k: string, v: string) => {
+            cache.set(k, v);
+          },
+          remove: (k: string) => {
+            cache.delete(k);
+          },
+        }),
+      },
+      UrlFetchApp: {
+        fetch: () => {
+          fetchCount++;
+          return {
+            getResponseCode: () => 429,
+            getContentText: () =>
+              '{"error":{"code":429,"message":"You exceeded your daily quota (GenerateRequestsPerDayPerProjectPerModel)"}}',
+          };
+        },
+      },
+    });
+
+    expect(() => context.callGeminiDecisionsApi("First email", "test_api_key")).toThrow(
+      "Decisions API failed [429]: DAILY_QUOTA"
+    );
+    expect(() => context.callGeminiDecisionsApi("Second email", "test_api_key")).toThrow(
+      "Decisions API failed [DAILY_QUOTA_BANNED]: DAILY_QUOTA_BANNED"
+    );
+    expect(fetchCount).toBe(1);
+  });
+
+  test("callGeminiDecisionsApi delegates to SparkCore.callDecisionsAPI and preserves noul thresholds", () => {
+    const seen: { input: any; questions: any; apiKey: any } = { input: null, questions: null, apiKey: null };
+    const { context } = loadGtdContext();
+    context.SparkCore.callDecisionsAPI = (input: any, questions: any, apiKey: any) => {
+      seen.input = input;
+      seen.questions = questions;
+      seen.apiKey = apiKey;
+      return {
+        ok: true,
+        model: "gemini-decision-1",
+        latencyMs: 17,
+        results: {
+          gtd_state: {
+            choice: "scheduled",
+            confidence: 0.91,
+            probabilities: { scheduled: 0.91, next_action: 0.09 },
+          },
+          requires_calendar_event: { noul: 0.5 },
+          requires_google_task: { noul: 0.49 },
+        },
+        usage: { total_input_tokens: 120, total_output_tokens: 0 },
+      };
+    };
+
+    const res = context.callGeminiDecisionsApi("Meet tomorrow at 10am", "k_123");
+    expect(seen.input).toBe("Meet tomorrow at 10am");
+    expect(seen.apiKey).toBe("k_123");
+    expect(seen.questions.gtd_state.type).toBe("choice");
+    expect(seen.questions.requires_calendar_event.type).toBe("noul");
+    expect(seen.questions.requires_google_task.type).toBe("noul");
+    expect(res).toEqual({
+      latencyMs: 17,
+      gtd_state: "scheduled",
+      confidence: 0.91,
+      probabilities: { scheduled: 0.91, next_action: 0.09 },
+      requires_calendar_event: true,
+      requires_google_task: false,
+      inputTokens: 120,
+      outputTokens: 0,
+    });
   });
 });
