@@ -68,9 +68,11 @@ def test_python_prechunker_uses_contracts_manifest():
 
 def test_drive_metadata_matches_contracts_manifest():
     """
-    Contract: core/src/DriveMetadata.js references contracts.json and aligns
-    with schema_v and max_description_chars.
+    Contract: core/src/DriveMetadata.js references contracts.json and its
+    GAS/bare-VM inline fallbacks match schema_v and max_description_chars.
     """
+    import re
+
     drive_meta_path = os.path.join(REPO_ROOT, "core", "src", "DriveMetadata.js")
     with open(drive_meta_path, "r", encoding="utf-8") as f:
         source = f.read()
@@ -79,5 +81,11 @@ def test_drive_metadata_matches_contracts_manifest():
         "core/src/DriveMetadata.js must reference contracts.json"
     )
     contracts = _load_contracts()
-    assert str(contracts["schema_v"]) in source
-    assert str(contracts["max_description_chars"]) in source
+    schema_match = re.search(r"const\s+SCHEMA_VERSION\s*=.*?:\s*(\d+)\s*;", source)
+    max_len_match = re.search(r"const\s+MAX_DESCRIPTION_LENGTH\s*=.*?:\s*(\d+)\s*;", source)
+    assert schema_match and int(schema_match.group(1)) == contracts["schema_v"], (
+        "DriveMetadata.js SCHEMA_VERSION fallback must match contracts.json schema_v"
+    )
+    assert max_len_match and int(max_len_match.group(1)) == contracts["max_description_chars"], (
+        "DriveMetadata.js MAX_DESCRIPTION_LENGTH fallback must match contracts.json max_description_chars"
+    )
