@@ -422,7 +422,10 @@ function callGeminiDecisionsApi(emailText, apiKey) {
   if (!res || !res.ok) {
     var statusOrReason = res && res.status !== undefined ? res.status : (res && res.reason ? res.reason : 'UNKNOWN');
     var detail = res && res.reason ? res.reason : 'UNKNOWN';
-    throw new Error('Decisions API failed [' + statusOrReason + ']: ' + detail);
+    var msg = (statusOrReason === detail)
+      ? 'Decisions API failed [' + statusOrReason + ']'
+      : 'Decisions API failed [' + statusOrReason + ']: ' + detail;
+    throw new Error(msg);
   }
 
   var answers = res.results || {};

@@ -1554,7 +1554,7 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       "Decisions API failed [429]: DAILY_QUOTA"
     );
     expect(() => context.callGeminiDecisionsApi("Second email", "test_api_key")).toThrow(
-      "Decisions API failed [DAILY_QUOTA_BANNED]: DAILY_QUOTA_BANNED"
+      "Decisions API failed [DAILY_QUOTA_BANNED]"
     );
     expect(fetchCount).toBe(1);
   });
