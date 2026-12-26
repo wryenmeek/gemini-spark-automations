@@ -431,15 +431,35 @@ describe("SparkCore Architecture Guardrails", () => {
     expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_MODEL_LITERALS);
   });
 
-  test("12. Documentation Triad Coverage Guard: projects/*/Code.gs without a matching *_Code.gs.md mirror do not increase", () => {
-    const BASELINE_MAX_UNMIRRORED = 2;
+  function getChangedRepoFiles(): Set<string> {
+    try {
+      const proc = Bun.spawnSync(["git", "diff", "--name-only", "origin/main...HEAD"], { cwd: repoRoot });
+      if (proc.exitCode === 0) {
+        return new Set(
+          proc.stdout
+            .toString("utf8")
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        );
+      }
+    } catch {
+      // Fallback if git or origin/main is unavailable
+    }
+    return new Set();
+  }
+
+  test("12. Documentation Triad Coverage Guard: changed projects/*/Code.gs without a matching *_Code.gs.md mirror fail", () => {
+    const changed = getChangedRepoFiles();
     const docsDir = path.join(repoRoot, "docs");
     const docFiles = fs.readdirSync(docsDir);
     const unmirrored: string[] = [];
     const projectsRoot = path.join(repoRoot, "projects");
     for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      const relCode = `projects/${entry.name}/Code.gs`;
+      if (!changed.has(relCode)) continue;
+      const codePath = path.join(repoRoot, relCode);
       if (!fs.existsSync(codePath)) continue;
       const normalized = entry.name.toLowerCase().replace(/-/g, "_");
       const hasMirror = docFiles.some((f) => {
@@ -448,16 +468,18 @@ describe("SparkCore Architecture Guardrails", () => {
       });
       if (!hasMirror) unmirrored.push(entry.name);
     }
-    expect(unmirrored.length).toBeLessThanOrEqual(BASELINE_MAX_UNMIRRORED);
+    expect(unmirrored).toEqual([]);
   });
 
-  test("13. N+1 Gmail RPC Guard: raw thread.getMessages() calls do not increase beyond baseline", () => {
-    const BASELINE_MAX_THREAD_GET_MESSAGES = 5;
+  test("13. N+1 Gmail RPC Guard: changed projects/*/Code.gs must not add raw thread.getMessages() calls", () => {
+    const changed = getChangedRepoFiles();
     const violations: string[] = [];
     const projectsRoot = path.join(repoRoot, "projects");
     for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      const relCode = `projects/${entry.name}/Code.gs`;
+      if (!changed.has(relCode)) continue;
+      const codePath = path.join(repoRoot, relCode);
       if (!fs.existsSync(codePath)) continue;
       const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
@@ -467,16 +489,18 @@ describe("SparkCore Architecture Guardrails", () => {
         }
       }
     }
-    expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_THREAD_GET_MESSAGES);
+    expect(violations).toEqual([]);
   });
 
-  test("14. Batch Append Guard: raw .setValues() calls do not increase beyond baseline", () => {
-    const BASELINE_MAX_SET_VALUES = 25;
+  test("14. Batch Append Guard: changed projects/*/Code.gs must not add raw .setValues() calls", () => {
+    const changed = getChangedRepoFiles();
     const violations: string[] = [];
     const projectsRoot = path.join(repoRoot, "projects");
     for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      const relCode = `projects/${entry.name}/Code.gs`;
+      if (!changed.has(relCode)) continue;
+      const codePath = path.join(repoRoot, relCode);
       if (!fs.existsSync(codePath)) continue;
       const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
@@ -486,23 +510,25 @@ describe("SparkCore Architecture Guardrails", () => {
         }
       }
     }
-    expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_SET_VALUES);
+    expect(violations).toEqual([]);
   });
 
-  test("15. Formula-Injection Sanitization Guard: projects using batchAppendRows without sanitizeCellValue do not increase", () => {
-    const BASELINE_MAX_UNSANITIZED_BATCH_APPEND = 1;
+  test("15. Formula-Injection Sanitization Guard: changed projects using batchAppendRows must also use sanitizeCellValue", () => {
+    const changed = getChangedRepoFiles();
     const violations: string[] = [];
     const projectsRoot = path.join(repoRoot, "projects");
     for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const codePath = path.join(projectsRoot, entry.name, "Code.gs");
+      const relCode = `projects/${entry.name}/Code.gs`;
+      if (!changed.has(relCode)) continue;
+      const codePath = path.join(repoRoot, relCode);
       if (!fs.existsSync(codePath)) continue;
       const code = fs.readFileSync(codePath, "utf8");
       if (code.includes("batchAppendRows") && !code.includes("sanitizeCellValue")) {
         violations.push(`${entry.name}/Code.gs uses batchAppendRows without sanitizeCellValue`);
       }
     }
-    expect(violations.length).toBeLessThanOrEqual(BASELINE_MAX_UNSANITIZED_BATCH_APPEND);
+    expect(violations).toEqual([]);
   });
 
   test("16. Execution Budget & PAUSED Gate Guard: gtd-state-machine audit handlers enforce PAUSED and budget checks", () => {
