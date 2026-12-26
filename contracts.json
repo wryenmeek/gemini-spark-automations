@@ -2,6 +2,6 @@
   "schema_v": 1,
   "max_description_chars": 1024,
   "max_chunk_mb": 13.5,
-  "gas_max_pdf_mb": 14.0,
+  "gas_max_pdf_mb": 15.0,
   "extracted_chapters_dir": "Extracted_Chapters"
 }

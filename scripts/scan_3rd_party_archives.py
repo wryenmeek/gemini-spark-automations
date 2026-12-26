@@ -8,8 +8,12 @@ flagging those exceeding the 15MB limit that require pre-chunking.
 import json
 import subprocess
 
+from _contracts import load_contracts
+
+CONTRACTS = load_contracts()
 ROOT_FOLDER_ID = "13Ovbl0JQZ3EGXDBY7UDFeSP6gd8_sHTC"
 MAX_MB_THRESHOLD = 14.0  # Safe threshold below Apps Script 15MB limit
+EXTRACTED_CHAPTERS_DIR = CONTRACTS["extracted_chapters_dir"]
 OUTPUT_JSON = "/tmp/3rd_party_archives_inventory.json"
 
 
@@ -96,7 +100,7 @@ def main():
                     visited.add(it["id"])
                     all_folders.append((it["id"], item_path))
                     # Avoid traversing inside Extracted_Chapters or seeds/legacy
-                    if "Extracted_Chapters" not in it["name"] and "seeds" not in it["name"]:
+                    if EXTRACTED_CHAPTERS_DIR not in it["name"] and "seeds" not in it["name"]:
                         queue.append((it["id"], item_path))
             else:
                 file_count += 1

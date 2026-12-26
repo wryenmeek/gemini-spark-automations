@@ -21,10 +21,9 @@ try:
 except ImportError:
     pymupdf = None
 
-_CONTRACTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "contracts.json")
-with open(_CONTRACTS_PATH, "r", encoding="utf-8") as _f:
-    CONTRACTS = json.load(_f)
+from _contracts import load_contracts
 
+CONTRACTS = load_contracts()
 MAX_CHUNK_MB = float(CONTRACTS["max_chunk_mb"])  # Safe buffer below GAS PDF ceiling
 EXTRACTED_CHAPTERS_DIR = CONTRACTS["extracted_chapters_dir"]
 INVENTORY_JSON = "/tmp/3rd_party_archives_inventory.json"
@@ -109,29 +108,29 @@ def get_or_create_extracted_folder(parent_id, folder_label, state, state_file=ST
 
     # Check if folder already exists in Drive
     items = get_remote_drive_items(parent_id)
-    if "Extracted_Chapters" in items and "folder" in items["Extracted_Chapters"]["type"]:
-        folder_id = items["Extracted_Chapters"]["id"]
-        print(f"  [FOUND] Extracted_Chapters folder for {folder_label} ({parent_id}): {folder_id}")
+    if EXTRACTED_CHAPTERS_DIR in items and "folder" in items[EXTRACTED_CHAPTERS_DIR]["type"]:
+        folder_id = items[EXTRACTED_CHAPTERS_DIR]["id"]
+        print(f"  [FOUND] {EXTRACTED_CHAPTERS_DIR} folder for {folder_label} ({parent_id}): {folder_id}")
         state["extracted_folders"][parent_id] = folder_id
         save_state(state, state_file)
         return folder_id
 
     # Create Extracted_Chapters folder
-    print(f"  [MKDIR] Creating 'Extracted_Chapters' in {folder_label} ({parent_id})...")
-    cmd = ["gdrive", "mutate", "mkdir", "Extracted_Chapters", "--parent", parent_id]
+    print(f"  [MKDIR] Creating '{EXTRACTED_CHAPTERS_DIR}' in {folder_label} ({parent_id})...")
+    cmd = ["gdrive", "mutate", "mkdir", EXTRACTED_CHAPTERS_DIR, "--parent", parent_id]
     try:
         res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
         if res.returncode == 0:
             items = get_remote_drive_items(parent_id)
-            if "Extracted_Chapters" in items:
-                folder_id = items["Extracted_Chapters"]["id"]
-                print(f"  [CREATED] Extracted_Chapters folder for {folder_label}: {folder_id}")
+            if EXTRACTED_CHAPTERS_DIR in items:
+                folder_id = items[EXTRACTED_CHAPTERS_DIR]["id"]
+                print(f"  [CREATED] {EXTRACTED_CHAPTERS_DIR} folder for {folder_label}: {folder_id}")
                 state["extracted_folders"][parent_id] = folder_id
                 save_state(state, state_file)
                 return folder_id
-        print(f"[ERROR] Failed to create Extracted_Chapters in {folder_label}: {res.stderr}")
+        print(f"[ERROR] Failed to create {EXTRACTED_CHAPTERS_DIR} in {folder_label}: {res.stderr}")
     except subprocess.TimeoutExpired:
-        print(f"[ERROR] Timeout creating Extracted_Chapters in {folder_label}")
+        print(f"[ERROR] Timeout creating {EXTRACTED_CHAPTERS_DIR} in {folder_label}")
 
     return None
 

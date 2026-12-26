@@ -7,21 +7,18 @@ Uploads processed chunks directly into Google Drive's 'Extracted_Chapters' folde
 for autonomous ingestion by the Apps Script dynamic Gemini model pipeline.
 """
 
-import json
 import os
 import re
 import subprocess
 import tempfile
 
 import pymupdf
+from _contracts import load_contracts
 
-_CONTRACTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "contracts.json")
-with open(_CONTRACTS_PATH, "r", encoding="utf-8") as _f:
-    CONTRACTS = json.load(_f)
+CONTRACTS = load_contracts()
 
 DRIVE_CHUNKS_FOLDER_ID = "1RdzBAGF4aFYbVmU-1T_NiD7kHt8EB8yp"
 MAX_CHUNK_MB = float(CONTRACTS["max_chunk_mb"])
-EXTRACTED_CHAPTERS_DIR = CONTRACTS["extracted_chapters_dir"]
 
 
 def get_remote_drive_files(folder_id):
