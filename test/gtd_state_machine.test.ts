@@ -1433,4 +1433,31 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       expect(audit.rows[3]![0]).toBe("new@paid.test");
     });
   });
+
+  describe("audit handler structural guardrails", () => {
+    test("audit handlers enforce PAUSED state machine gate and execution budget checks", () => {
+      const code = fs.readFileSync(path.join(import.meta.dir, "..", "projects/gtd-state-machine/Code.gs"), "utf8");
+      for (const fnName of ["runWeeklySubscriptionAudit", "runWeeklyPaidSubscriptionAudit"]) {
+        const start = code.indexOf(`function ${fnName}()`);
+        expect(start).toBeGreaterThan(-1);
+        const nextFn = code.indexOf("\nfunction ", start + 1);
+        const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+        expect(body).toContain("SYSTEM_STATE_MACHINE");
+        expect(body).toContain("createExecutionBudget");
+        expect(body).toContain("isBudgetExpired_");
+      }
+    });
+
+    test("audit handlers wire Run_Telemetry logging and Google Tasks alerts", () => {
+      const code = fs.readFileSync(path.join(import.meta.dir, "..", "projects/gtd-state-machine/Code.gs"), "utf8");
+      for (const fnName of ["runWeeklySubscriptionAudit", "runWeeklyPaidSubscriptionAudit"]) {
+        const start = code.indexOf(`function ${fnName}()`);
+        expect(start).toBeGreaterThan(-1);
+        const nextFn = code.indexOf("\nfunction ", start + 1);
+        const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+        expect(body).toContain("logRunTelemetry_");
+        expect(body).toContain("createTaskAlert");
+      }
+    });
+  });
 });

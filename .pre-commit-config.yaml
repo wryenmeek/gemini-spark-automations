@@ -39,7 +39,7 @@ repos:
 
       - id: sparkcore-architecture-tests
         name: SparkCore GAS Library Architecture Guardrails
-        entry: bun test test/architecture.test.ts
+        entry: bun test test/architecture.test.ts test/consumer_architecture.test.ts
         language: system
         pass_filenames: false
         always_run: true
