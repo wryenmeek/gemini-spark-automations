@@ -96,6 +96,7 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
       ["projects/drive-tagging/Code.gs", "docs/Drive_Tagging_Automation_Code.gs.md"],
       ["projects/knowledge-graph-ingestion/Code.gs", "docs/Knowledge_Graph_Automation_Code.gs.md"],
       ["projects/writing-style-index/Code.gs", "docs/Writing_Style_Index_Automation_Code.gs.md"],
+      ["projects/gtd-state-machine/Code.gs", "docs/GTD_State_Machine_Automation_Code.gs.md"],
     ];
     const bomViolations: string[] = [];
     const syncViolations: string[] = [];
