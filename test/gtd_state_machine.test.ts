@@ -228,14 +228,25 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
     expect(stale[0].threadId).toBe("thr_stale_1");
   });
 
-  test("testGtdDryRun validates Control Plane tabs, Gmail labels, and API key", () => {
+  test("testGtdDryRun validates Control Plane tabs, PAID_SUBSCRIPTION_AUDIT_CADENCE, Gmail labels, and API key", () => {
     const { context } = loadGtdContext({
       SpreadsheetApp: {
         openById: () => ({
-          getSheetByName: (name: string) =>
-            ["System_Config", "State_Ledger", "Sender_Rules", "Weekly_Log_Registry", "Subscription_Audit"].includes(name)
+          getSheetByName: (name: string) => {
+            if (name === "System_Config") {
+              return {
+                getDataRange: () => ({
+                  getValues: () => [
+                    ["SYSTEM_STATE_MACHINE", "ACTIVE"],
+                    ["PAID_SUBSCRIPTION_AUDIT_CADENCE", "WEEKLY_THU_1600"],
+                  ],
+                }),
+              };
+            }
+            return ["State_Ledger", "Sender_Rules", "Weekly_Log_Registry", "Subscription_Audit", "Paid_Subscription_Audit"].includes(name)
               ? {}
-              : null,
+              : null;
+          },
         }),
       },
       GmailApp: {
@@ -248,13 +259,15 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
     expect(report.missingTabs).toEqual([]);
     expect(report.missingLabels).toEqual([]);
     expect(report.apiKeyConfigured).toBe(true);
+    expect(report.paidSubscriptionCadenceConfigured).toBe(true);
   });
 
-  test("setupGtdTriggers installs daily 8:45, Friday 15:00 subscription audit, and Sunday 18:00 weekly audit triggers", () => {
+  test("setupGtdTriggers installs daily 8:45, Thursday 16:00 paid subscription audit, Friday 15:00 subscription audit, and Sunday 18:00 weekly audit triggers", () => {
     const installed: any[] = [];
     const { context } = loadGtdContext({
       ScriptApp: {
         WeekDay: {
+          THURSDAY: { _day: "THURSDAY" },
           FRIDAY: { _day: "FRIDAY" },
           SUNDAY: { _day: "SUNDAY" },
           MONDAY: { _day: "MONDAY" },
@@ -288,6 +301,7 @@ describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
     context.setupGtdTriggers();
     expect(installed).toEqual([
       { handler: "runDailyGtdTriage", type: "daily", hour: 8, minute: 45 },
+      { handler: "runWeeklyPaidSubscriptionAudit", type: "weekly", day: { _day: "THURSDAY" }, hour: 16 },
       { handler: "runWeeklySubscriptionAudit", type: "weekly", day: { _day: "FRIDAY" }, hour: 15 },
       { handler: "runWeeklyGtdAudit", type: "weekly", day: { _day: "SUNDAY" }, hour: 18 },
     ]);
@@ -1146,6 +1160,7 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
         GmailApp: {
           getUserLabelByName: (name: string) => ({ getName: () => name }),
           createLabel: (name: string) => ({ getName: () => name }),
+          getMessagesForThreads: (threads: any[]) => threads.map((t) => t.getMessages()),
         },
         Calendar: {
           Events: {
@@ -1173,6 +1188,249 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       expect(result.executionRow[4]).toBe("Extraction_Fallback");
       expect(result.executionRow[8]).toBe("GTD/Scheduled");
       expect(insertedEvents.length).toBe(1);
+    });
+  });
+
+  describe("Paid_Subscription_Audit (runWeeklyPaidSubscriptionAudit) (#32)", () => {
+    function makePaidSS(paidSheet: any, opts: { systemState?: string } = {}) {
+      return {
+        getSheetByName: (name: string) => {
+          if (name === "System_Config") {
+            return {
+              getDataRange: () => ({
+                getValues: () => [
+                  ["SYSTEM_STATE_MACHINE", opts.systemState || "ACTIVE"],
+                  ["PAID_SUBSCRIPTION_AUDIT_CADENCE", "WEEKLY_THU_1600"],
+                ],
+              }),
+            };
+          }
+          if (name === "Sender_Rules") {
+            return {
+              getLastRow: () => 4,
+              getDataRange: () => ({
+                getValues: () => [
+                  ["Header"],
+                  [],
+                  ["Rule ID", "Rule Name", "Match Field", "Match Operator", "Match Pattern", "Target GTD State", "Assigned Priority", "Auto-Archive", "Apply Label", "Rule Status", "Execution Notes"],
+                  ["RUL-001", "Nabu Casa Renewal Alerts", "Sender Email", "EQUALS", "support@nabucasa.com", "GTD/Scheduled", "Low", "TRUE", "TRUE", "Active", ""],
+                ],
+              }),
+            };
+          }
+          if (name === "Paid_Subscription_Audit") return paidSheet;
+          return null;
+        },
+      };
+    }
+
+    function makePaidMsg(opts: { from: string; subject: string; body?: string; date?: string }) {
+      return {
+        getFrom: () => opts.from,
+        getSubject: () => opts.subject,
+        getPlainBody: () => opts.body || "",
+        getDate: () => new Date(opts.date || "2026-12-24T15:00:00Z"),
+      };
+    }
+
+    test("classifies paid subscription signals and excludes shipping, Zelle, utility, one-time retail, and unpaid newsletters", () => {
+      const { context } = loadGtdContext();
+      expect(context.classifyPaidSubscriptionSignal_("Your monthly subscription receipt", "Charged $15.99", "billing@saas.test", "SaaS")).toMatchObject({
+        signal: "Recurring Receipt",
+        amount: "$15.99",
+        billingCycle: "Monthly",
+      });
+      expect(context.classifyPaidSubscriptionSignal_("Upcoming renewal reminder", "Your plan renews on Jan 1 for $120.00/yr", "support@cloud.test", "Cloud")).toMatchObject({
+        signal: "Upcoming Renewal",
+        amount: "$120.00",
+        billingCycle: "Annual",
+      });
+      expect(context.classifyPaidSubscriptionSignal_("Important: price increase", "New price will be $22.99/mo", "billing@stream.test", "Stream")).toMatchObject({
+        signal: "Price Increase",
+        amount: "$22.99",
+        billingCycle: "Monthly",
+      });
+      expect(context.classifyPaidSubscriptionSignal_("Your free trial is ending soon", "Converted to paid $9.99/mo", "hello@app.test", "App")).toMatchObject({
+        signal: "Trial Expiring",
+      });
+
+      // Exclusions
+      expect(context.classifyPaidSubscriptionSignal_("Your package has shipped", "Tracking number 123", "ship@store.test", "Store")).toBeNull();
+      expect(context.classifyPaidSubscriptionSignal_("Zelle payment received", "Funds transfer from Bob", "alerts@bank.test", "Bank")).toBeNull();
+      expect(context.classifyPaidSubscriptionSignal_("Your electric bill is ready", "Utility bill $80.00", "billing@power.test", "Power")).toBeNull();
+      expect(context.classifyPaidSubscriptionSignal_("Order confirmation #12345", "Receipt for your order has been placed", "orders@shop.test", "Shop")).toBeNull();
+      expect(context.classifyPaidSubscriptionSignal_("Weekly Substack digest", "Top stories this week", "news@substack.test", "Substack")).toBeNull();
+    });
+
+    test("deduplicates, re-surfaces Keep/Canceled on Price Increase or Upcoming Renewal, updates Pending, and uses batchAppendRows", () => {
+      const audit = makeAuditSheet([
+        ["keep@cloud.test", "Cloud Keep", "Recurring Receipt", "$10.00", "Monthly", 1, "Old", "2026-12-01", "None", "2026-11-01", "2026-12-01", "Keep", "2026-12-01", "Keep forever"],
+        ["canceled@stream.test", "Stream", "Recurring Receipt", "$15.00", "Monthly", 1, "Old", "2026-12-01", "None", "2026-10-01", "2026-12-01", "Canceled", "2026-12-01", "Old cancel"],
+        ["pending@app.test", "App", "Recurring Receipt", "$5.00", "Monthly", 1, "Old app", "2026-12-10", "None", "2026-12-10", "2026-12-10", "Pending", "", "Watch this"],
+      ]);
+
+      const threads = [
+        makeSubscriptionThread([
+          makePaidMsg({ from: "Cloud Keep <keep@cloud.test>", subject: "Subscription receipt", body: "Charged $10.00 monthly" }),
+          makePaidMsg({ from: "Stream <canceled@stream.test>", subject: "Price increase notice", body: "Your subscription price is increasing from $15.00 to $19.99/mo" }),
+          makePaidMsg({ from: "App <pending@app.test>", subject: "=HYPERLINK(\"x\") receipt", body: "Monthly charge $5.00" }),
+          makePaidMsg({ from: "Nabu Casa <support@nabucasa.com>", subject: "Upcoming renewal for Home Assistant", body: "Your annual subscription renews on Jan 1 for $65.00" }),
+        ]),
+      ];
+
+      const { gmail, calls } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+      const { context } = loadGtdContext({
+        SpreadsheetApp: { openById: () => makePaidSS(audit.sheet) },
+        GmailApp: gmail,
+      });
+
+      const batchAppendCalls: any[][] = [];
+      const origBatchAppend = context.SparkCore.SheetKit.batchAppendRows;
+      context.SparkCore.SheetKit.batchAppendRows = (sheet: any, rows: any[][]) => {
+        batchAppendCalls.push(rows);
+        return origBatchAppend(sheet, rows);
+      };
+
+      const res = context.runWeeklyPaidSubscriptionAudit();
+      expect(res.status).toBe("SUCCESS");
+      expect(res.skipped).toBe(1);
+      expect(res.resurfaced).toBe(1);
+      expect(res.updated).toBe(2);
+      expect(res.inserted).toBe(1);
+      expect(calls.getMessagesForThreads).toBe(1);
+      expect(batchAppendCalls.length).toBe(1);
+
+      // Row 7 (Keep) untouched on normal Recurring Receipt
+      expect(audit.rows[0]![11]).toBe("Keep");
+      // Row 8 (Canceled) re-surfaced to Pending on Price Increase while preserving First Seen & Notes
+      expect(audit.rows[1]![2]).toBe("Price Increase");
+      expect(audit.rows[1]![9]).toBe("2026-10-01");
+      expect(audit.rows[1]![11]).toBe("Pending");
+      expect(audit.rows[1]![13]).toBe("Old cancel");
+      // Row 9 (Pending) updated in place with sanitized subject and preserved First Seen & Notes
+      expect(audit.rows[2]![6]).toBe("'=HYPERLINK(\"x\") receipt");
+      expect(audit.rows[2]![9]).toBe("2026-12-10");
+      expect(audit.rows[2]![13]).toBe("Watch this");
+      // Row 10 (New) appended via batchAppendRows with Sender_Rules Match populated
+      expect(audit.rows[3]![0]).toBe("support@nabucasa.com");
+      expect(audit.rows[3]![8]).toBe("RUL-001 (Nabu Casa Renewal Alerts)");
+      expect(audit.rows[3]![11]).toBe("Pending");
+    });
+
+    test("exits early without scanning Gmail when SYSTEM_STATE_MACHINE is PAUSED", () => {
+      const audit = makeAuditSheet([]);
+      const { gmail, calls } = makeGmailMock(() => {
+        throw new Error("GmailApp.search must not be called while PAUSED");
+      });
+      const { context } = loadGtdContext({
+        SpreadsheetApp: { openById: () => makePaidSS(audit.sheet, { systemState: "PAUSED" }) },
+        GmailApp: gmail,
+      });
+
+      const res = context.runWeeklyPaidSubscriptionAudit();
+      expect(res.status).toBe("PAUSED");
+      expect(calls.search.length).toBe(0);
+      expect(audit.stats.setValuesCalls).toEqual([]);
+    });
+
+    test("stops scanning when isBudgetExpired_() trips mid-run and still persists partial results", () => {
+      const audit = makeAuditSheet([]);
+      const threads = [
+        makeSubscriptionThread([makePaidMsg({ from: "One <one@paid.test>", subject: "Monthly charge $9.99" })]),
+        makeSubscriptionThread([makePaidMsg({ from: "Two <two@paid.test>", subject: "Monthly charge $12.99" })]),
+      ];
+      const { gmail } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+      const { context } = loadGtdContext({
+        SpreadsheetApp: { openById: () => makePaidSS(audit.sheet) },
+        GmailApp: gmail,
+      });
+
+      let checks = 0;
+      context.Harness.createExecutionBudget = () => ({ isTimeExpiring: () => ++checks > 2 });
+
+      const res = context.runWeeklyPaidSubscriptionAudit();
+      expect(res.status).toBe("SUCCESS");
+      expect(res.budgetExpired).toBe(true);
+      expect(res.scannedThreads).toBe(1);
+      expect(res.inserted).toBe(1);
+      expect(audit.rows.length).toBe(1);
+      expect(audit.rows[0]![0]).toBe("one@paid.test");
+    });
+
+    test("raises URGENT: GTD Paid Subscription Audit Failure task alert on unhandled error", () => {
+      const alerts: any[] = [];
+      const { gmail } = makeGmailMock(() => []);
+      const { context } = loadGtdContext({
+        SpreadsheetApp: { openById: () => makePaidSS(null) },
+        GmailApp: gmail,
+        Tasks: {
+          newTask: () => ({}),
+          Tasks: {
+            insert: (task: any) => {
+              alerts.push(task);
+              return task;
+            },
+          },
+        },
+      });
+
+      expect(() => context.runWeeklyPaidSubscriptionAudit()).toThrow("Missing tab: Paid_Subscription_Audit");
+      expect(alerts.length).toBe(1);
+      expect(alerts[0].title).toBe("URGENT: GTD Paid Subscription Audit Failure");
+    });
+
+    test("skips Not a Subscription, only re-surfaces Keep on newer Upcoming Renewal, preserves emailCount on resurface, and expands grid", () => {
+      // Header row 6 + 3 rows => maxRows = 9 (grid full before appending 1 new row).
+      const audit = makeAuditSheet(
+        [
+          ["notasub@store.test", "Retail", "Recurring Receipt", "$20.00", "Monthly", 1, "Old", "2026-12-01", "None", "2026-11-01", "2026-12-01", "Not a Subscription", "2026-12-01", "Ignore"],
+          ["keep-stale@cloud.test", "Stale Keep", "Upcoming Renewal", "$10.00", "Monthly", 1, "Old renewal", "2026-12-20", "None", "2026-11-01", "2026-12-20", "Keep", "2026-12-21", "Keep it"],
+          ["keep-new@cloud.test", "New Keep", "Recurring Receipt", "$10.00", "Monthly", 1, "Old", "2026-12-01", "None", "2026-11-01", "2026-12-01", "Keep", "2026-12-10", "Watch"],
+        ],
+        9
+      );
+
+      const threads = [
+        makeSubscriptionThread([
+          makePaidMsg({ from: "Retail <notasub@store.test>", subject: "Monthly charge $20.00", body: "Subscription receipt" }),
+          makePaidMsg({ from: "Stale Keep <keep-stale@cloud.test>", subject: "Upcoming renewal", body: "Your subscription renews on Jan 1 for $10.00", date: "2026-12-20T12:00:00Z" }),
+          makePaidMsg({ from: "New Keep <keep-new@cloud.test>", subject: "Subscription receipt", body: "Charged $10.00 monthly", date: "2026-12-22T12:00:00Z" }),
+          makePaidMsg({ from: "New Keep <keep-new@cloud.test>", subject: "Upcoming renewal", body: "Your subscription renews on Jan 1 for $12.00", date: "2026-12-23T12:00:00Z" }),
+          makePaidMsg({ from: "Brand New <new@paid.test>", subject: "Monthly charge $7.99", body: "Subscription receipt", date: "2026-12-24T12:00:00Z" }),
+        ]),
+      ];
+
+      const { gmail, calls } = makeGmailMock((offset) => (offset === 0 ? threads : []));
+      const { context } = loadGtdContext({
+        SpreadsheetApp: { openById: () => makePaidSS(audit.sheet) },
+        GmailApp: gmail,
+      });
+
+      const res = context.runWeeklyPaidSubscriptionAudit();
+      expect(res.status).toBe("SUCCESS");
+      expect(res.skipped).toBe(2);
+      expect(res.resurfaced).toBe(1);
+      expect(res.updated).toBe(1);
+      expect(res.inserted).toBe(1);
+
+      // Base query runs when under the 250-thread cap (no redundant second RPC)
+      expect(calls.search.map((c) => c.q)).toEqual([
+        "newer_than:7d -in:spam -in:trash",
+      ]);
+
+      // Not a Subscription and stale Upcoming Renewal stay untouched
+      expect(audit.rows[0]![11]).toBe("Not a Subscription");
+      expect(audit.rows[1]![11]).toBe("Keep");
+
+      // Newer Upcoming Renewal re-surfaces Keep and preserves emailCount (both messages counted)
+      expect(audit.rows[2]![11]).toBe("Pending");
+      expect(audit.rows[2]![2]).toBe("Upcoming Renewal");
+      expect(audit.rows[2]![5]).toBe(2);
+      expect(audit.rows[2]![12]).toBe("");
+
+      // Grid expanded past maxRows = 9 to append new row at row 10
+      expect(audit.stats.insertRowsAfterCalls).toEqual([[9, 1]]);
+      expect(audit.rows[3]![0]).toBe("new@paid.test");
     });
   });
 });
