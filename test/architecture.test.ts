@@ -674,4 +674,10 @@ describe("SparkCore Architecture Guardrails", () => {
     expect(body).toContain("logRunTelemetry_");
     expect(body).toContain("createTaskAlert");
   });
+
+  test("21. Structural-Assertion Locality Guard: runWeeklyAudit_ guardrail checks live solely in architecture.test.ts", () => {
+    const gtdTestSource = fs.readFileSync(path.join(repoRoot, "test/gtd_state_machine.test.ts"), "utf8");
+    expect(gtdTestSource).not.toContain("function runWeeklyAudit_(policy)");
+    expect(gtdTestSource).not.toContain("runWeeklyAudit_");
+  });
 });
