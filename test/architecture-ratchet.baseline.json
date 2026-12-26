@@ -16,9 +16,6 @@
     "projects/writing-style-index/Code.gs": 17
   },
   "no-silent-empty-catch": {
-    "core/src/DriveMetadata.js": 1,
-    "core/src/GeminiFleet.js": 4,
-    "core/src/SheetKit.js": 1,
     "projects/writing-style-index/Code.gs": 9
   },
   "sparkcore-gas-private-underscore": {
