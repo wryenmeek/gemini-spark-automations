@@ -66,6 +66,7 @@ This repository contains the production source code, unit tests, clasp bindings,
   ```
 - **Zero-Token Pre-Flight Screening:** Allows scheduled scripts to screen Drive folders with 0 LLM API calls simply by checking if `description.includes('"schema_v"')`.
 - **Progressive Tag Trimming:** If metadata exceeds Drive's 1,024-byte boundary, tags are trimmed progressively down to 0 tags before failing.
+- **Shared Contract Manifest (`contracts.json`):** Cross-tier constants (`schema_v`, `max_description_chars`, `max_chunk_mb`, `gas_max_pdf_mb`, `extracted_chapters_dir`) live in root `contracts.json`. `DriveMetadata.js` loads it via guarded `require("../../contracts.json")` (with GAS/bare-VM inline fallbacks), and Python prechunker/scanner scripts load it via `scripts/_contracts.py` — enforced by `tests/python/test_cross_tier_contracts.py`.
 
 ### 3. `DriveUtils`
 - **Safe Document Creation:** Solves the Apps Script runtime trap where `DriveApp.Folder.createFile` fails on `MimeType.GOOGLE_DOCS` by using `DocumentApp.create` + `file.moveTo`.

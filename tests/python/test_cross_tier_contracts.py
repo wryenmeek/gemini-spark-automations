@@ -1,14 +1,14 @@
 """
-Cross-tier architecture contract tests enforcing shared invariants between
-the Cloud GAS tier (core/src/, projects/) and the Offline Companion Python tier (scripts/).
+Cross-tier architecture contract tests validating the shared contract manifest
+(`contracts.json`) and confirming Cloud GAS / Offline Python consumers stay aligned.
 """
 
-import ast
+import json
 import os
-import re
 import sys
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+CONTRACTS_PATH = os.path.join(REPO_ROOT, "contracts.json")
 SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
@@ -16,138 +16,127 @@ if SCRIPTS_DIR not in sys.path:
 import fleet_prechunker  # noqa: E402
 
 
-def _read_repo_file(*rel_parts):
-    path = os.path.join(REPO_ROOT, *rel_parts)
-    with open(path, "r", encoding="utf-8") as f:
-        return f.read()
+def _load_contracts():
+    with open(CONTRACTS_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
-def _parse_drive_metadata_constants():
-    source = _read_repo_file("core", "src", "DriveMetadata.js")
-    schema_match = re.search(r"(?:const|let|var)\s+SCHEMA_VERSION\s*=\s*(\d+)\s*;?", source)
-    max_len_match = re.search(
-        r"(?:const|let|var)\s+MAX_DESCRIPTION_LENGTH\s*=\s*(\d+)\s*;?", source
+def test_contracts_manifest_schema_and_values():
+    """
+    Contract: contracts.json exists at repo root and defines all required
+    cross-tier invariant keys with valid types and relationships.
+    """
+    contracts = _load_contracts()
+    required_keys = {
+        "schema_v",
+        "max_description_chars",
+        "max_chunk_mb",
+        "gas_max_pdf_mb",
+        "extracted_chapters_dir",
+    }
+    assert required_keys.issubset(contracts.keys()), (
+        f"contracts.json missing keys: {sorted(required_keys - set(contracts.keys()))}"
     )
-    assert schema_match, "SCHEMA_VERSION constant not found in core/src/DriveMetadata.js"
-    assert max_len_match, "MAX_DESCRIPTION_LENGTH constant not found in core/src/DriveMetadata.js"
-    return int(schema_match.group(1)), int(max_len_match.group(1))
 
-
-def _parse_gas_max_pdf_mb(*rel_parts):
-    source = _read_repo_file(*rel_parts)
-    match = re.search(
-        r"MAX_PDF_BYTES\s*[:=]\s*\(?\s*(\d+(?:\.\d+)?)\s*\*\s*1024\s*\*\s*1024\s*\)?",
-        source,
+    assert isinstance(contracts["schema_v"], int) and contracts["schema_v"] >= 1
+    assert (
+        isinstance(contracts["max_description_chars"], int)
+        and contracts["max_description_chars"] > 0
     )
-    assert match, f"MAX_PDF_BYTES constant not found in {'/'.join(rel_parts)}"
-    return float(match.group(1))
-
-
-def test_drive_metadata_schema_v1_constants():
-    """
-    Contract: core/src/DriveMetadata.js defines Schema v1 (schema_v: 1) and the
-    1,024-character Google Drive description ceiling. Any Python metadata
-    producers/parsers in scripts/ referencing schema_v must match.
-    """
-    schema_version, max_desc_len = _parse_drive_metadata_constants()
-    assert schema_version == 1
-    assert max_desc_len == 1024
-
-    for fname in sorted(os.listdir(SCRIPTS_DIR)):
-        if not fname.endswith(".py"):
-            continue
-        content = _read_repo_file("scripts", fname)
-        for match in re.finditer(r'["\']schema_v["\']\s*:\s*(\d+)', content):
-            assert int(match.group(1)) == schema_version, (
-                f"scripts/{fname} uses schema_v={match.group(1)}, "
-                f"expected {schema_version} to match core/src/DriveMetadata.js"
-            )
-
-
-def _parse_python_max_chunk_mb(*rel_parts):
-    source = _read_repo_file(*rel_parts)
-    tree = ast.parse(source, filename="/".join(rel_parts))
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "MAX_CHUNK_MB":
-                    if isinstance(node.value, ast.Constant) and isinstance(
-                        node.value.value, (int, float)
-                    ):
-                        return float(node.value.value)
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "MAX_CHUNK_MB"
-            and node.value is not None
-        ):
-            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, (int, float)):
-                return float(node.value.value)
-    raise AssertionError(f"MAX_CHUNK_MB constant not found in {'/'.join(rel_parts)}")
-
-
-def test_prechunker_max_chunk_mb_below_gas_pdf_ceiling():
-    """
-    Contract: Offline Python pre-chunker max chunk sizes must stay strictly below
-    the Google Apps Script knowledge-graph ingestion MAX_PDF_BYTES ceiling.
-    """
-    gas_max_pdf_mb = _parse_gas_max_pdf_mb("projects", "knowledge-graph-ingestion", "Code.gs")
-
-    assert fleet_prechunker.MAX_CHUNK_MB < gas_max_pdf_mb, (
-        f"fleet_prechunker.MAX_CHUNK_MB ({fleet_prechunker.MAX_CHUNK_MB} MB) "
-        f"must be strictly below GAS MAX_PDF_BYTES ({gas_max_pdf_mb} MB)"
+    assert isinstance(contracts["max_chunk_mb"], (int, float))
+    assert isinstance(contracts["gas_max_pdf_mb"], (int, float))
+    assert contracts["max_chunk_mb"] < contracts["gas_max_pdf_mb"], (
+        f"max_chunk_mb ({contracts['max_chunk_mb']} MB) must be strictly below "
+        f"gas_max_pdf_mb ({contracts['gas_max_pdf_mb']} MB)"
     )
-    prechunk_max_mb = _parse_python_max_chunk_mb("scripts", "prechunk_oversized_books.py")
-    assert prechunk_max_mb < gas_max_pdf_mb, (
-        f"prechunk_oversized_books.MAX_CHUNK_MB ({prechunk_max_mb} MB) "
-        f"must be strictly below GAS MAX_PDF_BYTES ({gas_max_pdf_mb} MB)"
+    assert (
+        isinstance(contracts["extracted_chapters_dir"], str)
+        and len(contracts["extracted_chapters_dir"].strip()) > 0
     )
 
 
-def _has_string_literal(tree, expected):
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if expected in node.value:
-                return True
-    return False
-
-
-def _has_mkdir_folder_call(tree, folder_name):
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.List, ast.Tuple)):
-            str_elems = [
-                elt.value
-                for elt in node.elts
-                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            ]
-            for i in range(len(str_elems) - 1):
-                if str_elems[i] == "mkdir" and str_elems[i + 1] == folder_name:
-                    return True
-    return False
-
-
-def test_extracted_chapters_folder_convention_matches_across_tiers():
+def test_python_prechunker_uses_contracts_manifest():
     """
-    Contract: Both the pre-chunker and scanner scripts agree on the
-    'Extracted_Chapters' subfolder naming convention.
+    Contract: fleet_prechunker consumes MAX_CHUNK_MB and EXTRACTED_CHAPTERS_DIR
+    directly from contracts.json.
     """
-    expected_folder = "Extracted_Chapters"
+    contracts = _load_contracts()
+    assert fleet_prechunker.MAX_CHUNK_MB == float(contracts["max_chunk_mb"])
+    assert fleet_prechunker.MAX_CHUNK_MB < float(contracts["gas_max_pdf_mb"])
+    assert fleet_prechunker.EXTRACTED_CHAPTERS_DIR == contracts["extracted_chapters_dir"]
 
-    prechunker_scripts = [
+
+def test_drive_metadata_matches_contracts_manifest():
+    """
+    Contract: core/src/DriveMetadata.js references contracts.json and its
+    GAS/bare-VM inline fallbacks match schema_v and max_description_chars.
+    """
+    import re
+
+    drive_meta_path = os.path.join(REPO_ROOT, "core", "src", "DriveMetadata.js")
+    with open(drive_meta_path, "r", encoding="utf-8") as f:
+        source = f.read()
+
+    assert "contracts.json" in source, "core/src/DriveMetadata.js must reference contracts.json"
+    contracts = _load_contracts()
+    schema_match = re.search(r"const\s+SCHEMA_VERSION\s*=.*?:\s*(\d+)\s*;", source)
+    max_len_match = re.search(r"const\s+MAX_DESCRIPTION_LENGTH\s*=.*?:\s*(\d+)\s*;", source)
+    assert schema_match and int(schema_match.group(1)) == contracts["schema_v"], (
+        "DriveMetadata.js SCHEMA_VERSION fallback must match contracts.json schema_v"
+    )
+    assert max_len_match and int(max_len_match.group(1)) == contracts["max_description_chars"], (
+        "DriveMetadata.js MAX_DESCRIPTION_LENGTH fallback must match contracts.json max_description_chars"
+    )
+
+
+def test_contracts_gas_max_pdf_mb_matches_knowledge_graph_ingestion():
+    """
+    Contract: contracts.json gas_max_pdf_mb must match KG_DEFAULTS.MAX_PDF_BYTES
+    in projects/knowledge-graph-ingestion/Code.gs so the manifest cannot drift
+    from the live Apps Script ceiling.
+    """
+    import re
+
+    kg_path = os.path.join(REPO_ROOT, "projects", "knowledge-graph-ingestion", "Code.gs")
+    with open(kg_path, "r", encoding="utf-8") as f:
+        source = f.read()
+
+    match = re.search(r"MAX_PDF_BYTES\s*:\s*(\d+)\s*\*\s*1024\s*\*\s*1024", source)
+    assert match, "Could not locate MAX_PDF_BYTES in knowledge-graph-ingestion/Code.gs"
+    gas_mb = float(match.group(1))
+    contracts = _load_contracts()
+    assert float(contracts["gas_max_pdf_mb"]) == gas_mb, (
+        f"contracts.json gas_max_pdf_mb ({contracts['gas_max_pdf_mb']}) must equal "
+        f"knowledge-graph-ingestion MAX_PDF_BYTES ({gas_mb} MB)"
+    )
+
+
+def test_python_scripts_use_shared_contracts_loader():
+    """
+    Contract: Python prechunker and scanner scripts load contracts.json via
+    scripts/_contracts.py instead of duplicating loader boilerplate or
+    hardcoding the Extracted_Chapters folder literal in code.
+    """
+    expected_folder = _load_contracts()["extracted_chapters_dir"]
+    consumer_scripts = [
         "fleet_prechunker.py",
         "prechunk_oversized_books.py",
         "scan_3rd_party_archives.py",
         "scan_suppliments.py",
     ]
-    for script_name in prechunker_scripts:
-        source = _read_repo_file("scripts", script_name)
-        tree = ast.parse(source, filename=f"scripts/{script_name}")
-        assert _has_string_literal(tree, expected_folder), (
-            f"scripts/{script_name} is missing '{expected_folder}' folder convention"
+    for name in consumer_scripts:
+        path = os.path.join(SCRIPTS_DIR, name)
+        with open(path, "r", encoding="utf-8") as f:
+            source = f.read()
+        assert "from _contracts import load_contracts" in source, (
+            f"scripts/{name} must import load_contracts from _contracts"
         )
-
-    fleet_source = _read_repo_file("scripts", "fleet_prechunker.py")
-    fleet_tree = ast.parse(fleet_source, filename="scripts/fleet_prechunker.py")
-    assert _has_mkdir_folder_call(fleet_tree, expected_folder), (
-        f"fleet_prechunker.py must create folders named '{expected_folder}'"
-    )
+        code_lines = [
+            line
+            for line in source.splitlines()
+            if not line.lstrip().startswith("#") and '"""' not in line
+        ]
+        # Exclude module docstrings by checking quoted literal outside docstrings only via simple check
+        assert not any(
+            f'"{expected_folder}"' in line and "CONTRACTS" not in line for line in code_lines
+        ), f"scripts/{name} hardcodes '{expected_folder}' instead of using EXTRACTED_CHAPTERS_DIR"

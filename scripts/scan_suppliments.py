@@ -9,8 +9,12 @@ import subprocess
 import sys
 import time
 
+from _contracts import load_contracts
+
+CONTRACTS = load_contracts()
 ROOT_FOLDER_ID = "1RgAo-hdJ8qIERzyaa1xfvH9DZyhffsO9"
 MAX_MB_THRESHOLD = 14.0
+EXTRACTED_CHAPTERS_DIR = CONTRACTS["extracted_chapters_dir"]
 OUTPUT_JSON = "/tmp/suppliments_inventory.json"
 
 
@@ -112,7 +116,7 @@ def main():
                         }
                     )
                     # Avoid traversing inside Extracted_Chapters
-                    if "Extracted_Chapters" not in it["name"]:
+                    if EXTRACTED_CHAPTERS_DIR not in it["name"]:
                         queue.append((it["id"], item_path))
             elif it["type"] == "shortcut":
                 # Shortcuts are not direct files

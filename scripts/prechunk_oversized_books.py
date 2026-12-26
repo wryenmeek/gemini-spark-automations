@@ -13,9 +13,12 @@ import subprocess
 import tempfile
 
 import pymupdf
+from _contracts import load_contracts
+
+CONTRACTS = load_contracts()
 
 DRIVE_CHUNKS_FOLDER_ID = "1RdzBAGF4aFYbVmU-1T_NiD7kHt8EB8yp"
-MAX_CHUNK_MB = 14.0
+MAX_CHUNK_MB = float(CONTRACTS["max_chunk_mb"])
 
 
 def get_remote_drive_files(folder_id):
