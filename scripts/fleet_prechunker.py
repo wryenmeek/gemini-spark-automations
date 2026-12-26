@@ -21,7 +21,12 @@ try:
 except ImportError:
     pymupdf = None
 
-MAX_CHUNK_MB = 13.5  # Safe buffer below Apps Script 15.0 MB limit
+_CONTRACTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "contracts.json")
+with open(_CONTRACTS_PATH, "r", encoding="utf-8") as _f:
+    CONTRACTS = json.load(_f)
+
+MAX_CHUNK_MB = float(CONTRACTS["max_chunk_mb"])  # Safe buffer below GAS PDF ceiling
+EXTRACTED_CHAPTERS_DIR = CONTRACTS["extracted_chapters_dir"]
 INVENTORY_JSON = "/tmp/3rd_party_archives_inventory.json"
 STATE_FILE = "/tmp/fleet_prechunk_state.json"
 TEMP_WORK_DIR = "/tmp/fleet_prechunk_workspace"

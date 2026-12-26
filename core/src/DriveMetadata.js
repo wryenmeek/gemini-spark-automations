@@ -7,8 +7,15 @@
  */
 
 var DriveMetadata = (function() {
-  const SCHEMA_VERSION = 1;
-  const MAX_DESCRIPTION_LENGTH = 1024;
+  var CONTRACTS = (typeof require !== "undefined") ? (function() {
+    try {
+      return require("../../contracts.json");
+    } catch (_e) {
+      return null;
+    }
+  })() : null;
+  const SCHEMA_VERSION = (CONTRACTS && typeof CONTRACTS.schema_v === "number") ? CONTRACTS.schema_v : 1;
+  const MAX_DESCRIPTION_LENGTH = (CONTRACTS && typeof CONTRACTS.max_description_chars === "number") ? CONTRACTS.max_description_chars : 1024;
 
   /**
    * Safely parses a Schema v1 JSONL payload from a file's description string.
