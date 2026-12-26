@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Syncs live Apps Script Code.gs files into docs/*.gs.md documentation files."""
+"""Syncs live Apps Script Code.js files into docs/*.gs.md documentation files."""
 
 from __future__ import annotations
 
@@ -54,27 +54,27 @@ def _render_writing_style(doc: str, code: str, doc_rel: str) -> str:
 TARGETS: tuple[SyncTarget, ...] = (
     SyncTarget(
         "docs/Receipts_Ingestion_Automation_Code.gs.md",
-        "projects/receipts-ingestion/Code.gs",
+        "projects/receipts-ingestion/Code.js",
         _render_receipts,
     ),
     SyncTarget(
         "docs/Drive_Tagging_Automation_Code.gs.md",
-        "projects/drive-tagging/Code.gs",
+        "projects/drive-tagging/Code.js",
         _render_tail_code_block,
     ),
     SyncTarget(
         "docs/Knowledge_Graph_Automation_Code.gs.md",
-        "projects/knowledge-graph-ingestion/Code.gs",
+        "projects/knowledge-graph-ingestion/Code.js",
         _render_tail_code_block,
     ),
     SyncTarget(
         "docs/Writing_Style_Index_Automation_Code.gs.md",
-        "projects/writing-style-index/Code.gs",
+        "projects/writing-style-index/Code.js",
         _render_writing_style,
     ),
     SyncTarget(
         "docs/GTD_State_Machine_Automation_Code.gs.md",
-        "projects/gtd-state-machine/Code.gs",
+        "projects/gtd-state-machine/Code.js",
         _render_tail_code_block,
     ),
 )
@@ -126,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify docs/*.gs.md match projects/*/Code.gs without modifying files.",
+        help="Verify docs/*.gs.md match projects/*/Code.js without modifying files.",
     )
     parser.add_argument(
         "--files",

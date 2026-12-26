@@ -62,7 +62,7 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (line.includes(":generateContent")) {
-          violations.push(`${proj.name}/Code.gs:${i + 1}: ${line.trim()}`);
+          violations.push(`${proj.name}/Code.js:${i + 1}: ${line.trim()}`);
         }
       }
     }
@@ -83,20 +83,20 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
           !trimmed.startsWith("*") &&
           !trimmed.startsWith("/*")
         ) {
-          violations.push(`${proj.name}/Code.gs:${i + 1}: ${trimmed}`);
+          violations.push(`${proj.name}/Code.js:${i + 1}: ${trimmed}`);
         }
       }
     }
     expect(violations).toEqual([]);
   });
 
-  test("3. Doc/Code Mirror & BOM Guard: synced docs match Code.gs and carry no UTF-8 BOM", () => {
+  test("3. Doc/Code Mirror & BOM Guard: synced docs match Code.js and carry no UTF-8 BOM", () => {
     const pairs: Array<[string, string]> = [
-      ["projects/receipts-ingestion/Code.gs", "docs/Receipts_Ingestion_Automation_Code.gs.md"],
-      ["projects/drive-tagging/Code.gs", "docs/Drive_Tagging_Automation_Code.gs.md"],
-      ["projects/knowledge-graph-ingestion/Code.gs", "docs/Knowledge_Graph_Automation_Code.gs.md"],
-      ["projects/writing-style-index/Code.gs", "docs/Writing_Style_Index_Automation_Code.gs.md"],
-      ["projects/gtd-state-machine/Code.gs", "docs/GTD_State_Machine_Automation_Code.gs.md"],
+      ["projects/receipts-ingestion/Code.js", "docs/Receipts_Ingestion_Automation_Code.gs.md"],
+      ["projects/drive-tagging/Code.js", "docs/Drive_Tagging_Automation_Code.gs.md"],
+      ["projects/knowledge-graph-ingestion/Code.js", "docs/Knowledge_Graph_Automation_Code.gs.md"],
+      ["projects/writing-style-index/Code.js", "docs/Writing_Style_Index_Automation_Code.gs.md"],
+      ["projects/gtd-state-machine/Code.js", "docs/GTD_State_Machine_Automation_Code.gs.md"],
     ];
     const bomViolations: string[] = [];
     const syncViolations: string[] = [];
@@ -121,7 +121,7 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
     expect(syncViolations).toEqual([]);
   });
 
-  test("4. Consumer Manifest Parity: projects/*/appsscript.json declares Advanced Services used in Code.gs", () => {
+  test("4. Consumer Manifest Parity: projects/*/appsscript.json declares Advanced Services used in Code.js", () => {
     const servicePatterns: Array<[string, RegExp]> = [
       ["drive", /\bDrive\.[A-Z]/],
       ["gmail", /\bGmail\.[A-Z]/],
@@ -148,14 +148,14 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
     expect(missing).toEqual([]);
   });
 
-  test("5. Deployment & Project Inventory Sync: every projects/* dir has Code.gs, appsscript.json, deploy.sh entry, and canonical SparkCore libraryId", () => {
+  test("5. Deployment & Project Inventory Sync: every projects/* dir has Code.js, appsscript.json, deploy.sh entry, and canonical SparkCore libraryId", () => {
     const coreClasp = JSON.parse(fs.readFileSync(path.join(coreDir, ".clasp.json"), "utf8"));
     const canonicalLibraryId: string = coreClasp.scriptId;
     const deploySh = fs.readFileSync(path.join(repoRoot, "deploy.sh"), "utf8");
 
     const violations: string[] = [];
     for (const proj of listProjectDirs()) {
-      if (!fs.existsSync(proj.codePath)) violations.push(`projects/${proj.name}: missing Code.gs`);
+      if (!fs.existsSync(proj.codePath)) violations.push(`projects/${proj.name}: missing Code.js`);
       if (!fs.existsSync(proj.manifestPath)) {
         violations.push(`projects/${proj.name}: missing appsscript.json`);
         continue;
@@ -178,7 +178,7 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
     expect(violations).toEqual([]);
   });
 
-  test("6. Documentation Triad Coverage Guard: changed projects/*/Code.gs without a matching *_Code.gs.md mirror fail", () => {
+  test("6. Documentation Triad Coverage Guard: changed projects/*/Code.js without a matching *_Code.gs.md mirror fail", () => {
     const changed = ratchet.changedFiles();
     const docsDir = path.join(repoRoot, "docs");
     const docFiles = fs.readdirSync(docsDir);
@@ -195,7 +195,7 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
     expect(unmirrored).toEqual([]);
   });
 
-  test("7. N+1 Gmail RPC Guard: changed projects/*/Code.gs must not add raw thread.getMessages() calls", () => {
+  test("7. N+1 Gmail RPC Guard: changed projects/*/Code.js must not add raw thread.getMessages() calls", () => {
     const changed = ratchet.changedFiles();
     const violations: string[] = [];
     for (const proj of listProjectDirs()) {
@@ -204,14 +204,14 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (/\.getMessages\s*\(\s*\)/.test(line) && !line.trim().startsWith("//")) {
-          violations.push(`${proj.name}/Code.gs:${i + 1}: ${line.trim()}`);
+          violations.push(`${proj.name}/Code.js:${i + 1}: ${line.trim()}`);
         }
       }
     }
     expect(violations).toEqual([]);
   });
 
-  test("8. Batch Append Guard: changed projects/*/Code.gs must not use raw getRange(...).setValues() appends", () => {
+  test("8. Batch Append Guard: changed projects/*/Code.js must not use raw getRange(...).setValues() appends", () => {
     const changed = ratchet.changedFiles();
     const violations: string[] = [];
     for (const proj of listProjectDirs()) {
@@ -220,7 +220,7 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (/\.getRange\s*\([^)]*(?:startRow|lastRow|appendRow)[^)]*\)\.setValues\s*\(/.test(line) && !line.trim().startsWith("//")) {
-          violations.push(`${proj.name}/Code.gs:${i + 1}: ${line.trim()}`);
+          violations.push(`${proj.name}/Code.js:${i + 1}: ${line.trim()}`);
         }
       }
     }
@@ -239,7 +239,7 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
       const code = fs.readFileSync(proj.codePath, "utf8");
       const usesNonSheetKitBatchAppend = /(?<!SparkCore\.SheetKit\.)batchAppendRows\s*\(/.test(code);
       if (usesNonSheetKitBatchAppend && !code.includes("sanitizeCellValue")) {
-        violations.push(`${proj.name}/Code.gs uses non-SheetKit batchAppendRows without sanitizeCellValue`);
+        violations.push(`${proj.name}/Code.js uses non-SheetKit batchAppendRows without sanitizeCellValue`);
       }
     }
     expect(violations).toEqual([]);
@@ -319,7 +319,7 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
     enforceRatchet("consumer-manifest-hygiene", violations);
   });
 
-  test("13. Consumer Header-Only API Key Ratchet: consumer projects/*/Code.gs must not pass API keys via ?key= query strings", () => {
+  test("13. Consumer Header-Only API Key Ratchet: consumer projects/*/Code.js must not pass API keys via ?key= query strings", () => {
     const violations: ArchitectureViolation[] = [];
     for (const proj of listProjectDirs()) {
       if (!fs.existsSync(proj.codePath)) continue;
@@ -343,8 +343,8 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
 
   test("14. SheetKit.batchAppendRows Preference: consumer projects check SparkCore.SheetKit.batchAppendRows before SparkCore.batchAppendRows", () => {
     const targets = [
-      "projects/writing-style-index/Code.gs",
-      "projects/receipts-ingestion/Code.gs",
+      "projects/writing-style-index/Code.js",
+      "projects/receipts-ingestion/Code.js",
     ];
     for (const relPath of targets) {
       const code = fs.readFileSync(path.join(repoRoot, relPath), "utf8");

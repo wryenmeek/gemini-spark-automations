@@ -1,7 +1,7 @@
 <!-- infigraph-instructions -->
 # Infigraph — Code Intelligence (CLI)
 
-This project is indexed by Infigraph (`.infigraph/`). Use the `infigraph` CLI for fast AST/graph queries on `core/`, `scripts/`, and `test/`:
+This project is indexed by Infigraph (`.infigraph/`). Use the `infigraph` CLI for fast AST/graph queries on `core/`, `projects/`, `scripts/`, and `test/`:
 
 - `infigraph query "<cypher>"` — Cypher queries over symbol & `CALLS` edges (fastest for module/layer isolation checks).
 - `infigraph complexity` — Cyclomatic complexity hotspots across indexed functions.
@@ -9,8 +9,8 @@ This project is indexed by Infigraph (`.infigraph/`). Use the `infigraph` CLI fo
 - `infigraph skeleton <file>` — Compact file signatures, complexity, and fan-in.
 
 ## Repo-Specific Caveats
-- **`.gs` files are not indexed by `infigraph`:** `projects/*/Code.gs` is invisible to `infigraph query`/`callers`/`impact`. Always pair `infigraph` with `grep` on `projects/**/*.gs` before claiming zero callers of any `SparkCore` export.
-- **VM-loaded GAS tests:** `infigraph test-coverage` reports `0%` for `core/src/*.js` because tests execute them via `vm.runInContext`; run `bun test` for real coverage.
+- **Cross-file `SparkCore` calls:** All 5 pipelines live in `projects/*/Code.js` and are indexed by `infigraph`, though cross-project `SparkCore.<fn>` calls are resolved dynamically by the GAS library runtime rather than static imports—pair `infigraph` with `infigraph search-code` across `projects/*/Code.js` before claiming zero callers of any `SparkCore` export.
+- **VM-loaded GAS tests:** `infigraph test-coverage` reports `0%` for `core/src/*.js` and `projects/*/Code.js` because tests execute them via `vm.runInContext`; run `bun test` for real coverage.
 - **Shared Cross-Tier Contracts (`contracts.json`):** Never hardcode `schema_v`, `max_description_chars`, `max_chunk_mb`, `gas_max_pdf_mb`, or `Extracted_Chapters` in new Python scripts; import `load_contracts` from `scripts/_contracts.py` (enforced by `tests/python/test_cross_tier_contracts.py`).
 <!-- infigraph-instructions -->
 
@@ -22,7 +22,7 @@ Google Apps Script monorepo: shared `SparkCore` library (`core/`) + 5 production
 - `bun test` — Run all TypeScript/GAS unit tests and `test/architecture.test.ts` guardrails.
 - `bun install --frozen-lockfile && bun run typecheck` — Typecheck (CI uses Bun `1.4.4`).
 - `python3 -m pytest -v tests/python` — Run Python QA, parser, and pre-chunker tests.
-- `python3 scripts/sync_docs_code.py` — Keep `docs/*_Code.gs.md` mirrors synced with `projects/*/Code.gs`.
+- `python3 scripts/sync_docs_code.py` — Keep `docs/*_Code.gs.md` mirrors synced with `projects/*/Code.js`.
 
 ## Key Guardrails & Docs
 - `test/architecture.test.ts` — `SparkCore` top-level GAS export parity, consumer manifest parity, dynamic model ladder, doc/BOM, and ratcheted debt checks.

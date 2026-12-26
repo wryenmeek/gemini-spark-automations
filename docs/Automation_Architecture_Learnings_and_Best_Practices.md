@@ -101,7 +101,7 @@ Every production Google Workspace automation must adhere to the following delive
 
 ### 1. The Documentation Triad
 Never deploy code in isolation. Every production automation in `gemini-spark` must maintain three co-located artifacts:
-1. **Technical Specification & Code (`<Name>_Automation_Code.gs.md`):** Complete system architecture, schema definitions, and production `Code.gs` source.
+1. **Technical Specification & Code (`<Name>_Automation_Code.gs.md`):** Complete system architecture, schema definitions, and production `Code.js` source.
 2. **Operational Companion SOP / QA Rubric (`<Name>_Procedure.md` or `QA_Procedures.md`):** Explicit qualification/disqualification rules, error-handling protocols, and human review steps.
 3. **Live Container-Bound Project:** Linked directly to the Master Google Spreadsheet via `@google/clasp`.
 
@@ -116,7 +116,7 @@ Do not rely on clicking **Run** in the Apps Script browser editor for rapid deve
 
 ### 3. Container-Bound Architecture & Secrets Isolation
 * **Container-Bound Scripts:** Always bind the Apps Script project to its master spreadsheet (`clasp create --parentId <SHEET_ID>`). This enables UI menu triggers (`onOpen`), simplifies permission models, and ensures the code travels with the sheet.
-* **Secrets in Script Properties:** Never commit API keys or personal credentials into `Code.gs`. Access secrets via:
+* **Secrets in Script Properties:** Never commit API keys or personal credentials into `Code.js`. Access secrets via:
   ```javascript
   const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   ```

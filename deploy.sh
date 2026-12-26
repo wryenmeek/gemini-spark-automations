@@ -30,14 +30,14 @@ deploy_bound_project() {
   cd "$ROOT_DIR/projects/$dir"
 
   if [ ! -f ".clasp.json" ]; then
-    cp Code.gs Code.gs.bak
+    cp Code.js Code.js.bak
     cp appsscript.json appsscript.json.bak
     if ! "$CLASP" create --title "$title" --parentId "$parent_id" --rootDir .; then
-      mv -f Code.gs.bak Code.gs
+      mv -f Code.js.bak Code.js
       mv -f appsscript.json.bak appsscript.json
       return 1
     fi
-    mv -f Code.gs.bak Code.gs
+    mv -f Code.js.bak Code.js
     mv -f appsscript.json.bak appsscript.json
   fi
 

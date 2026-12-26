@@ -75,7 +75,7 @@ No Class B remediation may progress from `Researching` to `Fix Ready` without cl
 
 - **Regression Fixture Verification:** The failing payload (e.g., the PlayStation `$5.99` receipt) is formalized into a unit test fixture. The test harness runs under `bun test` to ensure successful extraction of all target fields (`merchant`, `amount`, `order_id`) without degrading existing suite assertions.
 - **Production Dry-Run (`dryRun()`):** The candidate script executes in `dryRun` mode to guarantee schema compatibility and verify that no unauthorized cell modifications or data mutations occur against target Google Sheets.
-- **Documentation Triad Synchronization:** The companion `*.gs.md` specification and corresponding QA procedures are updated alongside `Code.gs` in accordance with [GTD_Operations_Change_Management_and_QA_Procedures.md](https://docs.google.com/document/d/1i1YDR1tLmZ_-vOpMuGMifG3Ux9kaau3SxXz8ZKgJKAs/edit).
+- **Documentation Triad Synchronization:** The companion `*.gs.md` specification and corresponding QA procedures are updated alongside `Code.js` in accordance with [GTD_Operations_Change_Management_and_QA_Procedures.md](https://docs.google.com/document/d/1i1YDR1tLmZ_-vOpMuGMifG3Ux9kaau3SxXz8ZKgJKAs/edit).
 - **Deployment Handoff:** Once all pre-flight validations pass, the incident is tagged `Fix Ready`. Actual production deployment requires only human review followed by `clasp push && clasp deploy`.
 
 ---

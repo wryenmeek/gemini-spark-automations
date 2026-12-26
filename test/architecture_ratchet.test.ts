@@ -13,14 +13,14 @@ describe("Architecture Test Ratchet Engine", () => {
   test("passes when violating files are untouched and within recorded baseline", () => {
     const baseline: RatchetBaseline = {
       "no-query-api-key": {
-        "projects/gtd-state-machine/Code.gs": 1,
+        "projects/gtd-state-machine/Code.js": 1,
       },
     };
     const result = evaluateRatchet({
       ruleId: "no-query-api-key",
       violations: [
         {
-          file: "projects/gtd-state-machine/Code.gs",
+          file: "projects/gtd-state-machine/Code.js",
           line: 387,
           message: "API key passed in URL query string (?key=)",
         },
@@ -36,26 +36,26 @@ describe("Architecture Test Ratchet Engine", () => {
   test("fails when a commit or PR modifies a file that still has grandfathered violations", () => {
     const baseline: RatchetBaseline = {
       "no-query-api-key": {
-        "projects/gtd-state-machine/Code.gs": 1,
+        "projects/gtd-state-machine/Code.js": 1,
       },
     };
     const result = evaluateRatchet({
       ruleId: "no-query-api-key",
       violations: [
         {
-          file: "projects/gtd-state-machine/Code.gs",
+          file: "projects/gtd-state-machine/Code.js",
           line: 387,
           message: "API key passed in URL query string (?key=)",
         },
       ],
-      changedFiles: new Set(["projects/gtd-state-machine/Code.gs"]),
+      changedFiles: new Set(["projects/gtd-state-machine/Code.js"]),
       baseline,
     });
 
     expect(result.passed).toBe(false);
     expect(result.touchedFileViolations).toHaveLength(1);
     expect(result.errors[0]).toContain("Modified file has violation");
-    expect(result.errors[0]).toContain("projects/gtd-state-machine/Code.gs:387");
+    expect(result.errors[0]).toContain("projects/gtd-state-machine/Code.js:387");
   });
 
   test("fails when an untouched file introduces a new violation above its baseline", () => {
@@ -95,13 +95,13 @@ describe("Architecture Test Ratchet Engine", () => {
   test("requires tightening the baseline once a file's violations are fixed so they cannot be re-introduced", () => {
     const baseline: RatchetBaseline = {
       "no-query-api-key": {
-        "projects/gtd-state-machine/Code.gs": 1,
+        "projects/gtd-state-machine/Code.js": 1,
       },
     };
     const result = evaluateRatchet({
       ruleId: "no-query-api-key",
       violations: [],
-      changedFiles: new Set(["projects/gtd-state-machine/Code.gs"]),
+      changedFiles: new Set(["projects/gtd-state-machine/Code.js"]),
       baseline,
     });
 
@@ -113,12 +113,12 @@ describe("Architecture Test Ratchet Engine", () => {
   test("strict mode fails on all violations regardless of baseline or changedFiles", () => {
     const baseline: RatchetBaseline = {
       "no-query-api-key": {
-        "projects/gtd-state-machine/Code.gs": 1,
+        "projects/gtd-state-machine/Code.js": 1,
       },
     };
     const result = evaluateRatchet({
       ruleId: "no-query-api-key",
-      violations: [{ file: "projects/gtd-state-machine/Code.gs", line: 387, message: "query key" }],
+      violations: [{ file: "projects/gtd-state-machine/Code.js", line: 387, message: "query key" }],
       changedFiles: new Set(),
       baseline,
       strict: true,
@@ -130,9 +130,9 @@ describe("Architecture Test Ratchet Engine", () => {
 
   test("getChangedFiles honors ARCH_CHANGED_FILES override", () => {
     const files = getChangedFiles(process.cwd(), {
-      ARCH_CHANGED_FILES: "core/src/SparkCore.js, projects/drive-tagging/Code.gs\n",
+      ARCH_CHANGED_FILES: "core/src/SparkCore.js, projects/drive-tagging/Code.js\n",
     });
-    expect([...files].sort()).toEqual(["core/src/SparkCore.js", "projects/drive-tagging/Code.gs"]);
+    expect([...files].sort()).toEqual(["core/src/SparkCore.js", "projects/drive-tagging/Code.js"]);
   });
 
   test("getChangedFiles uses ARCH_PUSH_BEFORE range on multi-commit CI push to main", () => {
