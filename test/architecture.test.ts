@@ -14,6 +14,7 @@ import {
   stripComments,
 } from "./helpers/architecture_helpers";
 import { createArchitectureRatchet, type ArchitectureViolation } from "./helpers/architecture_ratchet";
+import { createHttpResponse, createUrlFetchAppMock } from "./helpers/gas_mocks";
 
 const ratchet = createArchitectureRatchet({
   repoRoot,
@@ -419,18 +420,14 @@ describe("SparkCore Architecture Guardrails", () => {
     }
 
     const { context } = await loadSimulatedGasLibrary({
-      UrlFetchApp: {
-        fetch: () => ({
-          getResponseCode: () => 200,
-          getContentText: () =>
-            JSON.stringify({
-              models: [
-                { name: "models/gemini-99-pro", supportedGenerationMethods: ["generateContent"] },
-                { name: "models/gemini-99-flash", supportedGenerationMethods: ["generateContent"] },
-              ],
-            }),
+      UrlFetchApp: createUrlFetchAppMock(() =>
+        createHttpResponse(200, {
+          models: [
+            { name: "models/gemini-99-pro", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-99-flash", supportedGenerationMethods: ["generateContent"] },
+          ],
         }),
-      },
+      ),
     });
     const discovered: string[] = context.GeminiFleet.discoverAvailableModels("test-key", { bypassCache: true });
     expect(discovered.indexOf("gemini-99-flash")).toBeLessThan(discovered.indexOf("gemini-99-pro"));
@@ -480,19 +477,13 @@ describe("SparkCore Architecture Guardrails", () => {
     let modelFetchCalls = 0;
     let taskListCalls = 0;
     const { context, gasProxy } = await loadSimulatedGasLibrary({
-      UrlFetchApp: {
-        fetch: () => {
-          modelFetchCalls++;
-          return {
-            getResponseCode: () => 200,
-            getContentText: () =>
-              JSON.stringify({
-                models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
-                nextPageToken: "infinite-token",
-              }),
-          };
-        },
-      },
+      UrlFetchApp: createUrlFetchAppMock(() => {
+        modelFetchCalls++;
+        return createHttpResponse(200, {
+          models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
+          nextPageToken: "infinite-token",
+        });
+      }),
       Tasks: {
         newTask: () => ({}),
         Tasks: {

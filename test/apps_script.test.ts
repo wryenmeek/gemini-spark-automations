@@ -2,6 +2,16 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "fs";
 import * as path from "path";
 import * as vm from "vm";
+import {
+  createCacheServiceMock,
+  createGeminiCandidateResponse,
+  createHttpResponse,
+  createLoggerMock,
+  createPropertiesServiceMock,
+  createSessionMock,
+  createUrlFetchAppMock,
+  createUtilitiesMock,
+} from "./helpers/gas_mocks";
 
 const projectsDir = path.join(import.meta.dir, "..", "projects");
 const coreDir = path.join(import.meta.dir, "..", "core", "src");
@@ -22,45 +32,18 @@ for (const file of coreFiles) {
 function loadGasContext(projectFolder: string, mocks: Record<string, any> = {}) {
   const codePath = path.join(projectsDir, projectFolder, "Code.js");
   const code = fs.readFileSync(codePath, "utf-8");
-  const logs: string[] = [];
-  const scriptCacheStore: Record<string, string> = {};
-  const scriptPropsStore: Record<string, string> = {};
+  const logger = createLoggerMock();
+  const cacheService = createCacheServiceMock();
+  const propertiesService = createPropertiesServiceMock();
 
   const context: Record<string, any> = {
-    Logger: { log: (msg: string) => logs.push(msg) },
-    Utilities: {
-      formatDate: (_d: Date, _tz: string, fmt: string) =>
-        fmt === "yyyy-MM-dd" ? "2026-10-30" : "2026-10-30",
-      base64Encode: (b: number[]) => Buffer.from(b).toString("base64"),
-      sleep: (_ms: number) => {},
-    },
-    CacheService: {
-      getScriptCache: () => ({
-        get: (k: string) => scriptCacheStore[k] || null,
-        put: (k: string, v: string) => {
-          scriptCacheStore[k] = v;
-        },
-        remove: (k: string) => {
-          delete scriptCacheStore[k];
-        },
-      }),
-    },
-    PropertiesService: {
-      getScriptProperties: () => ({
-        getProperty: (k: string) => scriptPropsStore[k] || null,
-        setProperty: (k: string, v: string) => {
-          scriptPropsStore[k] = v;
-        },
-        deleteProperty: (k: string) => {
-          delete scriptPropsStore[k];
-        },
-        getProperties: () => ({ ...scriptPropsStore }),
-      }),
-    },
-    Session: {
-      getScriptTimeZone: () => "America/New_York",
-      getActiveUser: () => ({ getEmail: () => "wryenmeek@gmail.com" }),
-    },
+    Logger: logger,
+    Utilities: createUtilitiesMock({
+      formatDate: (_d, _tz, fmt) => (fmt === "yyyy-MM-dd" ? "2026-10-30" : "2026-10-30"),
+    }),
+    CacheService: cacheService,
+    PropertiesService: propertiesService,
+    Session: createSessionMock({ timeZone: "America/New_York", email: "wryenmeek@gmail.com" }),
     MimeType: {
       GOOGLE_DOCS: "application/vnd.google-apps.document",
       GOOGLE_SLIDES: "application/vnd.google-apps.presentation",
@@ -91,7 +74,7 @@ function loadGasContext(projectFolder: string, mocks: Record<string, any> = {}) 
     vm.runInContext(coreCodeMap[file]!, context);
   }
   vm.runInContext(code, context);
-  return { context, logs };
+  return { context, logs: logger.logs };
 }
 
 describe("1. Financial Receipts Ingestion (Code.js)", () => {
@@ -880,55 +863,32 @@ describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
   test("classifySampleWithGemini cascades through dynamic model ladder on HTTP 429 quota exhaustion", () => {
     const attemptedUrls: string[] = [];
     const { context, logs } = loadGasContext("writing-style-index", {
-      PropertiesService: {
-        getScriptProperties: () => ({
-          getProperty: (k: string) => {
-            if (k === "GEMINI_API_KEY") return "fake_key_style";
-            if (k === "GEMINI_MODEL_LADDER") return "gemini-2.5-flash,gemini-2.5-flash-lite";
-            return null;
-          },
-        }),
-      },
-      UrlFetchApp: {
-        fetch: (url: string, _opts: any) => {
-          attemptedUrls.push(url);
-          if (url.includes("gemini-2.5-flash:")) {
-            return {
-              getResponseCode: () => 429,
-              getContentText: () => JSON.stringify({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }),
-            };
-          }
-          if (url.includes("gemini-2.5-flash-lite:")) {
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify({
-                candidates: [{
-                  content: {
-                    parts: [{
-                      text: JSON.stringify({
-                        isAiGenerated: false,
-                        rejectionReason: "",
-                        hasAmbiguity: false,
-                        audience: "TTRPG Game Masters",
-                        topic: "Campaign Architecture",
-                        style: "Analytical & Structured",
-                        tone: "Encouraging & Direct",
-                        exemplaryQuote: "Every encounter must test a choice, not just resource attrition.",
-                        strategicNotes: "Exemplifies DM guidance principles.",
-                        confidenceScore: 0.96,
-                      })
-                    }]
-                  }
-                }]
-              }),
-            };
-          }
-          return { getResponseCode: () => 500, getContentText: () => "error" };
-        },
-      },
-      Utilities: {
-        sleep: () => {},
-      },
+      PropertiesService: createPropertiesServiceMock({
+        GEMINI_API_KEY: "fake_key_style",
+        GEMINI_MODEL_LADDER: "gemini-2.5-flash,gemini-2.5-flash-lite",
+      }),
+      UrlFetchApp: createUrlFetchAppMock((url) => {
+        attemptedUrls.push(url);
+        if (url.includes("gemini-2.5-flash:")) {
+          return createHttpResponse(429, { error: { code: 429, message: "RESOURCE_EXHAUSTED" } });
+        }
+        if (url.includes("gemini-2.5-flash-lite:")) {
+          return createGeminiCandidateResponse({
+            isAiGenerated: false,
+            rejectionReason: "",
+            hasAmbiguity: false,
+            audience: "TTRPG Game Masters",
+            topic: "Campaign Architecture",
+            style: "Analytical & Structured",
+            tone: "Encouraging & Direct",
+            exemplaryQuote: "Every encounter must test a choice, not just resource attrition.",
+            strategicNotes: "Exemplifies DM guidance principles.",
+            confidenceScore: 0.96,
+          });
+        }
+        return createHttpResponse(500, "error");
+      }),
+      Utilities: createUtilitiesMock(),
     });
 
     const config = {
@@ -945,45 +905,23 @@ describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
   test("classifySampleWithGemini systemInstruction and schema screen AI-drafted legal/regulatory tables, third-person Wryen references, and borderline ambiguity", () => {
     let capturedPayload: any = null;
     const { context } = loadGasContext("writing-style-index", {
-      PropertiesService: {
-        getScriptProperties: () => ({
-          getProperty: (k: string) => (k === "GEMINI_API_KEY" ? "fake_key_style" : null),
-        }),
-      },
-      UrlFetchApp: {
-        fetch: (_url: string, opts: any) => {
-          capturedPayload = JSON.parse(opts.payload);
-          return {
-            getResponseCode: () => 200,
-            getContentText: () =>
-              JSON.stringify({
-                candidates: [
-                  {
-                    content: {
-                      parts: [
-                        {
-                          text: JSON.stringify({
-                            isAiGenerated: true,
-                            rejectionReason: "AI-drafted legal cover sheet referring to Mr. Meek in third person.",
-                            hasAmbiguity: false,
-                            audience: "Legal / Regulatory",
-                            topic: "Filing Cover Sheet",
-                            style: "Structured Table",
-                            tone: "Formal",
-                            exemplaryQuote: "",
-                            strategicNotes: "",
-                            confidenceScore: 0.1,
-                          }),
-                        },
-                      ],
-                    },
-                  },
-                ],
-              }),
-          };
-        },
-      },
-      Utilities: { sleep: () => {} },
+      PropertiesService: createPropertiesServiceMock({ GEMINI_API_KEY: "fake_key_style" }),
+      UrlFetchApp: createUrlFetchAppMock((_url, opts) => {
+        capturedPayload = JSON.parse(opts?.payload);
+        return createGeminiCandidateResponse({
+          isAiGenerated: true,
+          rejectionReason: "AI-drafted legal cover sheet referring to Mr. Meek in third person.",
+          hasAmbiguity: false,
+          audience: "Legal / Regulatory",
+          topic: "Filing Cover Sheet",
+          style: "Structured Table",
+          tone: "Formal",
+          exemplaryQuote: "",
+          strategicNotes: "",
+          confidenceScore: 0.1,
+        });
+      }),
+      Utilities: createUtilitiesMock(),
     });
 
     context.classifySampleWithGemini(
@@ -1135,48 +1073,25 @@ describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
       SpreadsheetApp: {
         openById: () => mockSS,
       },
-      PropertiesService: {
-        getScriptProperties: () => ({
-          getProperty: (k: string) => {
-            if (k === "GEMINI_API_KEY") return "fake_key_style";
-            if (k === "GEMINI_MODEL_LADDER") return "gemini-2.5-flash,gemini-2.5-flash-lite";
-            return null;
-          },
-        }),
-      },
-      UrlFetchApp: {
-        fetch: (url: string, _opts: any) => {
-          if (url.includes("gemini-2.5-flash:")) {
-            return {
-              getResponseCode: () => 429,
-              getContentText: () => JSON.stringify({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }),
-            };
-          }
-          if (url.includes("gemini-2.5-flash-lite:")) {
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify({
-                candidates: [{
-                  content: {
-                    parts: [{
-                      text: JSON.stringify([
-                        {
-                          canonicalTerm: "TTRPG Players & Game Masters",
-                          mergedTerms: ["TTRPG Players", "TTRPG Campaign Players"],
-                        }
-                      ])
-                    }]
-                  }
-                }]
-              }),
-            };
-          }
-          return { getResponseCode: () => 500, getContentText: () => "error" };
-        },
-      },
-      Utilities: {
-        sleep: () => {},
-      },
+      PropertiesService: createPropertiesServiceMock({
+        GEMINI_API_KEY: "fake_key_style",
+        GEMINI_MODEL_LADDER: "gemini-2.5-flash,gemini-2.5-flash-lite",
+      }),
+      UrlFetchApp: createUrlFetchAppMock((url) => {
+        if (url.includes("gemini-2.5-flash:")) {
+          return createHttpResponse(429, { error: { code: 429, message: "RESOURCE_EXHAUSTED" } });
+        }
+        if (url.includes("gemini-2.5-flash-lite:")) {
+          return createGeminiCandidateResponse([
+            {
+              canonicalTerm: "TTRPG Players & Game Masters",
+              mergedTerms: ["TTRPG Players", "TTRPG Campaign Players"],
+            },
+          ]);
+        }
+        return createHttpResponse(500, "error");
+      }),
+      Utilities: createUtilitiesMock(),
     });
 
     context.runMonthlyTaxonomyClustering();
@@ -1189,53 +1104,30 @@ describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
   });
 
   test("callGeminiAPI in writing-style-index bans daily-exhausted models until reset", () => {
-    const scriptCacheStore: Record<string, string> = {};
-    const scriptPropsStore: Record<string, string> = {};
     const attemptedUrls: string[] = [];
 
-    const mockFetch = (url: string, _options: any) => {
+    const urlFetchApp = createUrlFetchAppMock((url) => {
       attemptedUrls.push(url);
       if (url.includes("gemini-2.5-flash:")) {
-        return {
-          getResponseCode: () => 429,
-          getContentText: () => JSON.stringify({
-            error: {
-              code: 429,
-              message: "Quota exceeded for quota metric 'GenerateContent requests per day' (Free tier per day limit reached)",
-              status: "RESOURCE_EXHAUSTED"
-            }
-          })
-        };
+        return createHttpResponse(429, {
+          error: {
+            code: 429,
+            message: "Quota exceeded for quota metric 'GenerateContent requests per day' (Free tier per day limit reached)",
+            status: "RESOURCE_EXHAUSTED",
+          },
+        });
       }
       if (url.includes("gemini-2.5-flash-lite:")) {
-        return {
-          getResponseCode: () => 200,
-          getContentText: () => JSON.stringify({
-            candidates: [{
-              content: { parts: [{ text: JSON.stringify({ isAiGenerated: false, audience: "General" }) }] }
-            }]
-          })
-        };
+        return createGeminiCandidateResponse({ isAiGenerated: false, audience: "General" });
       }
-      return { getResponseCode: () => 500, getContentText: () => "error" };
-    };
+      return createHttpResponse(500, "error");
+    });
 
     const { context } = loadGasContext("writing-style-index", {
-      UrlFetchApp: { fetch: mockFetch },
-      CacheService: {
-        getScriptCache: () => ({
-          get: (k: string) => scriptCacheStore[k] || null,
-          put: (k: string, v: string) => { scriptCacheStore[k] = v; }
-        })
-      },
-      PropertiesService: {
-        getScriptProperties: () => ({
-          getProperty: (k: string) => scriptPropsStore[k] || null,
-          setProperty: (k: string, v: string) => { scriptPropsStore[k] = v; },
-          deleteProperty: (k: string) => { delete scriptPropsStore[k]; }
-        })
-      },
-      Utilities: { sleep: () => {} }
+      UrlFetchApp: urlFetchApp,
+      CacheService: createCacheServiceMock(),
+      PropertiesService: createPropertiesServiceMock(),
+      Utilities: createUtilitiesMock(),
     });
 
     const ladder = ["gemini-2.5-flash", "gemini-2.5-flash-lite"];
@@ -1354,50 +1246,27 @@ describe("3. Drive Tagging Automation (Code.js)", () => {
   test("classifyFileWithGemini cascades through dynamic model ladder on HTTP 429 quota exhaustion and records model used", () => {
     const attemptedUrls: string[] = [];
     const { context, logs } = loadGasContext("drive-tagging", {
-      PropertiesService: {
-        getScriptProperties: () => ({
-          getProperty: (k: string) => {
-            if (k === "GEMINI_API_KEY") return "fake_key_tagging";
-            if (k === "GEMINI_MODEL_LADDER") return "gemini-2.5-flash,gemini-2.5-flash-lite";
-            return null;
-          },
-        }),
-      },
-      UrlFetchApp: {
-        fetch: (url: string, _opts: any) => {
-          attemptedUrls.push(url);
-          if (url.includes("gemini-2.5-flash:")) {
-            return {
-              getResponseCode: () => 429,
-              getContentText: () => JSON.stringify({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }),
-            };
-          }
-          if (url.includes("gemini-2.5-flash-lite:")) {
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify({
-                candidates: [{
-                  content: {
-                    parts: [{
-                      text: JSON.stringify({
-                        doc_type: "Campaign Setting Guide",
-                        existing_tags: ["Worldbuilding", "Lore"],
-                        new_tags: [],
-                        confidence: 0.95,
-                        reasoning: "Detailed architectural lore of the campaign setting.",
-                      })
-                    }]
-                  }
-                }]
-              }),
-            };
-          }
-          return { getResponseCode: () => 500, getContentText: () => "error" };
-        },
-      },
-      Utilities: {
-        sleep: () => {},
-      },
+      PropertiesService: createPropertiesServiceMock({
+        GEMINI_API_KEY: "fake_key_tagging",
+        GEMINI_MODEL_LADDER: "gemini-2.5-flash,gemini-2.5-flash-lite",
+      }),
+      UrlFetchApp: createUrlFetchAppMock((url) => {
+        attemptedUrls.push(url);
+        if (url.includes("gemini-2.5-flash:")) {
+          return createHttpResponse(429, { error: { code: 429, message: "RESOURCE_EXHAUSTED" } });
+        }
+        if (url.includes("gemini-2.5-flash-lite:")) {
+          return createGeminiCandidateResponse({
+            doc_type: "Campaign Setting Guide",
+            existing_tags: ["Worldbuilding", "Lore"],
+            new_tags: [],
+            confidence: 0.95,
+            reasoning: "Detailed architectural lore of the campaign setting.",
+          });
+        }
+        return createHttpResponse(500, "error");
+      }),
+      Utilities: createUtilitiesMock(),
     });
 
     const mockDocFile = {
@@ -1427,13 +1296,8 @@ describe("3. Drive Tagging Automation (Code.js)", () => {
     };
 
     const { context } = loadGasContext("drive-tagging", {
-      UrlFetchApp: {
-        fetch: () => ({
-          getResponseCode: () => 200,
-          getContentText: () => JSON.stringify(mockModelsResponse),
-        })
-      },
-      CacheService: { getScriptCache: () => null }
+      UrlFetchApp: createUrlFetchAppMock(() => createHttpResponse(200, mockModelsResponse)),
+      CacheService: createCacheServiceMock({}, { disabled: true }),
     });
 
     const discovered = context.discoverAvailableModels("key");
@@ -1541,15 +1405,10 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
 
   test("getKGConfig reads from ScriptProperties with safe defaults", () => {
     const { context } = loadGasContext("knowledge-graph-ingestion", {
-      PropertiesService: {
-        getScriptProperties: () => ({
-          getProperty: (key: string) => {
-            if (key === "GEMINI_API_KEY") return "AIzaSyFakeKey123";
-            if (key === "SOURCE_FOLDER_ID") return "source_folder_456";
-            return null;
-          },
-        }),
-      },
+      PropertiesService: createPropertiesServiceMock({
+        GEMINI_API_KEY: "AIzaSyFakeKey123",
+        SOURCE_FOLDER_ID: "source_folder_456",
+      }),
     });
 
     const cfg = context.getKGConfig();
@@ -1593,14 +1452,7 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
     };
 
     const { context, logs } = loadGasContext("knowledge-graph-ingestion", {
-      PropertiesService: {
-        getScriptProperties: () => ({
-          getProperty: (key: string) => {
-            if (key === "GEMINI_API_KEY") return "AIzaSyFakeKey123";
-            return null;
-          },
-        }),
-      },
+      PropertiesService: createPropertiesServiceMock({ GEMINI_API_KEY: "AIzaSyFakeKey123" }),
       DriveApp: {
         getFolderById: (id: string) => {
           if (id === "1AYeQE47BeJdxwAAa3x5_Z2_hTmyq9NVz") return mockSourceFolder;
@@ -1681,14 +1533,7 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
     };
 
     const { context, logs } = loadGasContext("knowledge-graph-ingestion", {
-      PropertiesService: {
-        getScriptProperties: () => ({
-          getProperty: (key: string) => {
-            if (key === "GEMINI_API_KEY") return "AIzaSyFakeKey123";
-            return null;
-          },
-        }),
-      },
+      PropertiesService: createPropertiesServiceMock({ GEMINI_API_KEY: "AIzaSyFakeKey123" }),
       DriveApp: {
         getFolderById: (id: string) => {
           if (id === "1AYeQE47BeJdxwAAa3x5_Z2_hTmyq9NVz") return mockRootFolder;
@@ -1696,41 +1541,24 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
           throw new Error("Folder not found: " + id);
         },
       },
-      UrlFetchApp: {
-        fetch: (url: string) => {
-          if (url.includes("/v1beta/models?key=")) {
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify({
-                models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }]
-              }),
-            };
-          }
-          if (url.includes(":generateContent")) {
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify({
-                candidates: [{
-                  content: {
-                    parts: [{
-                      text: JSON.stringify({
-                        entities: [{ name: "Workshop Watching", type: "Item", description: "Arcadia article" }],
-                        relationships: []
-                      })
-                    }]
-                  }
-                }]
-              }),
-            };
-          }
-          return { getResponseCode: () => 404, getContentText: "Not found" };
-        },
-      },
-      Utilities: {
+      UrlFetchApp: createUrlFetchAppMock((url) => {
+        if (url.includes("/v1beta/models?key=")) {
+          return createHttpResponse(200, {
+            models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
+          });
+        }
+        if (url.includes(":generateContent")) {
+          return createGeminiCandidateResponse({
+            entities: [{ name: "Workshop Watching", type: "Item", description: "Arcadia article" }],
+            relationships: [],
+          });
+        }
+        return createHttpResponse(404, "Not found");
+      }),
+      Utilities: createUtilitiesMock({
         formatDate: () => "20261031_211500",
         base64Encode: () => "base64data",
-        sleep: () => {},
-      },
+      }),
     });
 
     const res = context.runIngestionPipeline();
@@ -1779,41 +1607,27 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
     const attemptedUrls: string[] = [];
     let sleepCalled = false;
 
-    const mockFetch = (url: string, _options: any) => {
+    const urlFetchApp = createUrlFetchAppMock((url) => {
       attemptedUrls.push(url);
       if (url.includes("gemini-2.5-flash:")) {
         // Primary model is rate-limited (HTTP 429)
-        return {
-          getResponseCode: () => 429,
-          getContentText: () => JSON.stringify({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }),
-        };
+        return createHttpResponse(429, { error: { code: 429, message: "RESOURCE_EXHAUSTED" } });
       }
       if (url.includes("gemini-2.5-flash-lite:")) {
         // Fallback Tier 2 succeeds
-        return {
-          getResponseCode: () => 200,
-          getContentText: () => JSON.stringify({
-            candidates: [{
-              content: {
-                parts: [{
-                  text: JSON.stringify({
-                    entities: [{ name: "Matthew Colville", type: "Character" }],
-                    relationships: []
-                  })
-                }]
-              }
-            }]
-          }),
-        };
+        return createGeminiCandidateResponse({
+          entities: [{ name: "Matthew Colville", type: "Character" }],
+          relationships: [],
+        });
       }
-      return { getResponseCode: () => 500, getContentText: () => "error" };
-    };
+      return createHttpResponse(500, "error");
+    });
 
     const { context, logs } = loadGasContext("knowledge-graph-ingestion", {
-      UrlFetchApp: { fetch: mockFetch },
-      Utilities: {
+      UrlFetchApp: urlFetchApp,
+      Utilities: createUtilitiesMock({
         sleep: (_ms: number) => { sleepCalled = true; },
-      },
+      }),
     });
 
     const result = context.callGeminiAPI({ test: "payload" }, "fake_api_key", [
@@ -1834,20 +1648,15 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
   test("callGeminiAPI handles exhaustion of entire ladder gracefully without crashing", () => {
     const attemptedModels: string[] = [];
 
-    const mockFetch = (url: string, _options: any) => {
+    const urlFetchApp = createUrlFetchAppMock((url) => {
       const match = url.match(/models\/([^:]+):/);
       if (match && match[1]) attemptedModels.push(match[1]);
-      return {
-        getResponseCode: () => 429,
-        getContentText: () => JSON.stringify({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }),
-      };
-    };
+      return createHttpResponse(429, { error: { code: 429, message: "RESOURCE_EXHAUSTED" } });
+    });
 
     const { context, logs } = loadGasContext("knowledge-graph-ingestion", {
-      UrlFetchApp: { fetch: mockFetch },
-      Utilities: {
-        sleep: () => {},
-      },
+      UrlFetchApp: urlFetchApp,
+      Utilities: createUtilitiesMock(),
     });
 
     const ladder = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-1.5-flash"];
@@ -1873,20 +1682,13 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
     };
 
     const { context } = loadGasContext("knowledge-graph-ingestion", {
-      UrlFetchApp: {
-        fetch: (url: string) => {
-          if (url.includes("/v1beta/models")) {
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify(mockModelsResponse),
-            };
-          }
-          return { getResponseCode: () => 404, getContentText: () => "Not found" };
+      UrlFetchApp: createUrlFetchAppMock((url) => {
+        if (url.includes("/v1beta/models")) {
+          return createHttpResponse(200, mockModelsResponse);
         }
-      },
-      CacheService: {
-        getScriptCache: () => null, // force live fetch
-      }
+        return createHttpResponse(404, "Not found");
+      }),
+      CacheService: createCacheServiceMock({}, { disabled: true }),
     });
 
     const discovered = context.discoverAvailableModels("test_api_key");
@@ -1925,53 +1727,37 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
   });
 
   test("callGeminiAPI bans daily-exhausted models and skips them on subsequent invocations", () => {
-    const scriptCacheStore: Record<string, string> = {};
-    const scriptPropsStore: Record<string, string> = {};
+    const cacheService = createCacheServiceMock();
+    const scriptCacheStore = cacheService.store;
+    const propertiesService = createPropertiesServiceMock();
     const attemptedUrls: string[] = [];
 
-    const mockFetch = (url: string, _options: any) => {
+    const urlFetchApp = createUrlFetchAppMock((url) => {
       attemptedUrls.push(url);
       if (url.includes("gemini-2.5-flash:")) {
         // Returns explicit daily quota exhaustion error
-        return {
-          getResponseCode: () => 429,
-          getContentText: () => JSON.stringify({
-            error: {
-              code: 429,
-              message: "Quota exceeded for quota metric 'GenerateContent requests per day' (Free tier per day limit reached)",
-              status: "RESOURCE_EXHAUSTED"
-            }
-          })
-        };
+        return createHttpResponse(429, {
+          error: {
+            code: 429,
+            message: "Quota exceeded for quota metric 'GenerateContent requests per day' (Free tier per day limit reached)",
+            status: "RESOURCE_EXHAUSTED",
+          },
+        });
       }
       if (url.includes("gemini-2.5-flash-lite:")) {
-        return {
-          getResponseCode: () => 200,
-          getContentText: () => JSON.stringify({
-            candidates: [{
-              content: { parts: [{ text: JSON.stringify({ entities: [{ name: "Ajax", type: "Character" }], relationships: [] }) }] }
-            }]
-          })
-        };
+        return createGeminiCandidateResponse({
+          entities: [{ name: "Ajax", type: "Character" }],
+          relationships: [],
+        });
       }
-      return { getResponseCode: () => 500, getContentText: () => "error" };
-    };
-
-    const mockCache = {
-      get: (k: string) => scriptCacheStore[k] || null,
-      put: (k: string, v: string) => { scriptCacheStore[k] = v; }
-    };
-    const mockProps = {
-      getProperty: (k: string) => scriptPropsStore[k] || null,
-      setProperty: (k: string, v: string) => { scriptPropsStore[k] = v; },
-      deleteProperty: (k: string) => { delete scriptPropsStore[k]; }
-    };
+      return createHttpResponse(500, "error");
+    });
 
     const { context, logs } = loadGasContext("knowledge-graph-ingestion", {
-      UrlFetchApp: { fetch: mockFetch },
-      CacheService: { getScriptCache: () => mockCache },
-      PropertiesService: { getScriptProperties: () => mockProps },
-      Utilities: { sleep: () => {} }
+      UrlFetchApp: urlFetchApp,
+      CacheService: cacheService,
+      PropertiesService: propertiesService,
+      Utilities: createUtilitiesMock(),
     });
 
     // 1st run: gemini-2.5-flash hits daily limit, fails over immediately to gemini-2.5-flash-lite

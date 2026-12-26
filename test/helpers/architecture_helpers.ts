@@ -1,6 +1,12 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vm from "vm";
+import {
+  createCacheServiceMock,
+  createLoggerMock,
+  createPropertiesServiceMock,
+  createUtilitiesMock,
+} from "./gas_mocks";
 
 export const repoRoot = path.join(import.meta.dir, "..", "..");
 export const coreDir = path.join(repoRoot, "core");
@@ -130,28 +136,10 @@ export async function loadSimulatedGasLibrary(mocks: Record<string, any> = {}): 
   }
 
   const context: Record<string, any> = {
-    Logger: { log: () => {} },
-    Utilities: {
-      formatDate: (d: Date, _tz: string, fmt: string) =>
-        fmt === "yyyy-MM-dd" ? d.toISOString().slice(0, 10) : d.toISOString().slice(0, 4),
-      sleep: () => {},
-      base64Encode: (b: number[]) => Buffer.from(b).toString("base64"),
-    },
-    CacheService: {
-      getScriptCache: () => ({
-        get: () => null,
-        put: () => {},
-        remove: () => {},
-      }),
-    },
-    PropertiesService: {
-      getScriptProperties: () => ({
-        getProperty: () => null,
-        setProperty: () => {},
-        deleteProperty: () => {},
-        getProperties: () => ({}),
-      }),
-    },
+    Logger: createLoggerMock(),
+    Utilities: createUtilitiesMock(),
+    CacheService: createCacheServiceMock(),
+    PropertiesService: createPropertiesServiceMock(),
     console,
     Date,
     Set,

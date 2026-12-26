@@ -2,6 +2,14 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "fs";
 import * as path from "path";
 import * as vm from "vm";
+import {
+  createCacheServiceMock,
+  createLoggerMock,
+  createPropertiesServiceMock,
+  createSessionMock,
+  createUrlFetchAppMock,
+  createUtilitiesMock,
+} from "./helpers/gas_mocks";
 
 // Issue #3: gemini-decision-1 Rule 1 pre-screen (writing-style-index) and tighter
 // GeminiFleet model discovery filtering.
@@ -15,53 +23,18 @@ type FetchCall = { url: string; options: any };
 type FetchHandler = (url: string, options: any) => { code: number; body: any };
 
 function loadContext(fetchHandler: FetchHandler, opts: { withPipeline?: boolean; mocks?: Record<string, any> } = {}) {
-  const logs: string[] = [];
-  const calls: FetchCall[] = [];
-  const cacheStore: Record<string, string> = {};
-  const cacheTtl: Record<string, number> = {};
-  const props: Record<string, string> = {};
+  const logger = createLoggerMock();
+  const cacheService = createCacheServiceMock();
+  const propertiesService = createPropertiesServiceMock();
+  const urlFetchApp = createUrlFetchAppMock(fetchHandler);
 
   const context: Record<string, any> = {
-    Logger: { log: (msg: string) => logs.push(String(msg)) },
-    Utilities: {
-      formatDate: (d: Date, _tz: string, fmt: string) =>
-        fmt === "yyyy" ? String(new Date(d).getUTCFullYear()) : new Date(d).toISOString().slice(0, 10),
-      sleep: () => {},
-      base64Encode: (b: number[]) => Buffer.from(b).toString("base64"),
-    },
-    CacheService: {
-      getScriptCache: () => ({
-        get: (k: string) => cacheStore[k] ?? null,
-        put: (k: string, v: string, ttl: number) => {
-          cacheStore[k] = v;
-          cacheTtl[k] = ttl;
-        },
-        remove: (k: string) => {
-          delete cacheStore[k];
-        },
-      }),
-    },
-    PropertiesService: {
-      getScriptProperties: () => ({
-        getProperty: (k: string) => props[k] ?? null,
-        setProperty: (k: string, v: string) => {
-          props[k] = v;
-        },
-        deleteProperty: (k: string) => {
-          delete props[k];
-        },
-        getProperties: () => ({ ...props }),
-      }),
-    },
-    UrlFetchApp: {
-      fetch: (url: string, options: any) => {
-        calls.push({ url, options });
-        const res = fetchHandler(url, options);
-        const text = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
-        return { getResponseCode: () => res.code, getContentText: () => text };
-      },
-    },
-    Session: { getScriptTimeZone: () => "America/New_York" },
+    Logger: logger,
+    Utilities: createUtilitiesMock(),
+    CacheService: cacheService,
+    PropertiesService: propertiesService,
+    UrlFetchApp: urlFetchApp,
+    Session: createSessionMock({ timeZone: "America/New_York" }),
     MimeType: { GOOGLE_DOCS: "application/vnd.google-apps.document", GOOGLE_SLIDES: "application/vnd.google-apps.presentation" },
     console,
     Date,
@@ -86,7 +59,14 @@ function loadContext(fetchHandler: FetchHandler, opts: { withPipeline?: boolean;
   vm.createContext(context);
   for (const code of coreCode) vm.runInContext(code, context);
   if (opts.withPipeline) vm.runInContext(wsiCode, context);
-  return { context, logs, calls, cacheStore, cacheTtl, props };
+  return {
+    context,
+    logs: logger.logs,
+    calls: urlFetchApp.calls,
+    cacheStore: cacheService.store,
+    cacheTtl: cacheService.ttls,
+    props: propertiesService.store,
+  };
 }
 
 const generateContent = (m: string) => ({ name: `models/${m}`, supportedGenerationMethods: ["generateContent", "countTokens"] });

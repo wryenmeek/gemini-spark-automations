@@ -3,6 +3,15 @@ import * as path from "path";
 import * as vm from "vm";
 import { SparkCore as SparkCoreTs, DriveMetadata as DriveMetadataTs, SheetKit as SheetKitTs } from "../index.ts";
 import * as coreCjs from "../core/index.js";
+import {
+  createCacheServiceMock,
+  createGeminiCandidateResponse,
+  createHttpResponse,
+  createLoggerMock,
+  createPropertiesServiceMock,
+  createUrlFetchAppMock,
+  createUtilitiesMock,
+} from "./helpers/gas_mocks";
 
 // Pre-read all core library files via Bun file API per CLAUDE.md standards
 const coreDir = path.join(import.meta.dir, "..", "core", "src");
@@ -22,43 +31,15 @@ for (const file of coreFiles) {
 
 // Load the compiled core modules in a Gas-compatible VM context
 function loadCoreContext(mocks: Record<string, any> = {}) {
-  const logs: string[] = [];
-  const scriptCacheStore: Record<string, string> = {};
-  const scriptPropsStore: Record<string, string> = {};
+  const logger = createLoggerMock();
+  const cacheService = createCacheServiceMock();
+  const propertiesService = createPropertiesServiceMock();
 
   const context: Record<string, any> = {
-    Logger: {
-      log: (msg: string) => logs.push(msg),
-    },
-    Utilities: {
-      formatDate: (d: Date, _tz: string, fmt: string) =>
-        fmt === "yyyy-MM-dd" ? d.toISOString().slice(0, 10) : d.toISOString().slice(0, 4),
-      sleep: (_ms: number) => {},
-      base64Encode: (b: number[]) => Buffer.from(b).toString("base64"),
-    },
-    CacheService: {
-      getScriptCache: () => ({
-        get: (k: string) => scriptCacheStore[k] || null,
-        put: (k: string, v: string) => {
-          scriptCacheStore[k] = v;
-        },
-        remove: (k: string) => {
-          delete scriptCacheStore[k];
-        },
-      }),
-    },
-    PropertiesService: {
-      getScriptProperties: () => ({
-        getProperty: (k: string) => scriptPropsStore[k] || null,
-        setProperty: (k: string, v: string) => {
-          scriptPropsStore[k] = v;
-        },
-        deleteProperty: (k: string) => {
-          delete scriptPropsStore[k];
-        },
-        getProperties: () => ({ ...scriptPropsStore }),
-      }),
-    },
+    Logger: logger,
+    Utilities: createUtilitiesMock(),
+    CacheService: cacheService,
+    PropertiesService: propertiesService,
     MimeType: {
       GOOGLE_DOCS: "application/vnd.google-apps.document",
       PDF: "application/pdf",
@@ -89,7 +70,12 @@ function loadCoreContext(mocks: Record<string, any> = {}) {
     }
   }
 
-  return { context, logs, scriptCacheStore, scriptPropsStore };
+  return {
+    context,
+    logs: logger.logs,
+    scriptCacheStore: cacheService.store,
+    scriptPropsStore: propertiesService.store,
+  };
 }
 
 describe("SparkCore — Shared Library Test Suite", () => {
@@ -133,16 +119,11 @@ describe("SparkCore — Shared Library Test Suite", () => {
       let capturedHeaders: Record<string, string> = {};
 
       const { context } = loadCoreContext({
-        UrlFetchApp: {
-          fetch: (url: string, options: any) => {
-            capturedUrl = url;
-            capturedHeaders = options?.headers || {};
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify(mockRawModels),
-            };
-          },
-        },
+        UrlFetchApp: createUrlFetchAppMock((url, options) => {
+          capturedUrl = url;
+          capturedHeaders = options?.headers || {};
+          return createHttpResponse(200, mockRawModels);
+        }),
       });
 
       const discovered = context.GeminiFleet.discoverAvailableModels("test_key_123", { bypassCache: true });
@@ -187,19 +168,10 @@ describe("SparkCore — Shared Library Test Suite", () => {
     test("callGeminiAPI supports single model name string in modelOrLadder", () => {
       let requestedUrl = "";
       const { context } = loadCoreContext({
-        UrlFetchApp: {
-          fetch: (url: string) => {
-            requestedUrl = url;
-            return {
-              getResponseCode: () => 200,
-              getContentText: () => JSON.stringify({
-                candidates: [
-                  { content: { parts: [{ text: '{"result": "success"}' }] } },
-                ],
-              }),
-            };
-          },
-        },
+        UrlFetchApp: createUrlFetchAppMock((url) => {
+          requestedUrl = url;
+          return createGeminiCandidateResponse('{"result": "success"}');
+        }),
       });
 
       const res = context.GeminiFleet.callGeminiAPI({ prompt: "Hello" }, "test_key", "gemini-2.5-pro");
@@ -211,17 +183,12 @@ describe("SparkCore — Shared Library Test Suite", () => {
     test("callGeminiAPI fast-exits immediately on HTTP 400 without failover cascade", () => {
       const callLog: string[] = [];
       const { context } = loadCoreContext({
-        UrlFetchApp: {
-          fetch: (url: string) => {
-            callLog.push(url);
-            return {
-              getResponseCode: () => 400,
-              getContentText: () => JSON.stringify({
-                error: { code: 400, message: "Invalid JSON payload" },
-              }),
-            };
-          },
-        },
+        UrlFetchApp: createUrlFetchAppMock((url) => {
+          callLog.push(url);
+          return createHttpResponse(400, {
+            error: { code: 400, message: "Invalid JSON payload" },
+          });
+        }),
       });
 
       const res = context.GeminiFleet.callGeminiAPI(
@@ -238,34 +205,19 @@ describe("SparkCore — Shared Library Test Suite", () => {
     test("callGeminiAPI cascades through model ladder on 429 quota exhaustion and records _modelUsed", () => {
       const callLog: string[] = [];
       const { context } = loadCoreContext({
-        UrlFetchApp: {
-          fetch: (url: string) => {
-            if (url.includes("gemini-2.5-flash:")) {
-              callLog.push("gemini-2.5-flash: 429 Daily");
-              return {
-                getResponseCode: () => 429,
-                getContentText: () => JSON.stringify({
-                  error: { code: 429, message: "Resource has been exhausted: generateContent requests per day limit: 0" },
-                }),
-              };
-            }
-            if (url.includes("gemini-2.5-flash-lite:")) {
-              callLog.push("gemini-2.5-flash-lite: 200 OK");
-              return {
-                getResponseCode: () => 200,
-                getContentText: () => JSON.stringify({
-                  candidates: [
-                    { content: { parts: [{ text: '{"doc_type": "Invoice", "confidence": 0.98}' }] } },
-                  ],
-                }),
-              };
-            }
-            return {
-              getResponseCode: () => 500,
-              getContentText: () => "Unknown",
-            };
-          },
-        },
+        UrlFetchApp: createUrlFetchAppMock((url) => {
+          if (url.includes("gemini-2.5-flash:")) {
+            callLog.push("gemini-2.5-flash: 429 Daily");
+            return createHttpResponse(429, {
+              error: { code: 429, message: "Resource has been exhausted: generateContent requests per day limit: 0" },
+            });
+          }
+          if (url.includes("gemini-2.5-flash-lite:")) {
+            callLog.push("gemini-2.5-flash-lite: 200 OK");
+            return createGeminiCandidateResponse('{"doc_type": "Invoice", "confidence": 0.98}');
+          }
+          return createHttpResponse(500, "Unknown");
+        }),
       });
 
       const result = context.GeminiFleet.callGeminiAPI(
@@ -1459,23 +1411,17 @@ describe("SparkCore — Shared Library Test Suite", () => {
 
     test("#07 Regression: GeminiFleet safety filter fast-exit and time budget expiration", () => {
       let callCount = 0;
-      const mockUrlFetch = {
-        fetch: (_url: string, _opts: any) => {
-          callCount++;
-          return {
-            getResponseCode: () => 200,
-            getContentText: () =>
-              JSON.stringify({
-                candidates: [
-                  {
-                    finishReason: "SAFETY",
-                    content: { parts: [{ text: "" }] },
-                  },
-                ],
-              }),
-          };
-        },
-      };
+      const mockUrlFetch = createUrlFetchAppMock(() => {
+        callCount++;
+        return createHttpResponse(200, {
+          candidates: [
+            {
+              finishReason: "SAFETY",
+              content: { parts: [{ text: "" }] },
+            },
+          ],
+        });
+      });
 
       const { context } = loadCoreContext({ UrlFetchApp: mockUrlFetch });
       const fleet = context.GeminiFleet;
@@ -1494,12 +1440,10 @@ describe("SparkCore — Shared Library Test Suite", () => {
 
       // Check time budget expiration
       let calledAfterExpired = false;
-      const expiredMock = {
-        fetch: () => {
-          calledAfterExpired = true;
-          return { getResponseCode: () => 200, getContentText: () => "{}" };
-        },
-      };
+      const expiredMock = createUrlFetchAppMock(() => {
+        calledAfterExpired = true;
+        return createHttpResponse(200, "{}");
+      });
       const { context: expiredCtx } = loadCoreContext({ UrlFetchApp: expiredMock });
       const expResult = expiredCtx.GeminiFleet.callGeminiAPI(
         { contents: [] },
@@ -1514,26 +1458,11 @@ describe("SparkCore — Shared Library Test Suite", () => {
     });
 
     test("#10 Regression: GeminiFleet parses JSON inside code blocks surrounded by conversational prelude/coda", () => {
-      const mockUrlFetch = {
-        fetch: (_url: string, _opts: any) => ({
-          getResponseCode: () => 200,
-          getContentText: () =>
-            JSON.stringify({
-              candidates: [
-                {
-                  content: {
-                    parts: [
-                      {
-                        text:
-                          'Here is the requested extraction result:\n```json\n{\n  "vendor": "Acme Store",\n  "total": 42.50\n}\n```\nLet me know if you need anything else!',
-                      },
-                    ],
-                  },
-                },
-              ],
-            }),
-        }),
-      };
+      const mockUrlFetch = createUrlFetchAppMock(() =>
+        createGeminiCandidateResponse(
+          'Here is the requested extraction result:\n```json\n{\n  "vendor": "Acme Store",\n  "total": 42.50\n}\n```\nLet me know if you need anything else!',
+        ),
+      );
 
       const { context } = loadCoreContext({ UrlFetchApp: mockUrlFetch });
       const result = context.GeminiFleet.callGeminiAPI({ contents: [] }, "test-key");
@@ -1607,18 +1536,10 @@ describe("SparkCore — Shared Library Test Suite", () => {
 
     test("#13 Regression: GeminiFleet strips models/ prefix from model name in URLs", () => {
       let requestedUrl = "";
-      const mockUrlFetch = {
-        fetch: (url: string) => {
-          requestedUrl = url;
-          return {
-            getResponseCode: () => 200,
-            getContentText: () =>
-              JSON.stringify({
-                candidates: [{ content: { parts: [{ text: '{"status":"ok"}' }] } }],
-              }),
-          };
-        },
-      };
+      const mockUrlFetch = createUrlFetchAppMock((url) => {
+        requestedUrl = url;
+        return createGeminiCandidateResponse('{"status":"ok"}');
+      });
 
       const { context } = loadCoreContext({ UrlFetchApp: mockUrlFetch });
       context.GeminiFleet.callGeminiAPI({ contents: [] }, "test-key", "models/gemini-2.5-flash");
@@ -1661,12 +1582,7 @@ describe("SparkCore — Shared Library Test Suite", () => {
         ],
       };
 
-      const mockUrlFetch = {
-        fetch: () => ({
-          getResponseCode: () => 200,
-          getContentText: () => JSON.stringify(mockDiscovered),
-        }),
-      };
+      const mockUrlFetch = createUrlFetchAppMock(() => createHttpResponse(200, mockDiscovered));
 
       const { context } = loadCoreContext({ UrlFetchApp: mockUrlFetch });
       const discovered = context.GeminiFleet.discoverAvailableModels("key");
@@ -1721,33 +1637,18 @@ describe("SparkCore — Shared Library Test Suite", () => {
       let attempt = 0;
       let sleptMs = 0;
       const { context } = loadCoreContext({
-        Utilities: {
-          formatDate: (d: Date) => d.toISOString().slice(0, 10),
+        Utilities: createUtilitiesMock({
           sleep: (ms: number) => {
             sleptMs += ms;
           },
-          base64Encode: (b: number[]) => Buffer.from(b).toString("base64"),
-        },
-        UrlFetchApp: {
-          fetch: (_url: string) => {
-            attempt++;
-            if (attempt === 1) {
-              return {
-                getResponseCode: () => 503,
-                getContentText: () => "Service temporarily overloaded",
-              };
-            }
-            return {
-              getResponseCode: () => 200,
-              getContentText: () =>
-                JSON.stringify({
-                  candidates: [
-                    { content: { parts: [{ text: "Plain unstructured summary text" }] } },
-                  ],
-                }),
-            };
-          },
-        },
+        }),
+        UrlFetchApp: createUrlFetchAppMock(() => {
+          attempt++;
+          if (attempt === 1) {
+            return createHttpResponse(503, "Service temporarily overloaded");
+          }
+          return createGeminiCandidateResponse("Plain unstructured summary text");
+        }),
       });
 
       const res = context.GeminiFleet.callGeminiAPI(
@@ -1766,12 +1667,10 @@ describe("SparkCore — Shared Library Test Suite", () => {
     test("discoverAvailableModels serves cached list without network fetch and falls back when apiKey is empty", () => {
       let fetchCalls = 0;
       const { context, scriptCacheStore } = loadCoreContext({
-        UrlFetchApp: {
-          fetch: () => {
-            fetchCalls++;
-            return { getResponseCode: () => 500, getContentText: () => "Server Error" };
-          },
-        },
+        UrlFetchApp: createUrlFetchAppMock(() => {
+          fetchCalls++;
+          return createHttpResponse(500, "Server Error");
+        }),
       });
 
       // Cache hit skips UrlFetchApp completely
@@ -2172,33 +2071,23 @@ describe("SparkCore — Shared Library Test Suite", () => {
     test("GeminiFleet.discoverAvailableModels paginates with pageSize=100 & nextPageToken and excludes gemma", () => {
       const fetchedUrls: string[] = [];
       const { context } = loadCoreContext({
-        UrlFetchApp: {
-          fetch: (url: string) => {
-            fetchedUrls.push(url);
-            if (!url.includes("pageToken=")) {
-              return {
-                getResponseCode: () => 200,
-                getContentText: () =>
-                  JSON.stringify({
-                    models: [
-                      { name: "models/gemma-3-27b-it", supportedGenerationMethods: ["generateContent"] },
-                      { name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
-                    ],
-                    nextPageToken: "page_2_token",
-                  }),
-              };
-            }
-            return {
-              getResponseCode: () => 200,
-              getContentText: () =>
-                JSON.stringify({
-                  models: [
-                    { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
-                  ],
-                }),
-            };
-          },
-        },
+        UrlFetchApp: createUrlFetchAppMock((url) => {
+          fetchedUrls.push(url);
+          if (!url.includes("pageToken=")) {
+            return createHttpResponse(200, {
+              models: [
+                { name: "models/gemma-3-27b-it", supportedGenerationMethods: ["generateContent"] },
+                { name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
+              ],
+              nextPageToken: "page_2_token",
+            });
+          }
+          return createHttpResponse(200, {
+            models: [
+              { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+            ],
+          });
+        }),
       });
 
       const discovered = context.GeminiFleet.discoverAvailableModels("test_key", { bypassCache: true });
@@ -2211,24 +2100,18 @@ describe("SparkCore — Shared Library Test Suite", () => {
     test("GeminiFleet.getDynamicModelLadder invokes live discovery even when passed a copied DEFAULT_MODEL_LADDER", () => {
       let discoveryCalled = false;
       const { context } = loadCoreContext({
-        UrlFetchApp: {
-          fetch: (url: string) => {
-            if (url.includes("/v1beta/models")) {
-              discoveryCalled = true;
-              return {
-                getResponseCode: () => 200,
-                getContentText: () =>
-                  JSON.stringify({
-                    models: [
-                      { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
-                      { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
-                    ],
-                  }),
-              };
-            }
-            return { getResponseCode: () => 404, getContentText: () => "Not Found" };
-          },
-        },
+        UrlFetchApp: createUrlFetchAppMock((url) => {
+          if (url.includes("/v1beta/models")) {
+            discoveryCalled = true;
+            return createHttpResponse(200, {
+              models: [
+                { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+                { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
+              ],
+            });
+          }
+          return createHttpResponse(404, "Not Found");
+        }),
       });
 
       // Consumers pass SparkCore.DEFAULT_MODEL_LADDER (a .slice() copy) -> must NOT bypass live discovery!
@@ -2241,12 +2124,7 @@ describe("SparkCore — Shared Library Test Suite", () => {
 
     test("GeminiFleet.callGeminiAPI throws descriptive Error when options.throwOnFailure is true", () => {
       const { context } = loadCoreContext({
-        UrlFetchApp: {
-          fetch: () => ({
-            getResponseCode: () => 403,
-            getContentText: () => "API key invalid or restricted",
-          }),
-        },
+        UrlFetchApp: createUrlFetchAppMock(() => createHttpResponse(403, "API key invalid or restricted")),
       });
 
       expect(() =>
@@ -2566,15 +2444,11 @@ describe("SparkCore — Shared Library Test Suite", () => {
     test("SheetKit.appendRowsWithRetry reports spooled=0 when setProperty throws and skips narrow-sheet tail read", () => {
       // Case 1: PropertiesService.setProperty throws -> spooled must be 0
       const { context: errCtx } = loadCoreContext({
-        PropertiesService: {
-          getScriptProperties: () => ({
-            getProperty: () => null,
-            setProperty: () => {
-              throw new Error("Property value exceeds 9KB limit");
-            },
-            deleteProperty: () => {},
-          }),
-        },
+        PropertiesService: createPropertiesServiceMock({}, {
+          setProperty: () => {
+            throw new Error("Property value exceeds 9KB limit");
+          },
+        }),
         SpreadsheetApp: {
           openById: () => {
             throw new Error("Transient Sheets outage");
