@@ -34,9 +34,13 @@ flowchart TD
         Wheels["spark-wheels/<br><i>Offline Wheel Depot</i>"]
     end
 
+    subgraph Contracts["Shared Cross-Tier Contract"]
+        ContractsJSON["contracts.json<br><i>schema_v, limits, Extracted_Chapters</i>"]
+    end
+
     subgraph Core["Shared Library Tier (core/src)"]
-        SparkCore["SparkCore Facade"]
-        Fleet["GeminiFleet<br><i>Dynamic Ladder & 429 Tracking</i>"]
+        SparkCore["SparkCore Facade<br><i>+ callDecisionsAPI (/v1beta/decisions)</i>"]
+        Fleet["GeminiFleet<br><i>Dynamic Ladder, 429 Tracking & Decisions API</i>"]
         Meta["DriveMetadata<br><i>Schema v1 JSONL</i>"]
         Utils["DriveUtils<br><i>Safe I/O & BFS Crawler</i>"]
         Sheets["SheetKit<br><i>Hygiene & Formula Defense</i>"]
@@ -49,14 +53,16 @@ flowchart TD
         P2["Writing Style Index<br><i>Prose Analysis & Taxonomy</i>"]
         P3["Drive Tagging<br><i>Multimodal Classifier</i>"]
         P4["Knowledge Graph<br><i>ArcadeDB Cypher Seeds</i>"]
+        P5["GTD State Machine<br><i>Gmail Triage & Tasks/Calendar Sync</i>"]
     end
 
-    subgraph CI["Quality & CI Gates (.github/workflows)"]
+    subgraph CI["Quality & CI/CD Gates (.github/workflows)"]
         BunCI["Bun Test Harness<br><i>Apps Script VM Simulation</i>"]
         PyCI["Pytest & Ruff<br><i>Fail-Closed Python Quality</i>"]
-        ClaspDeploy["deploy.sh<br><i>Uniform Clasp Deployment</i>"]
+        ClaspCD["deploy-gas.yml / deploy.sh<br><i>Core-First Clasp CD</i>"]
     end
 
+    ContractsJSON -.-> Offline & Core
     Offline -->|Pre-chunked sub-14MB assets| Core
     Core --> Pipelines
     CI --> Core & Pipelines & Offline
@@ -142,7 +148,7 @@ To support documents exceeding Google Apps Script limits (such as 100MB+ ruleboo
 ## 5. Deployment & Security Standards
 
 ### 5.1 Multi-Project Clasp Deployment (`deploy.sh`)
-- **Uniform Project Structure:** All production pipelines (`projects/receipts-ingestion`, `projects/writing-style-index`, `projects/drive-tagging`, `projects/knowledge-graph-ingestion`) and the standalone library (`core/`) must deploy via standardized `deploy_bound_project` and `deploy_standalone_library` functions.
+- **Uniform Project Structure:** All 5 production pipelines (`projects/receipts-ingestion`, `projects/writing-style-index`, `projects/drive-tagging`, `projects/knowledge-graph-ingestion`, `projects/gtd-state-machine`) and the standalone library (`core/`) must deploy via standardized `deploy_bound_project` and `deploy_standalone_library` functions.
 - **Idempotent Push:** Verify `.clasp.json` configuration and execute clasp push with clear error reporting.
 - **Continuous Deployment:** `.github/workflows/deploy-gas.yml` pushes `core/` first, then changed `projects/*` directories, after CI passes on `main` (see [`GAS_Continuous_Deployment.md`](GAS_Continuous_Deployment.md)).
 
@@ -154,7 +160,7 @@ To support documents exceeding Google Apps Script limits (such as 100MB+ ruleboo
 - **Standalone Script ID:** `1ivaQzWjBEYWT0bfohNiZR9acwhrIGJSF9TXSsDmM_wvxeqN2f3RgmWVh`
 - **Current Version:** `1` (`SparkCore v1.0.0`)
 - **Editor URL:** [https://script.google.com/d/1ivaQzWjBEYWT0bfohNiZR9acwhrIGJSF9TXSsDmM_wvxeqN2f3RgmWVh/edit](https://script.google.com/d/1ivaQzWjBEYWT0bfohNiZR9acwhrIGJSF9TXSsDmM_wvxeqN2f3RgmWVh/edit)
-- **Pipeline Wiring:** All container-bound pipelines (`projects/receipts-ingestion`, `projects/writing-style-index`, `projects/drive-tagging`, `projects/knowledge-graph-ingestion`) declare `SparkCore` as an external library dependency in `appsscript.json`:
+- **Pipeline Wiring:** All 5 container-bound pipelines (`projects/receipts-ingestion`, `projects/writing-style-index`, `projects/drive-tagging`, `projects/knowledge-graph-ingestion`, `projects/gtd-state-machine`) declare `SparkCore` as an external library dependency in `appsscript.json`. `projects/gtd-state-machine` and `projects/writing-style-index` additionally consume `SparkCore.callDecisionsAPI` (`POST /v1beta/decisions` with `gemini-decision-1`, 0 output tokens), while shared cross-tier constants (`schema_v`, `max_description_chars`, `max_chunk_mb`, `gas_max_pdf_mb`, `extracted_chapters_dir`) live in root `contracts.json`.
   ```json
   "dependencies": {
     "libraries": [

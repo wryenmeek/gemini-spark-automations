@@ -2,7 +2,7 @@
 
 **Directory Location:** Google Drive / [`gemini-spark`](https://drive.google.com/drive/folders/1XQyRsEx8gQl8idUv_UhfRMYxS9dIx0tk) (`1XQyRsEx8gQl8idUv_UhfRMYxS9dIx0tk`)
 **Maintained By:** Wryen Meek & Gemini (Antigravity)
-**Last Verified & Audited:** December 13, 2026
+**Last Verified & Audited:** December 26, 2026
 **Status:** **100% Current, Canonical & Verified**
 
 ---
@@ -24,7 +24,9 @@ Every system in `gemini-spark` strictly adheres to the **Documentation Triad** d
 flowchart TD
     subgraph Gov["1. Architectural Governance & Shared Core"]
         Index["00_GEMINI_SPARK_INDEX<br><i>Master Systems Map</i>"]
-        SparkCore["SparkCore (core/)<br><i>Standalone Library v1.0.0</i>"]
+        SparkCore["SparkCore (core/)<br><i>Standalone Library v1.0.0 + callDecisionsAPI</i>"]
+        Contracts["contracts.json<br><i>Shared Cross-Tier Constants</i>"]
+        DeployCD["deploy-gas.yml<br><i>Automated Core-First Clasp CD</i>"]
         Rubric["Automation Decision Rubric<br><i>Apps Script vs Local Python</i>"]
         BestPractices["Automation Architecture Learnings<br><i>Governing Engineering Standard</i>"]
         Clasp["Clasp Setup & Workflow<br><i>CLI Deployment Standard</i>"]
@@ -92,7 +94,9 @@ flowchart TD
 | :--- | :--- | :--- | :--- | :--- |
 | **0. Directory Index** | `00_GEMINI_SPARK_INDEX.md` | Google Doc | *(This Document)* | Single master table of contents and architecture map. |
 | **1. Governance** | [`SparkCore`](../core/) | Apps Script Library | `1ivaQzWjBEYWT0bfohNiZR9acwhrIGJSF9TXSsDmM_wvxeqN2f3RgmWVh` | Standalone core library v1.0.0 providing model fleet, metadata, drive, and sheet utilities. |
-| **1. Governance** | [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) | Markdown | Repository Standard | System architecture, subsystem design requirements, and CI verification plan. |
+| **1. Governance** | [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) | Markdown | Repository Standard | System architecture, 5-pipeline wiring, `callDecisionsAPI` seam, and CI/CD plan. |
+| **1. Governance** | [`contracts.json`](../contracts.json) | JSON | Repository Standard | Single source of truth for cross-tier constants (`schema_v`, `max_description_chars`, `max_chunk_mb`, `gas_max_pdf_mb`, `extracted_chapters_dir`). |
+| **1. Governance** | [`GAS_Continuous_Deployment.md`](GAS_Continuous_Deployment.md) | Markdown | Repository Standard | Setup, secrets, and token rotation for [`.github/workflows/deploy-gas.yml`](../.github/workflows/deploy-gas.yml). |
 | **1. Governance** | [`Automation Decision Rubric - Apps Script vs Local Python.md`](https://docs.google.com/document/d/1XtL0AET8xsvXR0KHHGgRoo3-fucssnRabV35qUYp1xY/edit) | Google Doc | `1XtL0AET8xsvXR0KHHGgRoo3-fucssnRabV35qUYp1xY` | Execution rubric for Cloud Apps Script vs. Local Sandbox Python. |
 | **1. Governance** | [`Automation_Architecture_Learnings_and_Best_Practices.md`](https://docs.google.com/document/d/1HgCvM8q9A19BfYb4AosPTsU7ZLyJAYYFww3qhTDI-6c/edit) | Google Doc | `1HgCvM8q9A19BfYb4AosPTsU7ZLyJAYYFww3qhTDI-6c` | Canonical engineering baseline: traps, zero-token patterns, and standards. |
 | **1. Governance** | [`Clasp_Setup_and_Development_Workflow.md`](https://docs.google.com/document/d/1gjhRmtCTUz6dAUx_O6s8PtCp4hMWlWkSZ2AiAwskutY/edit) | Google Doc | `1gjhRmtCTUz6dAUx_O6s8PtCp4hMWlWkSZ2AiAwskutY` | Standard operating procedure for CLI development via `@google/clasp`. |
@@ -122,7 +126,7 @@ flowchart TD
 
 ## 4. Metadata Schema v1 JSONL Compliance
 
-All items in `gemini-spark` must maintain a compact, machine-readable JSONL description on their Drive file resource:
+All items in `gemini-spark` must maintain a compact, machine-readable JSONL description on their Drive file resource conforming to [`contracts.json`](../contracts.json) (`schema_v: 1`, `max_description_chars: 1024`, `max_chunk_mb: 13.5`, `gas_max_pdf_mb: 15.0`, `extracted_chapters_dir: "Extracted_Chapters"`):
 ```json
 {"schema_v": 1, "doc_type": "<DocType>", "tags": ["<Tag1>", "<Tag2>"], "confidence": 1.0, "tagged_by": "gemini_auto"}
 ```
