@@ -69,6 +69,27 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
     expect(violations).toEqual([]);
   });
 
+  test("2b. Decisions API Seam Guard: consumer projects do not bypass SparkCore.callDecisionsAPI with direct /v1beta/decisions calls", () => {
+    const violations: string[] = [];
+    for (const proj of listProjectDirs()) {
+      if (!fs.existsSync(proj.codePath)) continue;
+      const lines = fs.readFileSync(proj.codePath, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        const trimmed = line.trim();
+        if (
+          line.includes("/v1beta/decisions") &&
+          !trimmed.startsWith("//") &&
+          !trimmed.startsWith("*") &&
+          !trimmed.startsWith("/*")
+        ) {
+          violations.push(`${proj.name}/Code.gs:${i + 1}: ${trimmed}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   test("3. Doc/Code Mirror & BOM Guard: synced docs match Code.gs and carry no UTF-8 BOM", () => {
     const pairs: Array<[string, string]> = [
       ["projects/receipts-ingestion/Code.gs", "docs/Receipts_Ingestion_Automation_Code.gs.md"],
