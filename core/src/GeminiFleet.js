@@ -556,13 +556,14 @@ var GeminiFleet = (function() {
     const url = "https://generativelanguage.googleapis.com/v1beta/decisions";
     const start = Date.now();
     try {
+      const payload = JSON.stringify({ model: model, input: input, questions: questions });
       const response = UrlFetchApp.fetch(url, {
         method: "post",
         contentType: "application/json",
         headers: {
           "x-goog-api-key": apiKey
         },
-        payload: JSON.stringify({ model: model, input: input, questions: questions }),
+        payload: payload,
         muteHttpExceptions: true
       });
       const code = response.getResponseCode();
