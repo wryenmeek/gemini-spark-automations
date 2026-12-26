@@ -396,7 +396,7 @@ function matchSenderRule(message, rules) {
  * Calls Gemini Decisions API (gemini-decision-1) with 0 output tokens.
  */
 function callGeminiDecisionsApi(emailText, apiKey) {
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:decide?key=' + apiKey;
+  var url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:decide';
   var payload = {
     contents: [{ parts: [{ text: emailText }] }],
     decisionsConfig: {
@@ -430,6 +430,7 @@ function callGeminiDecisionsApi(emailText, apiKey) {
   var resp = UrlFetchApp.fetch(url, {
     method: 'post',
     contentType: 'application/json',
+    headers: { 'x-goog-api-key': apiKey },
     payload: JSON.stringify(payload),
     muteHttpExceptions: true
   });

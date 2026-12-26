@@ -5,7 +5,6 @@
     "projects/writing-style-index/appsscript.json": 1
   },
   "consumer-no-query-api-key": {
-    "projects/gtd-state-machine/Code.gs": 1,
     "projects/knowledge-graph-ingestion/Code.gs": 1
   },
   "core-manifest-service-scope-parity": {
