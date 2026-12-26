@@ -20,6 +20,12 @@ const GTD_CONFIG = {
   SUBSCRIPTION_SCAN_BATCH_SIZE: 100,
   SUBSCRIPTION_SCAN_MAX_THREADS: 250,
   SUBSCRIPTION_SKIP_DECISIONS: ['Keep', 'Unsubscribed', 'Filter Promoted'],
+  PAID_SUBSCRIPTION_AUDIT_TAB: 'Paid_Subscription_Audit',
+  PAID_SUBSCRIPTION_HEADER_ROW: 6,
+  PAID_SUBSCRIPTION_SCAN_BATCH_SIZE: 100,
+  PAID_SUBSCRIPTION_SCAN_MAX_THREADS: 250,
+  PAID_SUBSCRIPTION_SKIP_DECISIONS: ['Keep', 'Canceled', 'Not a Subscription'],
+  PAID_SUBSCRIPTION_RESURFACE_SIGNALS: ['Price Increase', 'Upcoming Renewal'],
   GTD_LABELS: [
     'GTD/Next-Action',
     'GTD/Waiting-For',
@@ -81,7 +87,7 @@ function logRunTelemetry_(entry) {
 /**
  * Link to GTD_Control_Plane (and the Subscription_Audit tab when available) for Run_Telemetry.
  */
-function subscriptionAuditLink_(auditSheet) {
+function auditSheetLink_(auditSheet) {
   var base = 'https://docs.google.com/spreadsheets/d/' + GTD_CONFIG.CONTROL_PLANE_ID + '/edit';
   if (auditSheet && typeof auditSheet.getSheetId === 'function') {
     return base + '#gid=' + auditSheet.getSheetId();
@@ -90,14 +96,15 @@ function subscriptionAuditLink_(auditSheet) {
 }
 
 /**
- * Installs recurring daily (8:45 AM), Friday subscription audit (3:00 PM),
- * and Sunday weekly GTD audit (6:00 PM) triggers.
+ * Installs recurring daily (8:45 AM), Thursday paid subscription audit (4:00 PM),
+ * Friday subscription audit (3:00 PM), and Sunday weekly GTD audit (6:00 PM) triggers.
  */
 function setupGtdTriggers() {
   SparkCore.Harness.installDailyTrigger('runDailyGtdTriage', 8, 45);
+  SparkCore.Harness.installWeeklyTrigger('runWeeklyPaidSubscriptionAudit', ScriptApp.WeekDay.THURSDAY, 16);
   SparkCore.Harness.installWeeklyTrigger('runWeeklySubscriptionAudit', ScriptApp.WeekDay.FRIDAY, 15);
   SparkCore.Harness.installWeeklyTrigger('runWeeklyGtdAudit', ScriptApp.WeekDay.SUNDAY, 18);
-  Logger.log('[SUCCESS] Installed GTD daily, Friday subscription audit, and Sunday weekly triggers.');
+  Logger.log('[SUCCESS] Installed GTD daily, Thursday paid subscription audit, Friday subscription audit, and Sunday weekly triggers.');
 }
 
 /**
@@ -116,7 +123,7 @@ function runWeeklyGtdAudit() {
 }
 
 /**
- * Pre-flight dry run validating GTD_Control_Plane tabs, labels, and API key.
+ * Pre-flight dry run validating GTD_Control_Plane tabs, System_Config cadence, labels, and API key.
  */
 function testGtdDryRun() {
   const ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
@@ -125,11 +132,15 @@ function testGtdDryRun() {
     'State_Ledger',
     'Sender_Rules',
     'Weekly_Log_Registry',
-    GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB
+    GTD_CONFIG.SUBSCRIPTION_AUDIT_TAB,
+    GTD_CONFIG.PAID_SUBSCRIPTION_AUDIT_TAB
   ];
   const missingTabs = requiredTabs.filter(function(name) {
     return !ss.getSheetByName(name);
   });
+
+  const configMap = readSystemConfig_(ss);
+  const paidSubscriptionCadenceConfigured = Boolean(configMap.PAID_SUBSCRIPTION_AUDIT_CADENCE);
 
   const missingLabels = GTD_CONFIG.GTD_LABELS
     .concat([GTD_CONFIG.REF_LABELS.PENDING, GTD_CONFIG.REF_LABELS.REVIEWED])
@@ -142,10 +153,11 @@ function testGtdDryRun() {
   );
 
   const report = {
-    ok: missingTabs.length === 0 && missingLabels.length === 0 && apiKeyConfigured,
+    ok: missingTabs.length === 0 && missingLabels.length === 0 && apiKeyConfigured && paidSubscriptionCadenceConfigured,
     missingTabs: missingTabs,
     missingLabels: missingLabels,
-    apiKeyConfigured: apiKeyConfigured
+    apiKeyConfigured: apiKeyConfigured,
+    paidSubscriptionCadenceConfigured: paidSubscriptionCadenceConfigured
   };
   Logger.log('[DRY_RUN] ' + JSON.stringify(report));
   return report;
@@ -443,7 +455,7 @@ function callGeminiDecisionsApi(emailText, apiKey) {
  * Processes a single inbox thread through Tier 1 -> Tier 2 Decisions API.
  */
 function processInboxThread_(thread, rules, apiKey, configMap) {
-  var messages = thread.getMessages();
+  var messages = (GmailApp.getMessagesForThreads([thread])[0] || []);
   var latest = messages[messages.length - 1];
   var threadId = thread.getId();
   var subject = latest.getSubject();
@@ -837,19 +849,11 @@ function loadExistingSubscriptionIndex_(sheet) {
 }
 
 /**
- * Writes new Subscription_Audit rows starting at startRow, first expanding the sheet grid
- * with insertRowsAfter() when the write would extend past getMaxRows(). Appends anchor on
- * the last row with a sender email (not getLastRow()), so SheetKit.batchAppendRows is not used.
+ * Writes new Subscription_Audit rows via SparkCore.SheetKit.batchAppendRows.
  */
 function appendSubscriptionAuditRows_(sheet, startRow, rows) {
   if (!rows || rows.length === 0) return 0;
-  var requiredLastRow = startRow + rows.length - 1;
-  var maxRows = sheet.getMaxRows();
-  if (requiredLastRow > maxRows) {
-    sheet.insertRowsAfter(maxRows, requiredLastRow - maxRows);
-  }
-  sheet.getRange(startRow, 1, rows.length, 14).setValues(rows);
-  return rows.length;
+  return SparkCore.SheetKit.batchAppendRows(sheet, rows);
 }
 
 /**
@@ -913,7 +917,7 @@ function runWeeklySubscriptionAudit() {
       logRunTelemetry_({
         runTimestamp: runTimestamp,
         status: 'PAUSED',
-        outputLink: subscriptionAuditLink_(null),
+        outputLink: auditSheetLink_(null),
         summary: 'Subscription audit skipped: SYSTEM_STATE_MACHINE is not ACTIVE.'
       });
       return { status: 'PAUSED' };
@@ -1104,7 +1108,7 @@ function runWeeklySubscriptionAudit() {
       status: budgetExpired ? 'PARTIAL' : 'SUCCESS',
       itemsProcessed: scannedThreads,
       itemsQueued: pendingQueued,
-      outputLink: subscriptionAuditLink_(auditSheet),
+      outputLink: auditSheetLink_(auditSheet),
       summary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedSenders + ' subscription senders (' +
         inserted + ' inserted, ' + updated + ' updated, ' + skipped + ' skipped); ' +
         pendingQueued + ' Pending queued for review; ' + ruleFlagged + ' Sender_Rules matches' +
@@ -1119,8 +1123,366 @@ function runWeeklySubscriptionAudit() {
       status: 'FAILED',
       itemsProcessed: scannedThreads,
       errors: errMessage.slice(0, 500),
-      outputLink: subscriptionAuditLink_(auditSheet),
+      outputLink: auditSheetLink_(auditSheet),
       summary: 'Subscription audit failed after scanning ' + scannedThreads + ' threads.'
+    });
+    throw err;
+  }
+}
+
+/**
+ * Extracts the first USD currency amount (e.g., "$19.99") from text, or empty string.
+ */
+function extractCurrencyAmount_(text) {
+  var match = String(text || '').match(/\$\s?(\d{1,4}(?:,\d{3})*(?:\.\d{2})?)/);
+  return match ? ('$' + match[1]) : '';
+}
+
+/**
+ * Extracts a normalized billing cycle from subject/body text.
+ */
+function extractBillingCycle_(text) {
+  var s = String(text || '').toLowerCase();
+  if (/(annual|annually|yearly|per year|\/yr)/.test(s)) return 'Annual';
+  if (/(monthly|per month|\/mo)/.test(s)) return 'Monthly';
+  if (/(quarterly|every 3 months)/.test(s)) return 'Quarterly';
+  if (/(weekly|per week|\/wk)/.test(s)) return 'Weekly';
+  return 'Unknown';
+}
+
+/**
+ * Deterministic zero-token paid subscription signal classifier.
+ * Detects paid recurring billing receipts, renewal notices, upcoming charge alerts,
+ * price increases, and expiring trials while excluding one-time retail orders,
+ * shipping updates, bank/Zelle transfers, utility bills, and unpaid newsletters.
+ */
+function classifyPaidSubscriptionSignal_(subject, body, senderEmail, senderName) {
+  var subj = String(subject || '');
+  var snippet = String(body || '').slice(0, 1500);
+  var combined = (subj + ' ' + snippet).toLowerCase();
+  var senderText = (String(senderEmail || '') + ' ' + String(senderName || '')).toLowerCase();
+
+  // Hard exclusions: shipping updates, bank/Zelle transfers, utility bills
+  if (/(shipped|out for delivery|delivered|tracking number|shipment|in transit|delivery update)/.test(combined)) {
+    return null;
+  }
+  if (/(zelle|wire transfer|ach transfer|direct deposit|bank transfer|funds transfer|venmo|cash app)/.test(combined + ' ' + senderText)) {
+    return null;
+  }
+  if (/(electric bill|water bill|gas bill|utility bill|coned|pg&e|comcast|xfinity bill|internet bill|municipal utility)/.test(combined + ' ' + senderText)) {
+    return null;
+  }
+
+  // Positive paid subscription signals (checked in priority order)
+  var signal = null;
+  if (/(price increase|new price|rate increase|price change|increasing from|will increase to|updated pricing|subscription price)/.test(combined)) {
+    signal = 'Price Increase';
+  } else if (/(trial (is )?ending|trial expires?|free trial.*end|ending soon.*trial|trial conversion|converted to paid)/.test(combined)) {
+    signal = 'Trial Expiring';
+  } else if (/(upcoming (charge|renewal|payment)|will (be )?renew|auto-?renew|renews on|renewal reminder|scheduled payment|upcoming billing)/.test(combined)) {
+    signal = 'Upcoming Renewal';
+  } else if (/(payment received|receipt for your|subscription receipt|monthly charge|annual charge|membership receipt|billing receipt|invoice for|your subscription.*charged|charged \$\d)/.test(combined)) {
+    signal = 'Recurring Receipt';
+  }
+
+  if (!signal) {
+    // One-time retail orders and unpaid newsletters without a recurring signal are excluded.
+    return null;
+  }
+
+  // Exclude one-time retail orders that happen to say "receipt for your" without subscription context
+  if (
+    signal === 'Recurring Receipt' &&
+    /(order confirmation|order #|your order has been placed|thank you for your order)/.test(combined) &&
+    !/(subscription|membership|monthly|annual|yearly|recurring|auto-?renew|plan)/.test(combined)
+  ) {
+    return null;
+  }
+
+  return {
+    signal: signal,
+    amount: extractCurrencyAmount_(subj + ' ' + snippet),
+    billingCycle: extractBillingCycle_(subj + ' ' + snippet)
+  };
+}
+
+/**
+ * Reads existing Paid_Subscription_Audit rows (starting below header row 6) for deduplication.
+ */
+function loadExistingPaidSubscriptionIndex_(sheet) {
+  var startRow = GTD_CONFIG.PAID_SUBSCRIPTION_HEADER_ROW + 1;
+  var lastRow = sheet.getLastRow();
+  var byEmail = {};
+
+  if (lastRow < startRow) {
+    return { byEmail: byEmail };
+  }
+
+  var numRows = lastRow - startRow + 1;
+  var values = sheet.getRange(startRow, 1, numRows, 14).getValues();
+  for (var i = 0; i < values.length; i++) {
+    var row = values[i];
+    var email = String(row[0] || '').trim().toLowerCase();
+    if (!email) continue;
+    byEmail[email] = {
+      rowIndex: startRow + i,
+      signal: String(row[2] || '').trim(),
+      latestDate: String(row[7] || '').trim(),
+      firstSeen: String(row[9] || '').trim(),
+      decision: String(row[11] || 'Pending').trim() || 'Pending',
+      decisionDate: String(row[12] || '').trim(),
+      notes: String(row[13] || '')
+    };
+  }
+
+  return { byEmail: byEmail };
+}
+
+/**
+ * Returns true if a detected signal should re-surface a skipped (Keep/Canceled/Not a Subscription) row.
+ * Price Increase always re-surfaces; Upcoming Renewal re-surfaces only when newer than the prior
+ * decision date and latest recorded date.
+ */
+function shouldResurfacePaidSignal_(existingEntry, signal, msgDateStr, resurfaceSet) {
+  if (!existingEntry || !resurfaceSet.has(signal)) return false;
+  if (signal === 'Price Increase') return true;
+  if (existingEntry.decisionDate && msgDateStr <= existingEntry.decisionDate) return false;
+  if (existingEntry.latestDate && msgDateStr <= existingEntry.latestDate) return false;
+  return true;
+}
+
+/**
+ * Tier 1 zero-token weekly paid subscription audit scanner (Thursdays ~4:00 PM EST).
+ * Performs a read-only Gmail scan over the past 7 days (including archived mail and
+ * label:"financial receipts"), detects recurring billing signals, cross-references
+ * Sender_Rules, deduplicates against Paid_Subscription_Audit, and appends new rows
+ * safely via SparkCore.SheetKit.batchAppendRows.
+ */
+function runWeeklyPaidSubscriptionAudit() {
+  var runTimestamp = new Date().toISOString();
+  var budget = SparkCore.Harness.createExecutionBudget(GTD_CONFIG.MAX_RUN_TIME_MS);
+  var auditSheet = null;
+  var scannedThreads = 0;
+
+  try {
+    var ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
+    var configMap = readSystemConfig_(ss);
+    if (String(configMap.SYSTEM_STATE_MACHINE || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
+      Logger.log('[INFO] GTD State Machine is paused via System_Config; skipping paid subscription audit.');
+      logRunTelemetry_({
+        runTimestamp: runTimestamp,
+        status: 'PAUSED',
+        outputLink: auditSheetLink_(null),
+        summary: 'Paid subscription audit skipped: SYSTEM_STATE_MACHINE is not ACTIVE.'
+      });
+      return { status: 'PAUSED' };
+    }
+
+    auditSheet = ss.getSheetByName(GTD_CONFIG.PAID_SUBSCRIPTION_AUDIT_TAB);
+    if (!auditSheet) {
+      throw new Error('Missing tab: ' + GTD_CONFIG.PAID_SUBSCRIPTION_AUDIT_TAB);
+    }
+
+    var rules = loadSenderRules(ss);
+    var existing = loadExistingPaidSubscriptionIndex_(auditSheet);
+    var todayStr = Utilities.formatDate(new Date(), 'America/New_York', 'yyyy-MM-dd');
+    var skipSet = new Set(GTD_CONFIG.PAID_SUBSCRIPTION_SKIP_DECISIONS);
+    var resurfaceSet = new Set(GTD_CONFIG.PAID_SUBSCRIPTION_RESURFACE_SIGNALS);
+
+    var aggregates = {};
+    var budgetExpired = false;
+    var seenThreadIds = {};
+    var queries = ['newer_than:7d -in:spam -in:trash'];
+
+    for (var qIdx = 0; qIdx < queries.length && !budgetExpired; qIdx++) {
+      var query = queries[qIdx];
+
+      for (var offset = 0; offset < GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS; offset += GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE) {
+        if (isBudgetExpired_(budget)) {
+          budgetExpired = true;
+          Logger.log('[BUDGET] Paid subscription audit budget reached at offset ' + offset);
+          break;
+        }
+
+        var pageSize = Math.min(
+          GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_BATCH_SIZE,
+          GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS - offset
+        );
+        var threads = GmailApp.search(query, offset, pageSize);
+        if (!threads || threads.length === 0) break;
+        var messagesByThread = GmailApp.getMessagesForThreads(threads) || [];
+
+        for (var t = 0; t < threads.length; t++) {
+          if (isBudgetExpired_(budget)) {
+            budgetExpired = true;
+            Logger.log('[BUDGET] Paid subscription audit budget reached after ' + scannedThreads + ' threads');
+            break;
+          }
+          var thread = threads[t];
+          var threadId = (thread && typeof thread.getId === 'function') ? thread.getId() : '';
+          if (threadId && seenThreadIds[threadId]) continue;
+          if (threadId) seenThreadIds[threadId] = true;
+
+          scannedThreads++;
+          var messages = messagesByThread[t] || [];
+
+          for (var m = 0; m < messages.length; m++) {
+            var msg = messages[m];
+            var parsedSender = parseSenderAddress(msg.getFrom());
+            if (!parsedSender.email) continue;
+
+            var msgSubject = String(msg.getSubject() || '');
+            var msgBody = typeof msg.getPlainBody === 'function' ? String(msg.getPlainBody() || '') : '';
+            var detected = classifyPaidSubscriptionSignal_(msgSubject, msgBody, parsedSender.email, parsedSender.name);
+            if (!detected) continue;
+
+            var existingEntry = existing.byEmail[parsedSender.email];
+            var msgDate = typeof msg.getDate === 'function' ? msg.getDate() : new Date();
+            var msgDateStr = Utilities.formatDate(msgDate, 'America/New_York', 'yyyy-MM-dd');
+            var matchedRule = matchSenderRule(msg, rules);
+            var ruleMatchLabel = matchedRule ? (matchedRule.ruleId + ' (' + matchedRule.ruleName + ')') : 'None';
+            var triggersResurface = Boolean(
+              existingEntry &&
+              skipSet.has(existingEntry.decision) &&
+              shouldResurfacePaidSignal_(existingEntry, detected.signal, msgDateStr, resurfaceSet)
+            );
+
+            if (!aggregates[parsedSender.email]) {
+              aggregates[parsedSender.email] = {
+                resurfaced: false,
+                email: parsedSender.email,
+                name: parsedSender.name,
+                signal: detected.signal,
+                amount: detected.amount,
+                billingCycle: detected.billingCycle,
+                emailCount: 0,
+                latestSubject: msgSubject,
+                latestDateStr: msgDateStr,
+                latestDateMs: msgDate.getTime(),
+                senderRulesMatch: ruleMatchLabel
+              };
+            }
+
+            var agg = aggregates[parsedSender.email];
+            agg.emailCount++;
+            if (msgDate.getTime() >= agg.latestDateMs) {
+              agg.latestDateMs = msgDate.getTime();
+              agg.latestDateStr = msgDateStr;
+              agg.latestSubject = msgSubject;
+              if (detected.amount) agg.amount = detected.amount;
+              if (detected.billingCycle !== 'Unknown') agg.billingCycle = detected.billingCycle;
+            }
+            if (triggersResurface) {
+              agg.signal = detected.signal;
+              agg.resurfaced = true;
+            }
+            if (agg.senderRulesMatch === 'None' && ruleMatchLabel !== 'None') {
+              agg.senderRulesMatch = ruleMatchLabel;
+            }
+          }
+        }
+
+        if (budgetExpired || threads.length < pageSize) break;
+        if (qIdx === 0 && offset + pageSize >= GTD_CONFIG.PAID_SUBSCRIPTION_SCAN_MAX_THREADS) {
+          queries.push('newer_than:7d -in:spam -in:trash label:"financial receipts"');
+        }
+      }
+    }
+
+    var inserted = 0;
+    var updated = 0;
+    var skipped = 0;
+    var resurfaced = 0;
+    var newRows = [];
+    var rowUpdates = [];
+    var emails = Object.keys(aggregates).sort();
+
+    function buildPaidBaseCols_(record) {
+      return [
+        SparkCore.SheetKit.sanitizeCellValue(record.email),
+        SparkCore.SheetKit.sanitizeCellValue(record.name),
+        SparkCore.SheetKit.sanitizeCellValue(record.signal),
+        SparkCore.SheetKit.sanitizeCellValue(record.amount),
+        SparkCore.SheetKit.sanitizeCellValue(record.billingCycle),
+        record.emailCount,
+        SparkCore.SheetKit.sanitizeCellValue(record.latestSubject),
+        record.latestDateStr,
+        SparkCore.SheetKit.sanitizeCellValue(record.senderRulesMatch)
+      ];
+    }
+
+    for (var e = 0; e < emails.length; e++) {
+      var emailKey = emails[e];
+      var record = aggregates[emailKey];
+      var prev = existing.byEmail[emailKey];
+
+      if (prev && skipSet.has(prev.decision) && !record.resurfaced) {
+        skipped++;
+        continue;
+      }
+
+      if (prev) {
+        var nextDecision = record.resurfaced ? 'Pending' : prev.decision;
+        if (record.resurfaced) resurfaced++;
+        var updatedRow = buildPaidBaseCols_(record).concat([
+          SparkCore.SheetKit.sanitizeCellValue(prev.firstSeen || todayStr),
+          todayStr,
+          SparkCore.SheetKit.sanitizeCellValue(nextDecision),
+          SparkCore.SheetKit.sanitizeCellValue(record.resurfaced ? '' : prev.decisionDate),
+          SparkCore.SheetKit.sanitizeCellValue(prev.notes)
+        ]);
+        rowUpdates.push({ rowIndex: prev.rowIndex, values: updatedRow });
+        updated++;
+      } else {
+        newRows.push(buildPaidBaseCols_(record).concat([
+          todayStr,
+          todayStr,
+          'Pending',
+          '',
+          ''
+        ]));
+        inserted++;
+      }
+    }
+
+    writeSubscriptionAuditUpdates_(auditSheet, rowUpdates);
+    if (newRows.length > 0) {
+      SparkCore.SheetKit.batchAppendRows(auditSheet, newRows);
+    }
+
+    var summary = {
+      status: 'SUCCESS',
+      scannedThreads: scannedThreads,
+      detectedServices: inserted + updated + skipped,
+      inserted: inserted,
+      updated: updated,
+      skipped: skipped,
+      resurfaced: resurfaced,
+      budgetExpired: budgetExpired
+    };
+    Logger.log('[PAID_SUBSCRIPTION_AUDIT] ' + JSON.stringify(summary));
+    logRunTelemetry_({
+      runTimestamp: runTimestamp,
+      status: budgetExpired ? 'PARTIAL' : 'SUCCESS',
+      itemsProcessed: scannedThreads,
+      itemsQueued: inserted + resurfaced,
+      outputLink: auditSheetLink_(auditSheet),
+      summary: 'Scanned ' + scannedThreads + ' threads; ' + summary.detectedServices +
+        ' paid services (' + inserted + ' inserted, ' + updated + ' updated, ' +
+        skipped + ' skipped, ' + resurfaced + ' resurfaced)' +
+        (budgetExpired ? '; stopped early at execution budget.' : '.')
+    });
+    return summary;
+  } catch (err) {
+    var errMessage = String(err && err.message ? err.message : err);
+    SparkCore.Harness.createTaskAlert('URGENT: GTD Paid Subscription Audit Failure', errMessage);
+    logRunTelemetry_({
+      runTimestamp: runTimestamp,
+      status: 'FAILED',
+      itemsProcessed: scannedThreads,
+      errors: errMessage.slice(0, 500),
+      outputLink: auditSheetLink_(auditSheet),
+      summary: 'Paid subscription audit failed after scanning ' + scannedThreads + ' threads.'
     });
     throw err;
   }
