@@ -3,24 +3,21 @@
  * Master Spreadsheet ID: 1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8
  */
 
+const FALLBACK_MODEL_LADDER = [
+  'gemini-flash-latest',
+  'gemini-flash-lite-latest',
+  'gemini-pro-latest'
+];
+
 const DEFAULT_CONFIG = {
   SPREADSHEET_ID: '1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8',
   PRIMARY_USER_EMAIL: 'wryenmeek@gmail.com',
-  GEMINI_MODEL: 'gemini-3.8-flash',
+  GEMINI_MODEL: (typeof SparkCore !== "undefined" && SparkCore.DEFAULT_MODEL_LADDER && SparkCore.DEFAULT_MODEL_LADDER.length > 0)
+    ? SparkCore.DEFAULT_MODEL_LADDER[0]
+    : FALLBACK_MODEL_LADDER[0],
   MODEL_LADDER: (typeof SparkCore !== "undefined" && SparkCore.DEFAULT_MODEL_LADDER && SparkCore.DEFAULT_MODEL_LADDER.length > 0)
     ? SparkCore.DEFAULT_MODEL_LADDER
-    : [
-        "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-3.1-pro-preview",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-flash-latest",
-        "gemini-flash-lite-latest",
-        "gemini-2.5-pro",
-        "gemini-pro-latest"
-      ],
+    : FALLBACK_MODEL_LADDER,
   CONFIDENCE_THRESHOLD: 0.90,
   MIN_WORD_COUNT: 150,
   MAX_TEXT_LENGTH: 8000,
@@ -167,13 +164,15 @@ function loadSystemConfig(ss) {
   let sheet = ss.getSheetByName(DEFAULT_CONFIG.SHEETS.SYSTEM_CONFIG);
   if (!sheet) {
     sheet = ss.insertSheet(DEFAULT_CONFIG.SHEETS.SYSTEM_CONFIG);
-    sheet.appendRow(['Setting Key', 'Value', 'Description']);
-    sheet.appendRow(['EXCLUDED_FOLDER_IDS', DEFAULT_CONFIG.EXCLUDED_FOLDER_IDS.join(','), 'Comma-separated Google Drive folder IDs']);
-    sheet.appendRow(['EXCLUDED_TITLE_KEYWORDS', DEFAULT_CONFIG.EXCLUDED_TITLE_KEYWORDS.join(','), 'Comma-separated lower-case title triggers']);
-    sheet.appendRow(['CONFIDENCE_THRESHOLD', String(DEFAULT_CONFIG.CONFIDENCE_THRESHOLD), 'Min score for auto-indexing (0.0 - 1.0)']);
-    sheet.appendRow(['GEMINI_MODEL', DEFAULT_CONFIG.GEMINI_MODEL, 'Gemini Model endpoint name']);
-    sheet.appendRow(['GEMINI_MODEL_LADDER', DEFAULT_CONFIG.MODEL_LADDER.join(','), 'Comma-separated Gemini model rotation ladder']);
-    sheet.appendRow(['SCAN_WINDOW_DAYS', String(DEFAULT_CONFIG.SCAN_WINDOW_DAYS), 'Lookback window for updated Drive files']);
+    appendRowsInBatch(sheet, [
+      ['Setting Key', 'Value', 'Description'],
+      ['EXCLUDED_FOLDER_IDS', DEFAULT_CONFIG.EXCLUDED_FOLDER_IDS.join(','), 'Comma-separated Google Drive folder IDs'],
+      ['EXCLUDED_TITLE_KEYWORDS', DEFAULT_CONFIG.EXCLUDED_TITLE_KEYWORDS.join(','), 'Comma-separated lower-case title triggers'],
+      ['CONFIDENCE_THRESHOLD', String(DEFAULT_CONFIG.CONFIDENCE_THRESHOLD), 'Min score for auto-indexing (0.0 - 1.0)'],
+      ['GEMINI_MODEL', DEFAULT_CONFIG.GEMINI_MODEL, 'Gemini Model endpoint name'],
+      ['GEMINI_MODEL_LADDER', DEFAULT_CONFIG.MODEL_LADDER.join(','), 'Comma-separated Gemini model rotation ladder'],
+      ['SCAN_WINDOW_DAYS', String(DEFAULT_CONFIG.SCAN_WINDOW_DAYS), 'Lookback window for updated Drive files']
+    ]);
     sheet.getRange(1, 1, 1, 3).setFontWeight('bold');
     sheet.setFrozenRows(1);
   } else {
@@ -206,7 +205,9 @@ function loadSystemConfig(ss) {
     if (customLadder) {
       config.MODEL_LADDER = customLadder.split(',').map(s => s.trim()).filter(Boolean);
     }
-  } catch (_e) {}
+  } catch (_e) {
+    Logger.log('[WARN] Could not read GEMINI_MODEL_LADDER script property: ' + ((_e && _e.message) || _e));
+  }
 
   ensureAuxiliaryTabsExist(ss, config);
   return config;
@@ -220,7 +221,7 @@ function ensureAuxiliaryTabsExist(ss, config) {
   if (!queueSheet) {
     queueSheet = ss.insertSheet(config.SHEETS.REVIEW_QUEUE);
     const headers = SHEET_COLUMNS.REVIEW_QUEUE.slice();
-    queueSheet.appendRow(headers);
+    appendRowsInBatch(queueSheet, [headers]);
     queueSheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
     queueSheet.setFrozenRows(1);
   }
@@ -230,12 +231,14 @@ function ensureAuxiliaryTabsExist(ss, config) {
       .setAllowInvalid(false)
       .build();
     queueSheet.getRange(2, 12, 999, 1).setDataValidation(statusRule);
-  } catch (_e) {}
+  } catch (_e) {
+    Logger.log('[WARN] Could not apply Review_Queue data validation: ' + ((_e && _e.message) || _e));
+  }
 
   let proposalsSheet = ss.getSheetByName(config.SHEETS.TAXONOMY_PROPOSALS);
   if (!proposalsSheet) {
     proposalsSheet = ss.insertSheet(config.SHEETS.TAXONOMY_PROPOSALS);
-    proposalsSheet.appendRow(SHEET_COLUMNS.TAXONOMY_PROPOSALS.slice());
+    appendRowsInBatch(proposalsSheet, [SHEET_COLUMNS.TAXONOMY_PROPOSALS.slice()]);
     proposalsSheet.getRange(1, 1, 1, 4).setFontWeight('bold');
     proposalsSheet.setFrozenRows(1);
   }
@@ -245,12 +248,14 @@ function ensureAuxiliaryTabsExist(ss, config) {
       .setAllowInvalid(false)
       .build();
     proposalsSheet.getRange(2, 4, 999, 1).setDataValidation(proposalRule);
-  } catch (_e) {}
+  } catch (_e) {
+    Logger.log('[WARN] Could not apply Taxonomy_Proposals data validation: ' + ((_e && _e.message) || _e));
+  }
 
   let evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
   if (!evalSheet) {
     evalSheet = ss.insertSheet(config.SHEETS.EVALS_LOG);
-    evalSheet.appendRow(['Timestamp', 'Doc Title', 'Doc ID', 'AI Suggested', 'Human Final', 'Action Type']);
+    appendRowsInBatch(evalSheet, [['Timestamp', 'Doc Title', 'Doc ID', 'AI Suggested', 'Human Final', 'Action Type']]);
     evalSheet.getRange(1, 1, 1, 6).setFontWeight('bold');
     evalSheet.setFrozenRows(1);
   }
@@ -524,7 +529,9 @@ function runScanBatch() {
         if (isHighConfidence && isSoleAuthor) {
           try {
             tagAsHumanAuthored(file, classification);
-          } catch (_tagErr) {}
+          } catch (_tagErr) {
+            Logger.log('[WARN] tagAsHumanAuthored failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+          }
           masterRows.push([
             fileName,
             docYear,
@@ -822,7 +829,9 @@ function verifyAuthorship(file, config, isOwned) {
   let editorCount = 0;
   try {
     editorCount = file.getEditors().length;
-  } catch (_e) {}
+  } catch (_e) {
+    Logger.log('[WARN] file.getEditors() failed for ' + fileId + ': ' + ((_e && _e.message) || _e));
+  }
   return editorCount === 0
     ? { status: AUTHORSHIP.SOLE, evidence: 'revision history unavailable; no editors' }
     : { status: AUTHORSHIP.CO_AUTHORED, evidence: 'revision history unavailable; ' + editorCount + ' editor(s)' };
@@ -954,20 +963,22 @@ function syncApprovedReviewsFromQueue() {
             style: classification.style,
             confidenceScore: Number(row[10] || 1)
           });
-        } catch (_tagErr) {}
+        } catch (_tagErr) {
+          Logger.log('[WARN] tagAsHumanAuthored failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+        }
 
         syncTaxonomy(ss, config, classification, title, year);
         reviewSheet.getRange(i + 1, 12).setValue('INDEXED');
 
         const evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
         if (evalSheet) {
-          evalSheet.appendRow([new Date(), title, fileId, '', JSON.stringify(classification), 'HUMAN_APPROVED']);
+          appendRowsInBatch(evalSheet, [[new Date(), title, fileId, '', JSON.stringify(classification), 'HUMAN_APPROVED']]);
         }
       } else if (status === 'REJECTED') {
         reviewSheet.getRange(i + 1, 12).setValue('REJECTED_ARCHIVED');
         const evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
         if (evalSheet) {
-          evalSheet.appendRow([new Date(), row[0], row[2], '', JSON.stringify({ status: 'REJECTED' }), 'HUMAN_REJECTED']);
+          appendRowsInBatch(evalSheet, [[new Date(), row[0], row[2], '', JSON.stringify({ status: 'REJECTED' }), 'HUMAN_REJECTED']]);
         }
       }
     }
@@ -1039,9 +1050,9 @@ function applyApprovedTaxonomyMerges(ss, config) {
       }
       if (!canonicalExists) {
         if (category === config.SHEETS.AUDIENCES) {
-          taxSheet.appendRow([canonicalTerm, 'Consolidated canonical audience category.', 'Merged via Taxonomy_Proposals']);
+          appendRowsInBatch(taxSheet, [[canonicalTerm, 'Consolidated canonical audience category.', 'Merged via Taxonomy_Proposals']]);
         } else {
-          taxSheet.appendRow([canonicalTerm, 'Consolidated canonical taxonomy term.']);
+          appendRowsInBatch(taxSheet, [[canonicalTerm, 'Consolidated canonical taxonomy term.']]);
         }
       }
     }
@@ -1179,15 +1190,21 @@ function normalizeYearOrDateCell(val, fullDate) {
  * Delegates to SparkCore.SheetKit.batchAppendRows.
  */
 function appendRowsInBatch(sheet, rows) {
+  if (!sheet || !rows || rows.length === 0) return;
+  const sanitize = typeof SparkCore !== "undefined" && SparkCore.SheetKit && SparkCore.SheetKit.sanitizeCellValue
+    ? SparkCore.SheetKit.sanitizeCellValue
+    : (typeof SparkCore !== "undefined" && SparkCore.sanitizeCellValue ? SparkCore.sanitizeCellValue : null);
+  const sanitizedRows = sanitize
+    ? rows.map(row => row.map(cell => (typeof cell === 'string' ? sanitize(cell) : cell)))
+    : rows;
   if (typeof SparkCore !== "undefined" && SparkCore.batchAppendRows) {
-    return SparkCore.batchAppendRows(sheet, rows, undefined, { numberFormat: '@' });
+    return SparkCore.batchAppendRows(sheet, sanitizedRows, undefined, { numberFormat: '@' });
   }
-  if (!sheet || rows.length === 0) return;
   const lastRow = sheet.getLastRow();
-  const numCols = rows[0].length;
-  const range = sheet.getRange(lastRow + 1, 1, rows.length, numCols);
+  const numCols = sanitizedRows[0].length;
+  const range = sheet.getRange(lastRow + 1, 1, sanitizedRows.length, numCols);
   range.setNumberFormat('@');
-  range.setValues(rows);
+  range.setValues(sanitizedRows);
 }
 
 /**
@@ -1379,7 +1396,9 @@ function autoDiscoverExclusion(ss, parentId, pendingRejectedRows) {
   try {
     const rootId = DriveApp.getRootFolder().getId();
     if (parentId === rootId) return;
-  } catch (e) {}
+  } catch (e) {
+    Logger.log('[WARN] Could not resolve Drive root folder ID: ' + ((e && e.message) || e));
+  }
 
   const marker = '[FolderID:' + parentId + ']';
   let folderRejectionCount = 0;
@@ -1510,7 +1529,7 @@ function syncTaxonomy(ss, config, classification, docTitle, docYear) {
       ? sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues().flat().map(s => String(s).trim().toLowerCase())
       : [];
     if (!existing.includes(String(spec.val).trim().toLowerCase())) {
-      sheet.appendRow(spec.rowBuilder(spec.val));
+      appendRowsInBatch(sheet, [spec.rowBuilder(spec.val)]);
     }
   });
 }
@@ -1597,7 +1616,7 @@ function runMonthlyTaxonomyClustering() {
       if (clusters && Array.isArray(clusters)) {
         clusters.forEach(c => {
           if (c.mergedTerms && c.mergedTerms.length > 1) {
-            proposalsSheet.appendRow([cat, c.canonicalTerm, c.mergedTerms.join(', '), 'PENDING_APPROVAL']);
+            appendRowsInBatch(proposalsSheet, [[cat, c.canonicalTerm, c.mergedTerms.join(', '), 'PENDING_APPROVAL']]);
           }
         });
       }
@@ -1613,7 +1632,7 @@ function runMonthlyTaxonomyClustering() {
 function logEvalRecord(ss, config, file, classification, actionType) {
   const evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
   if (!evalSheet) return;
-  evalSheet.appendRow([new Date(), file.getName(), file.getId(), JSON.stringify(classification), '', actionType]);
+  appendRowsInBatch(evalSheet, [[new Date(), file.getName(), file.getId(), JSON.stringify(classification), '', actionType]]);
 }
 
 /**
@@ -1905,7 +1924,9 @@ function tagAsAiGenerated(fileId, generatorName, extraTags) {
   try {
     const raw = (file.getDescription() || '').trim();
     if (raw.startsWith('{')) meta = JSON.parse(raw);
-  } catch (_e) {}
+  } catch (_e) {
+    Logger.log('[WARN] Invalid existing JSON metadata on file: ' + ((_e && _e.message) || _e));
+  }
 
   const tags = Array.isArray(meta.tags) ? meta.tags : [];
   ['AI-Generated'].concat(extraTags || []).forEach(function(t) {
@@ -1942,7 +1963,9 @@ function tagAsHumanAuthored(file, classification) {
   try {
     const raw = (file.getDescription() || '').trim();
     if (raw.startsWith('{')) meta = JSON.parse(raw);
-  } catch (_e) {}
+  } catch (_e) {
+    Logger.log('[WARN] Invalid existing JSON metadata on file: ' + ((_e && _e.message) || _e));
+  }
   const tags = Array.isArray(meta.tags) ? meta.tags : [];
   extraTags.forEach(function(t) {
     if (t && tags.indexOf(t) === -1) tags.push(t);

@@ -80,13 +80,15 @@ function runDailyReceiptIngestion() {
     ? SparkCore.createExecutionBudget(240000)
     : null;
 
+  const messagesByThread = GmailApp.getMessagesForThreads(threads);
+
   for (let t = 0; t < threads.length; t++) {
     if (budget && budget.isTimeExpiring()) {
       Logger.log('[BUDGET_EXPIRED] Execution time budget reaching limit. Halting receipt threads loop cleanly.');
       break;
     }
     const thread = threads[t];
-    const messages = thread.getMessages();
+    const messages = messagesByThread[t] || [];
     let threadHandled = false;
     const threadSeenOrders = new Set();
 
@@ -492,10 +494,11 @@ function appendRowToSheet(sheetId, filename, data) {
     ? SparkCore.sanitizeCellValue
     : function(v) { return v; };
 
+  let row;
   if (data.year === 2025 || sheetId === CONFIG.SHEETS.INVENTORY_2025_ID) {
     // 2025 10-column reconciliation schema:
     // [Receipt Filename, Merchant / Issuer, Receipt Date, Receipt Amount, Payment Method, Matched Account, Reference / Order Details, Matched Tx Date, Matched Tx Amount, Status]
-    sheet.appendRow([
+    row = [
       sanitize(filename),
       sanitize(data.merchant),
       data.date,
@@ -506,11 +509,11 @@ function appendRowToSheet(sheetId, filename, data) {
       data.date,
       data.amount,
       'Unreconciled (Auto-Ingested)'
-    ]);
+    ];
   } else {
     // 2026 8-column expense schema:
     // [Receipt Filename, Merchant / Issuer, Date, Amount Paid ($), Payment Method, Category, Reference / Order IDs, Description / Items]
-    sheet.appendRow([
+    row = [
       sanitize(filename),
       sanitize(data.merchant),
       data.date,
@@ -519,7 +522,16 @@ function appendRowToSheet(sheetId, filename, data) {
       sanitize(data.category),
       sanitize(data.orderId),
       sanitize(data.description)
-    ]);
+    ];
+  }
+
+  if (typeof SparkCore !== "undefined" && SparkCore.SheetKit && SparkCore.SheetKit.batchAppendRows) {
+    SparkCore.SheetKit.batchAppendRows(sheet, [row]);
+  } else if (typeof SparkCore !== "undefined" && SparkCore.batchAppendRows) {
+    SparkCore.batchAppendRows(sheet, [row]);
+  } else {
+    const targetRow = sheet.getLastRow() + 1;
+    sheet.getRange(targetRow, 1, 1, row.length).setValues([row]);
   }
 
   Logger.log(`Appended to Sheet ${cleanSheetId}: ${data.merchant} - $${data.amount.toFixed(2)}`);
