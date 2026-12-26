@@ -141,3 +141,13 @@ When coordinating serverless Workspace scripts with scheduled LLM agents (e.g., 
 | **Semantic Knowledge Graph Ingestion** | [`MCDM-Archive-Knowledge-Graph-Ingestion`](https://script.google.com/d/1WLRQ7rZnz-LmtKmssiCyjrm8vL2ikG-KdPjTfiSI28TuB6F2XdP21kFZ/edit) | [MCDM_Archive_Knowledge_Graph](https://drive.google.com/drive/folders/1YECmZ3sMeAttBS2OTR_8WJaa_Bt5mO4b)<br>[assets/seeds](https://drive.google.com/drive/folders/1v9uyJ_rnGGUsuytisYKH6YcM1nF60dkT) | [`Knowledge_Graph_Automation_Code.gs.md`](https://drive.google.com/file/d/1GXWpPDTaoj5MyWjZjstAhsMBU8JgmEmt/view) | [`Knowledge_Graph_QA_Procedures.md`](https://drive.google.com/file/d/10lj16vFN6ryN0UUDe62H0AgCXgbYCp6G/view) |
 | **Universal Entity & Schema Extraction** | Universal Extraction Library | [`Skill Resources`](https://drive.google.com/drive/folders/1qrsATL6edhrjs3HsY_R73ekoJdBm3nNP)<br>`/Users/wryen/Documents/Gemini/entity-extraction-automation` | [`Entity_Extraction_Automation_Code.gs.md`](https://docs.google.com/document/d/1MyP4sjx1BXIwjiKq-3sG0k-ozX7c3vWdhlPQa68mpTw/edit) | [`Entity_Extraction_QA_Procedures.md`](https://docs.google.com/document/d/1xqckd5v2yOPkGnTkXrzZsUYHuUCnFzdAHnsq5dYdhFQ/edit) |
 | **Shared Architectural Rubric** | N/A | Local Sandbox & Cloud Workspace | [`Automation Decision Rubric.md`](https://docs.google.com/document/d/1XtL0AET8xsvXR0KHHGgRoo3-fucssnRabV35qUYp1xY/edit) | [`Folder_Creation_vs_Reuse_Guidelines.md`](https://docs.google.com/document/d/1yACv59zijgBy2naWMZREyBfyJqNRMXNxyzrJYfjmnks/edit) |
+
+---
+
+## 6. Recurring GAS & Review Gotchas
+
+- **`System_Config` is runtime truth:** Mirror changes into `DEFAULT_CONFIG` as regular repo maintenance rather than unioning config maps in code.
+- **Manifest changes pause triggers:** `appsscript.json` scope or Advanced Service changes pause time-driven triggers until manually re-authorized in the Apps Script editor.
+- **Stacked PR hygiene:** Retarget stacked PRs to `main` before deleting the base branch.
+- **Don't mock `SparkCore.*` in consumer unit tests:** Mock I/O boundaries (`UrlFetchApp.fetch`, `SpreadsheetApp`, `Calendar`) so signature mismatches against `SparkCore` are caught by tests.
+- **Review before merge:** Run two-axis `ce-code-review` on `origin/main...HEAD` before declaring a PR ready to merge, and verify closed issues against live code rather than `closingIssuesReferences` alone.

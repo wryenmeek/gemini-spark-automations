@@ -31,10 +31,11 @@ This repository contains the production source code, unit tests, clasp bindings,
 ├── docs/                                     # Engineering Specifications, SOPs & Governance Rubrics
 │   └── IMPLEMENTATION_PLAN.md                # System Architecture, Subsystem Requirements & CI Design
 ├── test/
-│   ├── core.test.ts                          # Comprehensive SparkCore unit tests (42 tests)
-│   └── apps_script.test.ts                   # Production pipeline regression tests (23 tests)
+│   ├── core.test.ts                          # SparkCore unit tests
+│   ├── apps_script.test.ts                   # Production pipeline regression tests
+│   └── architecture.test.ts                  # Shared library & guardrail checks
 ├── tests/
-│   └── python/                               # Python parser & prechunker unit tests (11 tests)
+│   └── python/                               # Python QA, parser & prechunker tests
 └── deploy.sh                                 # Clasp multi-project build & deployment runner
 ```
 
@@ -47,6 +48,7 @@ This repository contains the production source code, unit tests, clasp bindings,
 | **2. Writing Style Index** (`projects/writing-style-index`) | [`1yuepYNbNxeZmYvy7LfmNeN6k1XgKgn-jWNA3nNkHlWgAXdEPfbIzDIwu`](https://script.google.com/d/1yuepYNbNxeZmYvy7LfmNeN6k1XgKgn-jWNA3nNkHlWgAXdEPfbIzDIwu/edit) | [Writing Style & Tone Reference Index](https://docs.google.com/spreadsheets/d/1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8/edit) | `setupAllTriggers()` (Scans every 4h, Monthly clustering) |
 | **3. Drive Tagging Automation** (`projects/drive-tagging`) | [`1F2-pZJZ1jzfoNS7EgnQOYXOwii5YEU7rFOMKOWN52k2GQcWrBpPbp2-w`](https://script.google.com/d/1F2-pZJZ1jzfoNS7EgnQOYXOwii5YEU7rFOMKOWN52k2GQcWrBpPbp2-w/edit) | [Drive Tagging Master Index](https://docs.google.com/spreadsheets/d/1XE78-Gae0a5DfkuC0lJcy62XjreqPIPovy8LuoAT3gA/edit) | `setupTaggingTriggers()` (Scans every 6h, Sync every 2h) |
 | **4. Knowledge Graph Ingestion** (`projects/knowledge-graph-ingestion`) | [`1WLRQ7rZnz-LmtKmssiCyjrm8vL2ikG-KdPjTfiSI28TuB6F2XdP21kFZ`](https://script.google.com/d/1WLRQ7rZnz-LmtKmssiCyjrm8vL2ikG-KdPjTfiSI28TuB6F2XdP21kFZ/edit) | Seed Cypher Output Folder & Master Catalog | `setupKGTriggers()` (Interval crawler every 30m) |
+| **5. GTD State Machine** (`projects/gtd-state-machine`) | `projects/gtd-state-machine` | `GTD_Control_Plane` & Weekly Logs | `setupGtdTriggers()` (Daily triage, Weekly audits) |
 
 ## SparkCore Shared Modules
 
