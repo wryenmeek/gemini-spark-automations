@@ -110,7 +110,9 @@ def get_or_create_extracted_folder(parent_id, folder_label, state, state_file=ST
     items = get_remote_drive_items(parent_id)
     if EXTRACTED_CHAPTERS_DIR in items and "folder" in items[EXTRACTED_CHAPTERS_DIR]["type"]:
         folder_id = items[EXTRACTED_CHAPTERS_DIR]["id"]
-        print(f"  [FOUND] {EXTRACTED_CHAPTERS_DIR} folder for {folder_label} ({parent_id}): {folder_id}")
+        print(
+            f"  [FOUND] {EXTRACTED_CHAPTERS_DIR} folder for {folder_label} ({parent_id}): {folder_id}"
+        )
         state["extracted_folders"][parent_id] = folder_id
         save_state(state, state_file)
         return folder_id
@@ -124,7 +126,9 @@ def get_or_create_extracted_folder(parent_id, folder_label, state, state_file=ST
             items = get_remote_drive_items(parent_id)
             if EXTRACTED_CHAPTERS_DIR in items:
                 folder_id = items[EXTRACTED_CHAPTERS_DIR]["id"]
-                print(f"  [CREATED] {EXTRACTED_CHAPTERS_DIR} folder for {folder_label}: {folder_id}")
+                print(
+                    f"  [CREATED] {EXTRACTED_CHAPTERS_DIR} folder for {folder_label}: {folder_id}"
+                )
                 state["extracted_folders"][parent_id] = folder_id
                 save_state(state, state_file)
                 return folder_id

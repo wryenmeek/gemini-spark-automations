@@ -77,9 +77,7 @@ def test_drive_metadata_matches_contracts_manifest():
     with open(drive_meta_path, "r", encoding="utf-8") as f:
         source = f.read()
 
-    assert "contracts.json" in source, (
-        "core/src/DriveMetadata.js must reference contracts.json"
-    )
+    assert "contracts.json" in source, "core/src/DriveMetadata.js must reference contracts.json"
     contracts = _load_contracts()
     schema_match = re.search(r"const\s+SCHEMA_VERSION\s*=.*?:\s*(\d+)\s*;", source)
     max_len_match = re.search(r"const\s+MAX_DESCRIPTION_LENGTH\s*=.*?:\s*(\d+)\s*;", source)
@@ -140,6 +138,5 @@ def test_python_scripts_use_shared_contracts_loader():
         ]
         # Exclude module docstrings by checking quoted literal outside docstrings only via simple check
         assert not any(
-            f'"{expected_folder}"' in line and "CONTRACTS" not in line
-            for line in code_lines
+            f'"{expected_folder}"' in line and "CONTRACTS" not in line for line in code_lines
         ), f"scripts/{name} hardcodes '{expected_folder}' instead of using EXTRACTED_CHAPTERS_DIR"
