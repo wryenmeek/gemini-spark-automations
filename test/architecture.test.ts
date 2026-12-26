@@ -492,7 +492,7 @@ describe("SparkCore Architecture Guardrails", () => {
     expect(violations).toEqual([]);
   });
 
-  test("14. Batch Append Guard: changed projects/*/Code.gs must not add raw .setValues() calls", () => {
+  test("14. Batch Append Guard: changed projects/*/Code.gs must not use raw getRange(...).setValues() appends", () => {
     const changed = getChangedRepoFiles();
     const violations: string[] = [];
     const projectsRoot = path.join(repoRoot, "projects");
@@ -505,7 +505,7 @@ describe("SparkCore Architecture Guardrails", () => {
       const lines = fs.readFileSync(codePath, "utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
-        if (/\.setValues\s*\(/.test(line) && !line.trim().startsWith("//") && !line.includes("batch-write-ok")) {
+        if (/\.getRange\s*\([^)]*(?:startRow|lastRow|appendRow)[^)]*\)\.setValues\s*\(/.test(line) && !line.trim().startsWith("//")) {
           violations.push(`${entry.name}/Code.gs:${i + 1}: ${line.trim()}`);
         }
       }

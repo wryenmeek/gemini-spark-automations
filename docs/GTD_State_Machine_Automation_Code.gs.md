@@ -854,19 +854,11 @@ function loadExistingSubscriptionIndex_(sheet) {
 }
 
 /**
- * Writes new Subscription_Audit rows starting at startRow, first expanding the sheet grid
- * with insertRowsAfter() when the write would extend past getMaxRows(). Appends anchor on
- * the last row with a sender email (not getLastRow()), so SheetKit.batchAppendRows is not used.
+ * Writes new Subscription_Audit rows via SparkCore.SheetKit.batchAppendRows.
  */
 function appendSubscriptionAuditRows_(sheet, startRow, rows) {
   if (!rows || rows.length === 0) return 0;
-  var requiredLastRow = startRow + rows.length - 1;
-  var maxRows = sheet.getMaxRows();
-  if (requiredLastRow > maxRows) {
-    sheet.insertRowsAfter(maxRows, requiredLastRow - maxRows);
-  }
-  sheet.getRange(startRow, 1, rows.length, 14).setValues(rows); // batch-write-ok: anchored grid-expanded batch append
-  return rows.length;
+  return SparkCore.SheetKit.batchAppendRows(sheet, rows);
 }
 
 /**
@@ -906,7 +898,7 @@ function writeSubscriptionAuditUpdates_(sheet, updates) {
     block[sorted[i].rowIndex - firstRow] = sorted[i].values;
   }
 
-  range.setValues(block); // batch-write-ok: single batched in-place update
+  range.setValues(block);
   return sorted.length;
 }
 
