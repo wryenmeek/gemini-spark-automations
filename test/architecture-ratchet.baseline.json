@@ -2,18 +2,5 @@
   "consumer-manifest-hygiene": {
     "projects/drive-tagging/appsscript.json": 1,
     "projects/knowledge-graph-ingestion/appsscript.json": 1
-  },
-  "consumer-no-query-api-key": {},
-  "core-manifest-service-scope-parity": {
-    "core/src/appsscript.json": 3
-  },
-  "no-hardcoded-model-literals": {},
-  "no-raw-append-row": {},
-  "no-silent-empty-catch": {},
-  "sparkcore-gas-private-underscore": {
-    "core/src/SparkCore.js": 11
-  },
-  "sparkcore-immutable-top-level-constants": {
-    "core/src/SparkCore.js": 1
   }
 }
