@@ -4,19 +4,14 @@
     "projects/knowledge-graph-ingestion/appsscript.json": 1,
     "projects/writing-style-index/appsscript.json": 1
   },
-  "consumer-no-query-api-key": {
-    "projects/knowledge-graph-ingestion/Code.gs": 1
-  },
+  "consumer-no-query-api-key": {},
   "core-manifest-service-scope-parity": {
     "core/src/appsscript.json": 3
   },
   "no-hardcoded-model-literals": {
-    "projects/drive-tagging/Code.gs": 14,
-    "projects/knowledge-graph-ingestion/Code.gs": 14,
     "projects/writing-style-index/Code.gs": 8
   },
   "no-raw-append-row": {
-    "projects/drive-tagging/Code.gs": 3,
     "projects/receipts-ingestion/Code.gs": 2,
     "projects/writing-style-index/Code.gs": 17
   },
@@ -24,7 +19,6 @@
     "core/src/DriveMetadata.js": 1,
     "core/src/GeminiFleet.js": 4,
     "core/src/SheetKit.js": 1,
-    "projects/knowledge-graph-ingestion/Code.gs": 1,
     "projects/writing-style-index/Code.gs": 9
   },
   "sparkcore-gas-private-underscore": {
