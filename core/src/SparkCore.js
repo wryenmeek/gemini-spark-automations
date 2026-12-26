@@ -112,6 +112,21 @@ function getSecondsUntilUtcMidnight() {
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
   return fleet.getSecondsUntilUtcMidnight();
 }
+function isDiscoverableModelName(modelName) {
+  var fleet = getFleet_();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.isDiscoverableModelName(modelName);
+}
+function callDecisionsAPI(input, questions, apiKey, options) {
+  var fleet = getFleet_();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.callDecisionsAPI(input, questions, apiKey, options);
+}
+function getChoiceDecision(results, questionId) {
+  var fleet = getFleet_();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.getChoiceDecision(results, questionId);
+}
 
 // --- DriveMetadata ---
 function parseMetadata(description) {
@@ -321,6 +336,9 @@ var SparkCore = (function() {
     clearModelBans: clearModelBans,
     getSecondsUntilPacificMidnight: getSecondsUntilPacificMidnight,
     getSecondsUntilUtcMidnight: getSecondsUntilUtcMidnight,
+    isDiscoverableModelName: isDiscoverableModelName,
+    callDecisionsAPI: callDecisionsAPI,
+    getChoiceDecision: getChoiceDecision,
 
     // Direct Convenience Facades: Drive Metadata
     parseMetadata: parseMetadata,

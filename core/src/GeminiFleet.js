@@ -31,10 +31,29 @@ var GeminiFleet = (function() {
     PRIORITY_MAP[m] = (i + 1) * 10;
   });
 
+  // Discovery keeps only general-purpose chat/text models: names must start with
+  // DISCOVERABLE_MODEL_PREFIX and contain none of these single-modality, agentic,
+  // or non-generative markers (TTS, image/Imagen, Lyria music, robotics, embeddings,
+  // native-audio/Live API, Veo video, Decisions classifiers, Gemma open weights).
+  const DISCOVERABLE_MODEL_PREFIX = "gemini-";
   const EXCLUDED_KEYWORDS = [
     "tts", "image", "lyria", "transcribe", "robotics",
-    "computer-use", "deep-research", "banana", "embed", "aqa", "gemma"
+    "computer-use", "deep-research", "banana", "embed", "embedding", "aqa", "gemma",
+    "audio", "live", "veo", "decision"
   ];
+
+  /**
+   * True when a model name (with or without "models/") is a general-purpose generative
+   * chat model eligible for the dynamic ladder.
+   */
+  function isDiscoverableModelName(modelName) {
+    const lower = String(modelName || "").trim().replace(/^models\//, "").toLowerCase();
+    if (lower.indexOf(DISCOVERABLE_MODEL_PREFIX) !== 0) return false;
+    return !EXCLUDED_KEYWORDS.some(function(keyword) { return lower.includes(keyword); });
+  }
+
+  // Gemini Decisions API (`/v1beta/decisions`) model: classification answers with 0 output tokens.
+  const DECISIONS_MODEL = "gemini-decision-1";
 
   /**
    * Distinguishes daily quota exhaustion (RPD) from per-minute transient limits (RPM).
@@ -219,7 +238,12 @@ var GeminiFleet = (function() {
           if (cache) {
             const cached = cache.get(cacheKey);
             if (cached) {
-              return JSON.parse(cached);
+              // Re-filter so lists cached before a filter change never resurface excluded models
+              const cachedModels = JSON.parse(cached);
+              if (Array.isArray(cachedModels)) {
+                const filteredCached = cachedModels.filter(isDiscoverableModelName);
+                if (filteredCached.length > 0) return filteredCached;
+              }
             }
           }
         }
@@ -263,10 +287,7 @@ var GeminiFleet = (function() {
             .map(function(m) {
               return m.name.replace(/^models\//, "");
             })
-            .filter(function(name) {
-              const lower = name.toLowerCase();
-              return !EXCLUDED_KEYWORDS.some(function(keyword) { return lower.includes(keyword); });
-            })
+            .filter(isDiscoverableModelName)
             .sort(function(a, b) {
               return getModelPriority(a) - getModelPriority(b);
             });
@@ -514,10 +535,98 @@ var GeminiFleet = (function() {
     return null;
   }
 
+  /**
+   * Calls the Gemini Decisions API (`/v1beta/decisions`), which answers classification
+   * questions with 0 output tokens. Request and response follow the `/v1beta/decisions`
+   * schema (`{ model, input, questions }` in, `{ answers, usage }` out).
+   *
+   * Never throws: returns { ok: true, model, latencyMs, results, usage? } on HTTP 200 with an
+   * `answers` object, otherwise { ok: false, reason, status? } so callers can fall
+   * back to their generative path. A daily-quota 429 bans the model until Pacific midnight
+   * (shared with callGeminiAPI), and banned models are skipped without a network call.
+   */
+  function callDecisionsAPI(input, questions, apiKey, options) {
+    options = options || {};
+    const model = String(options.model || DECISIONS_MODEL).trim().replace(/^models\//, "");
+    if (!apiKey) return { ok: false, reason: "NO_API_KEY" };
+    if (!questions || typeof questions !== "object") return { ok: false, reason: "NO_QUESTIONS" };
+    if (isModelDailyExhausted(model)) return { ok: false, reason: "DAILY_QUOTA_BANNED" };
+    if (typeof UrlFetchApp === "undefined") return { ok: false, reason: "NO_URLFETCH" };
+
+    const url = "https://generativelanguage.googleapis.com/v1beta/decisions";
+    const start = Date.now();
+    try {
+      const payload = JSON.stringify({ model: model, input: input, questions: questions });
+      const response = UrlFetchApp.fetch(url, {
+        method: "post",
+        contentType: "application/json",
+        headers: {
+          "x-goog-api-key": apiKey
+        },
+        payload: payload,
+        muteHttpExceptions: true
+      });
+      const code = response.getResponseCode();
+      const text = response.getContentText();
+      if (isDailyQuotaError(code, text)) {
+        markModelDailyExhausted(model);
+        return { ok: false, reason: "DAILY_QUOTA", status: code };
+      }
+      if (code !== 200) {
+        if (typeof Logger !== "undefined") {
+          Logger.log('[DECISIONS] "' + model + '" returned HTTP ' + code + ": " + String(text || "").substring(0, 300));
+        }
+        return { ok: false, reason: "HTTP_" + code, status: code };
+      }
+      const json = JSON.parse(text);
+      const results = json && json.answers;
+      if (!results || typeof results !== "object") {
+        return { ok: false, reason: "MALFORMED_RESPONSE", status: code };
+      }
+      return {
+        ok: true,
+        model: model,
+        latencyMs: Date.now() - start,
+        results: results,
+        usage: json && json.usage && typeof json.usage === "object" ? json.usage : {}
+      };
+    } catch (e) {
+      if (typeof Logger !== "undefined") {
+        Logger.log('[DECISIONS] Exception calling "' + model + '": ' + e.toString());
+      }
+      return { ok: false, reason: "EXCEPTION" };
+    }
+  }
+
+  /**
+   * Reads one choice answer from a Decisions API `/v1beta/decisions` `answers` map.
+   * Returns { selectedOptionId, confidence, probabilities } or null when the answer is
+   * missing or malformed, so callers never mistake a parse gap for a real answer.
+   * A confidence that is missing or outside 0.0 - 1.0 also returns null: the live scale is not
+   * verified, and a 0 - 100 value read as 0 - 1 would pass every threshold.
+   */
+  function getChoiceDecision(results, questionId) {
+    const answer = results && results[questionId];
+    if (!answer || typeof answer.choice !== "string" || !answer.choice) return null;
+    if (answer.confidence === undefined || answer.confidence === null || answer.confidence === "") return null;
+    const confidence = Number(answer.confidence);
+    if (!isFinite(confidence) || confidence < 0 || confidence > 1) return null;
+    return {
+      selectedOptionId: answer.choice,
+      confidence: confidence,
+      probabilities: answer.probabilities && typeof answer.probabilities === "object" ? answer.probabilities : {}
+    };
+  }
+
   return {
     DEFAULT_MODEL_LADDER: DEFAULT_MODEL_LADDER,
     PRIORITY_MAP: PRIORITY_MAP,
     EXCLUDED_KEYWORDS: EXCLUDED_KEYWORDS,
+    DISCOVERABLE_MODEL_PREFIX: DISCOVERABLE_MODEL_PREFIX,
+    DECISIONS_MODEL: DECISIONS_MODEL,
+    isDiscoverableModelName: isDiscoverableModelName,
+    callDecisionsAPI: callDecisionsAPI,
+    getChoiceDecision: getChoiceDecision,
     isDailyQuotaError: isDailyQuotaError,
     getSecondsUntilPacificMidnight: getSecondsUntilPacificMidnight,
     getSecondsUntilUtcMidnight: getSecondsUntilUtcMidnight,

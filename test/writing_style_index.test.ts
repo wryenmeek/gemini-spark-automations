@@ -251,6 +251,8 @@ function loadWritingStyle(opts: LoadOptions = {}) {
     GEMINI_API_KEY: "fake_key",
     GEMINI_MODEL_LADDER: "gemini-test-flash",
     SHEET_REMEDIATED_V2_2: "true",
+    // These tests cover full extraction; test/decision_prescreen.test.ts covers the Rule 1 pre-screen.
+    RULE1_DECISIONS_PRESCREEN: "off",
     ...(opts.props || {}),
   };
   const cache: Record<string, string> = {};
