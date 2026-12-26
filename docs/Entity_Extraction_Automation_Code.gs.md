@@ -1,4 +1,4 @@
-﻿Google Apps Script: Universal Entity & Schema Extraction Pipeline (Code.js)
+Google Apps Script: Universal Entity & Schema Extraction Pipeline (Code.js)
 * System Location: gemini-spark & local project /Users/wryen/Documents/Gemini/entity-extraction-automation
 * Governing Standard: Automation_Architecture_Learnings_and_Best_Practices.md
 * Runtime: Google Apps Script (V8 Engine) + gemini-2.5-flash with responseSchema

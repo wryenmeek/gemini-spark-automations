@@ -68,12 +68,19 @@ flowchart TD
         P5_QA --> P5_Code --> P5_Seeds
     end
 
-    subgraph P6["7. Offline Companion & Pre-Chunking Fleet"]
-        P6_Chunker["fleet_prechunker.py<br><i>TOC & Bisection Slicer (<13.5MB)</i>"]
-        P6_Scan3["scan_3rd_party_archives.py<br><i>689 Folders / 79 Oversized Books</i>"]
-        P6_ScanS["scan_suppliments.py<br><i>24 Folders / 40 Oversized Books</i>"]
-        P6_Scan3 & P6_ScanS --> P6_Chunker
-        P6_Chunker -. "Extracted_Chapters" .-> P5_Code
+    subgraph P6["7. GTD State Machine Automation"]
+        P6_Code["GTD_State_Machine_Automation_Code.gs.md"]
+        P6_QA["GTD_Operations_Change_Management_and_QA_Procedures.md"]
+        P6_Sheet["GTD_Control_Plane"]
+        P6_QA --> P6_Code --> P6_Sheet
+    end
+
+    subgraph P7["8. Offline Companion & Pre-Chunking Fleet"]
+        P7_Chunker["fleet_prechunker.py<br><i>TOC & Bisection Slicer (<13.5MB)</i>"]
+        P7_Scan3["scan_3rd_party_archives.py<br><i>689 Folders / 79 Oversized Books</i>"]
+        P7_ScanS["scan_suppliments.py<br><i>24 Folders / 40 Oversized Books</i>"]
+        P7_Scan3 & P7_ScanS --> P7_Chunker
+        P7_Chunker -. "Extracted_Chapters" .-> P5_Code
     end
 ```
 
@@ -104,6 +111,8 @@ flowchart TD
 | **5. Entity Extraction** | [`Skill Resources - campaign-entity-extraction`](https://drive.google.com/drive/folders/1qrsATL6edhrjs3HsY_R73ekoJdBm3nNP) | Subfolder | `1qrsATL6edhrjs3HsY_R73ekoJdBm3nNP` | Python validator scripts, domain profiles, and meta-schema discovery docs. |
 | **6. Knowledge Graph** | [`Knowledge_Graph_Automation_Code.gs.md`](https://drive.google.com/file/d/1GXWpPDTaoj5MyWjZjstAhsMBU8JgmEmt/view) | Markdown | `1GXWpPDTaoj5MyWjZjstAhsMBU8JgmEmt` | BFS folder crawler, 18-model discovery ladder, idempotent OpenCypher generator. |
 | **6. Knowledge Graph** | [`Knowledge_Graph_QA_Procedures.md`](https://drive.google.com/file/d/10lj16vFN6ryN0UUDe62H0AgCXgbYCp6G/view) | Markdown | `10lj16vFN6ryN0UUDe62H0AgCXgbYCp6G` | QA checklists for graph entity vertices, relationships, and ArcadeDB seeds. |
+| **7. GTD State Machine** | [`GTD_State_Machine_Automation_Code.gs.md`](GTD_State_Machine_Automation_Code.gs.md) | Markdown | Repository Mirror | Mirror of `projects/gtd-state-machine/Code.gs`: Tier 1 sender rules, Decisions API triage, Tasks/Calendar sync, weekly log rotation, and subscription audits. |
+| **7. GTD State Machine** | [`GTD_Operations_Change_Management_and_QA_Procedures.md`](GTD_Operations_Change_Management_and_QA_Procedures.md) | Markdown | Repository Standard | Operational controls, change management, and QA checklists for `projects/gtd-state-machine/Code.gs` and `runWeeklyPaidSubscriptionAudit`. |
 | **7. Offline Companion** | [`spark-wheels/`](../spark-wheels/) | Wheel Depot | Repository Directory | Offline Python wheel depot and airgapped distribution runbooks. |
 | **8. Pre-Chunking Fleet** | [`scripts/fleet_prechunker.py`](../scripts/fleet_prechunker.py) | Python CLI Engine | Repository Script | TOC bookmark slicing, adaptive page budgeting, 150 DPI raster optimization, and dynamic `Extracted_Chapters` Drive routing. |
 | **8. Pre-Chunking Fleet** | [`scripts/scan_3rd_party_archives.py`](../scripts/scan_3rd_party_archives.py) | Python CLI Crawler | Repository Script | Recursive BFS crawler for 3rd Party Archives (`13Ovbl0JQZ3EGXDBY7UDFeSP6gd8_sHTC`). |
