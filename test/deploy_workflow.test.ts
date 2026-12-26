@@ -164,6 +164,28 @@ describe("deploy-gas.yml workflow safety properties", () => {
   });
 });
 
+describe("workflow supply-chain safety properties", () => {
+  test("no workflow invokes an unpinned remote installer script from raw.githubusercontent.com/.../main/", () => {
+    const workflowsDir = path.join(repoRoot, ".github", "workflows");
+    const files = fs.readdirSync(workflowsDir).filter((f) => f.endsWith(".yml")).sort();
+    expect(files.length).toBeGreaterThan(0);
+
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(workflowsDir, file), "utf8");
+      expect(content).not.toMatch(/raw\.githubusercontent\.com\/[^\s'"]+\/main\//);
+    }
+  });
+
+  test("ci.yml verifies actionlint download with sha256sum", () => {
+    const ci = loadYaml(ciPath) as Workflow;
+    const actionlintStep = Object.values(ci.jobs)
+      .flatMap((j) => j.steps)
+      .find((s) => s.run?.includes("actionlint"));
+    expect(actionlintStep).toBeDefined();
+    expect(actionlintStep!.run).toContain("sha256sum -c -");
+  });
+});
+
 describe("scripts/gas_deploy_ci.sh", () => {
   let tmp: string;
   let repo: string;
