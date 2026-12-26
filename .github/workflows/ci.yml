@@ -50,7 +50,13 @@ jobs:
       - name: Lint GitHub Actions workflows (actionlint)
         run: |
           set -euo pipefail
-          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) 1.7.7 /tmp
+          ACTIONLINT_VERSION="1.7.7"
+          ACTIONLINT_TARBALL="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          ACTIONLINT_SHA256="023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
+          curl -sSfL -o "/tmp/${ACTIONLINT_TARBALL}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ACTIONLINT_TARBALL}"
+          echo "${ACTIONLINT_SHA256}  /tmp/${ACTIONLINT_TARBALL}" | sha256sum -c -
+          tar -xzf "/tmp/${ACTIONLINT_TARBALL}" -C /tmp actionlint
           /tmp/actionlint .github/workflows/*.yml
 
       - name: Deletion Ratio Guard (PR)
