@@ -1191,15 +1191,18 @@ function normalizeYearOrDateCell(val, fullDate) {
  */
 function appendRowsInBatch(sheet, rows) {
   if (!sheet || !rows || rows.length === 0) return;
+  if (typeof SparkCore !== "undefined" && SparkCore.SheetKit && SparkCore.SheetKit.batchAppendRows) {
+    return SparkCore.SheetKit.batchAppendRows(sheet, rows, undefined, { numberFormat: '@' });
+  }
+  if (typeof SparkCore !== "undefined" && SparkCore.batchAppendRows) {
+    return SparkCore.batchAppendRows(sheet, rows, undefined, { numberFormat: '@' });
+  }
   const sanitize = typeof SparkCore !== "undefined" && SparkCore.SheetKit && SparkCore.SheetKit.sanitizeCellValue
     ? SparkCore.SheetKit.sanitizeCellValue
     : (typeof SparkCore !== "undefined" && SparkCore.sanitizeCellValue ? SparkCore.sanitizeCellValue : null);
   const sanitizedRows = sanitize
     ? rows.map(row => row.map(cell => (typeof cell === 'string' ? sanitize(cell) : cell)))
     : rows;
-  if (typeof SparkCore !== "undefined" && SparkCore.batchAppendRows) {
-    return SparkCore.batchAppendRows(sheet, sanitizedRows, undefined, { numberFormat: '@' });
-  }
   const lastRow = sheet.getLastRow();
   const numCols = sanitizedRows[0].length;
   const range = sheet.getRange(lastRow + 1, 1, sanitizedRows.length, numCols);
