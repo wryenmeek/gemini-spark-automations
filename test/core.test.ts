@@ -309,6 +309,56 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(meta.parseMetadata(null)).toBeNull();
     });
 
+    test("loads contracts.json via require when available and falls back to defaults otherwise", () => {
+      const fs = require("fs");
+      const path = require("path");
+      const vm = require("vm");
+      const src = fs.readFileSync(path.join(__dirname, "../core/src/DriveMetadata.js"), "utf8");
+
+      const loadWithRequire = (requireFn?: (id: string) => unknown) => {
+        const sandbox: Record<string, unknown> = { console, JSON, Date, Object, Array, String, Number };
+        if (requireFn) sandbox.require = requireFn;
+        vm.createContext(sandbox);
+        vm.runInContext(src, sandbox, { filename: "DriveMetadata.js" });
+        return (sandbox as any).DriveMetadata;
+      };
+
+      // 1. Dynamic require("../../contracts.json") path with custom values
+      const loadedPaths: string[] = [];
+      const customDm = loadWithRequire((id) => {
+        loadedPaths.push(id);
+        return { schema_v: 2, max_description_chars: 256 };
+      });
+      expect(loadedPaths).toEqual(["../../contracts.json"]);
+      expect(customDm.parseMetadata('{"schema_v": 2, "doc_type": "Spec"}')).not.toBeNull();
+      expect(customDm.parseMetadata('{"schema_v": 1, "doc_type": "Spec"}')).toBeNull();
+      const customFormatted = customDm.formatMetadata({
+        doc_type: "Spec",
+        tags: Array.from({ length: 40 }, (_, i) => `Tag-${i}-PaddingValue`),
+      });
+      expect(JSON.parse(customFormatted).schema_v).toBe(2);
+      expect(customFormatted.length).toBeLessThanOrEqual(256);
+
+      // 2. Fallback when require is undefined (GAS / bare VM)
+      const noReqDm = loadWithRequire(undefined);
+      expect(noReqDm.parseMetadata('{"schema_v": 1, "doc_type": "Note"}')).not.toBeNull();
+      expect(noReqDm.parseMetadata('{"schema_v": 2, "doc_type": "Note"}')).toBeNull();
+      const noReqFormatted = noReqDm.formatMetadata({
+        doc_type: "Note",
+        tags: Array.from({ length: 120 }, (_, i) => `Tag-${i}-PaddingValue`),
+      });
+      expect(JSON.parse(noReqFormatted).schema_v).toBe(1);
+      expect(noReqFormatted.length).toBeLessThanOrEqual(1024);
+
+      // 3. Fallback when require throws
+      const throwingDm = loadWithRequire(() => {
+        throw new Error("MODULE_NOT_FOUND");
+      });
+      expect(throwingDm.parseMetadata('{"schema_v": 1, "doc_type": "Memo"}')).not.toBeNull();
+      const throwingFormatted = throwingDm.formatMetadata({ doc_type: "Memo" });
+      expect(JSON.parse(throwingFormatted).schema_v).toBe(1);
+    });
+
     test("formatMetadata enforces schema_v, timestamp, and <= 1024 character limit", () => {
       const { context } = loadCoreContext();
       const meta = context.DriveMetadata;
