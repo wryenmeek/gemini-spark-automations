@@ -52,7 +52,11 @@ var DriveUtils = (function() {
             destFolder.addFile(file);
             try {
               DriveApp.getRootFolder().removeFile(file);
-            } catch (_) {}
+            } catch (e) {
+              if (typeof Logger !== "undefined") {
+                Logger.log("[WARN] Failed to remove file from root folder: " + e.toString());
+              }
+            }
           }
         }
       }
@@ -229,28 +233,96 @@ var DriveUtils = (function() {
     try {
       const parents = file.getParents();
       return parents && parents.hasNext() ? parents.next().getId() : "root";
-    } catch (_) {
+    } catch (e) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[WARN] Failed to resolve primary parent ID: " + e.toString());
+      }
       return "root";
     }
   }
 
+  const _folderExclusionCache = new Map();
+
+  function _getExcludedCache(excludedFolderIds) {
+    const key = excludedFolderIds.slice().sort().join(",");
+    if (!_folderExclusionCache.has(key)) {
+      _folderExclusionCache.set(key, new Map());
+    }
+    return _folderExclusionCache.get(key);
+  }
+
+  function _isFolderOrAncestorExcluded(folder, excludedSet, cache, visited) {
+    if (!folder || typeof folder.getId !== "function") return false;
+    let folderId;
+    try {
+      folderId = folder.getId();
+    } catch (e) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[WARN] Failed to read folder ID during exclusion check: " + e.toString());
+      }
+      return false;
+    }
+    if (!folderId || folderId === "root") return false;
+    if (cache.has(folderId)) return cache.get(folderId);
+    if (visited.has(folderId)) return false;
+    visited.add(folderId);
+
+    if (excludedSet.has(folderId)) {
+      cache.set(folderId, true);
+      return true;
+    }
+
+    let parentReadFailed = false;
+    if (typeof folder.getParents === "function") {
+      try {
+        const parents = folder.getParents();
+        while (parents && parents.hasNext()) {
+          const ancestor = parents.next();
+          if (_isFolderOrAncestorExcluded(ancestor, excludedSet, cache, visited)) {
+            cache.set(folderId, true);
+            return true;
+          }
+        }
+      } catch (e) {
+        parentReadFailed = true;
+        if (typeof Logger !== "undefined") {
+          Logger.log('[WARN] Failed to read parents for folder "' + folderId + '": ' + e.toString());
+        }
+      }
+    }
+
+    if (!parentReadFailed) {
+      cache.set(folderId, false);
+    }
+    return false;
+  }
+
   /**
-   * Checks whether a file resides within any of the excluded folder IDs.
+   * Checks whether a file resides within any of the excluded folder IDs
+   * or any of their nested subfolders (walking ancestor folders upward).
+   * Results are cached per execution and guarded against cycles and 'root'.
    *
    * @param {File} file - DriveApp File instance
    * @param {Array<string>} excludedFolderIds - List of folder IDs to skip
-   * @returns {boolean} True if any parent matches an excluded folder ID
+   * @returns {boolean} True if any parent or ancestor matches an excluded folder ID
    */
   function isFolderExcluded(file, excludedFolderIds) {
     if (!excludedFolderIds || !Array.isArray(excludedFolderIds) || excludedFolderIds.length === 0) return false;
     if (!file || typeof file.getParents !== "function") return false;
+    const excludedSet = new Set(excludedFolderIds);
+    const cache = _getExcludedCache(excludedFolderIds);
+    const visited = new Set();
     try {
       const parents = file.getParents();
       while (parents && parents.hasNext()) {
         const parent = parents.next();
-        if (parent && excludedFolderIds.indexOf(parent.getId()) !== -1) return true;
+        if (_isFolderOrAncestorExcluded(parent, excludedSet, cache, visited)) return true;
       }
-    } catch (_) {}
+    } catch (e) {
+      if (typeof Logger !== "undefined") {
+        Logger.log("[WARN] Failed to read file parents during exclusion check: " + e.toString());
+      }
+    }
     return false;
   }
 
