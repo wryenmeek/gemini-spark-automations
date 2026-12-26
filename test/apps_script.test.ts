@@ -142,6 +142,15 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
       SpreadsheetApp: {
         openById: (id: string) => ({
           getSheetByName: () => ({
+            getLastRow: () => 0,
+            getMaxRows: () => 100,
+            getMaxColumns: () => 20,
+            getRange: () => ({
+              setNumberFormat: () => {},
+              setValues: (rows: any[][]) => {
+                appendedRows[id] = (appendedRows[id] || []).concat(rows);
+              },
+            }),
             appendRow: (row: any[]) => {
               appendedRows[id] = appendedRows[id] || [];
               appendedRows[id].push(row);
@@ -510,6 +519,13 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
       SpreadsheetApp: {
         openById: () => ({
           getSheetByName: () => ({
+            getLastRow: () => 0,
+            getMaxRows: () => 100,
+            getMaxColumns: () => 20,
+            getRange: () => ({
+              setNumberFormat: () => {},
+              setValues: (rows: any[][]) => { appended.push(...rows); },
+            }),
             appendRow: (row: any[]) => appended.push(row),
           }),
           getSheets: () => [],
@@ -630,13 +646,20 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
           return labelsMap[name];
         },
         search: () => [thread1, thread2, thread3, thread4],
+        getMessagesForThreads: (ts: any[]) => ts.map((t: any) => t.getMessages()),
       },
       SpreadsheetApp: {
         openById: (id: string) => ({
           getSheetByName: () => ({
             getLastRow: () => (id === "194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI" ? 2 : 1),
+            getMaxRows: () => 100,
+            getMaxColumns: () => 20,
             getRange: () => ({
               getValues: () => [["Existing_Audible.pdf", "Audible", "2026-12-11", 14.95, "Card", "Cat", "Order #EXISTING-999"]],
+              setNumberFormat: () => {},
+              setValues: (rows: any[][]) => {
+                appendedRows[id] = (appendedRows[id] || []).concat(rows);
+              },
             }),
             appendRow: (row: any[]) => {
               appendedRows[id] = appendedRows[id] || [];
@@ -1062,6 +1085,13 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
   test("runMonthlyTaxonomyClustering handles model quota failover and stages merge proposals", () => {
     let proposalAppended: any[] = [];
     const mockProposalsSheet = {
+      getLastRow: () => 1,
+      getMaxRows: () => 100,
+      getMaxColumns: () => 10,
+      getRange: () => ({
+        setNumberFormat: () => {},
+        setValues: (rows: any[][]) => { if (rows[0]) proposalAppended = rows[0]; },
+      }),
       appendRow: (row: any[]) => { proposalAppended = row; },
     };
     const mockAudiencesSheet = {
@@ -1092,8 +1122,11 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
         return null;
       },
       insertSheet: () => ({
+        getLastRow: () => 0,
+        getMaxRows: () => 100,
+        getMaxColumns: () => 20,
         appendRow: () => {},
-        getRange: () => ({ setFontWeight: () => {} }),
+        getRange: () => ({ setFontWeight: () => {}, setNumberFormat: () => {}, setValues: () => {} }),
         setFrozenRows: () => {},
       }),
     };
