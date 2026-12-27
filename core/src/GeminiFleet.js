@@ -94,9 +94,7 @@ var GeminiFleet = (function() {
     const rawTotal = usageMetadata.totalTokenCount !== undefined
       ? usageMetadata.totalTokenCount
       : usageMetadata.totalTokens;
-    const totalTokens = (typeof rawTotal === "number" && isFinite(rawTotal) && rawTotal >= 0)
-      ? Math.max(Math.floor(rawTotal), promptTokens + outputTokens)
-      : (promptTokens + outputTokens);
+    const totalTokens = Math.max(_normalizeTokenCount(rawTotal), promptTokens + outputTokens);
 
     return {
       promptTokens: promptTokens,
@@ -209,7 +207,7 @@ var GeminiFleet = (function() {
 
   function _checkTokenBudgetExceeded(activeBudget, options) {
     const overrideLimit = _getOverrideTokenLimit(options);
-    if (!activeBudget.isExceeded(overrideLimit)) return null;
+    if (!activeBudget.isExceeded(overrideLimit)) return false;
     const usage = activeBudget.getUsage(overrideLimit);
     const reason = "Session token budget exceeded (" + usage.totalTokens + " / " + usage.maxTokens + " tokens used).";
     if (typeof Logger !== "undefined") {
@@ -732,13 +730,8 @@ var GeminiFleet = (function() {
     if (!apiKey) return { ok: false, reason: "NO_API_KEY" };
     if (!questions || typeof questions !== "object") return { ok: false, reason: "NO_QUESTIONS" };
     const activeBudget = _resolveTokenBudget(options);
-    const overrideLimit = _getOverrideTokenLimit(options);
-    if (activeBudget.isExceeded(overrideLimit)) {
-      const usage = activeBudget.getUsage(overrideLimit);
-      if (typeof Logger !== "undefined") {
-        Logger.log("[TOKEN_BUDGET_EXCEEDED] Decisions call blocked (" + usage.totalTokens + " / " + usage.maxTokens + " tokens used).");
-      }
-      return { ok: false, reason: "TOKEN_BUDGET_EXCEEDED", usage: usage };
+    if (_checkTokenBudgetExceeded(activeBudget, Object.assign({}, options, { throwOnFailure: false }))) {
+      return { ok: false, reason: "TOKEN_BUDGET_EXCEEDED", usage: activeBudget.getUsage(_getOverrideTokenLimit(options)) };
     }
     if (isModelDailyExhausted(model)) return { ok: false, reason: "DAILY_QUOTA_BANNED" };
     if (typeof UrlFetchApp === "undefined") return { ok: false, reason: "NO_URLFETCH" };
