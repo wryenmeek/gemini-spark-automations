@@ -94,6 +94,23 @@ var Harness = (function() {
     return ("00000000" + (hash >>> 0).toString(16)).slice(-8);
   }
 
+  function chunkPrefix_(cleanKey, gen) {
+    if (typeof gen === "number" && Number.isFinite(gen) && gen >= 1 && Math.floor(gen) === gen) {
+      return cleanKey + CHUNK_KEY_SUFFIX + "g" + gen + "_";
+    }
+    return cleanKey + CHUNK_KEY_SUFFIX;
+  }
+
+  function extractChunkGen_(cleanKey, propKey) {
+    const basePrefix = cleanKey + CHUNK_KEY_SUFFIX;
+    if (propKey.indexOf(basePrefix) !== 0) return null;
+    const suffix = propKey.slice(basePrefix.length);
+    const match = /^g(\d+)_(\d+)$/.exec(suffix);
+    if (match) return parseInt(match[1], 10);
+    if (/^\d+$/.test(suffix)) return 0;
+    return null;
+  }
+
   function parseChunkedManifest_(raw) {
     if (typeof raw !== "string" || !raw) return null;
     let parsed = null;
@@ -112,6 +129,15 @@ var Harness = (function() {
     ) {
       return null;
     }
+    if (
+      parsed.gen !== undefined &&
+      (typeof parsed.gen !== "number" ||
+        !Number.isFinite(parsed.gen) ||
+        parsed.gen < 1 ||
+        Math.floor(parsed.gen) !== parsed.gen)
+    ) {
+      return null;
+    }
     if (typeof parsed.checksum !== "string" || !parsed.checksum) return null;
     return parsed;
   }
@@ -125,44 +151,45 @@ var Harness = (function() {
     const manifest = parseChunkedManifest_(rawManifest);
 
     const seen = Object.create(null);
+    let maxGen = (manifest && typeof manifest.gen === "number") ? manifest.gen : 0;
     if (manifest) {
+      const manifestPrefix = chunkPrefix_(cleanKey, manifest.gen);
       for (let i = 0; i < manifest.chunks; i++) {
-        seen[i] = true;
+        seen[manifestPrefix + i] = true;
       }
     }
     if (allProps) {
-      const prefix = cleanKey + CHUNK_KEY_SUFFIX;
       const keys = Object.keys(allProps);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
-        if (k.indexOf(prefix) === 0) {
-          const suffix = k.slice(prefix.length);
-          if (/^\d+$/.test(suffix)) {
-            seen[parseInt(suffix, 10)] = true;
-          }
+        const gen = extractChunkGen_(cleanKey, k);
+        if (gen !== null) {
+          seen[k] = true;
+          if (gen > maxGen) maxGen = gen;
         }
       }
     }
-    const chunkIndices = Object.keys(seen)
-      .map(function(s) { return parseInt(s, 10); })
-      .sort(function(a, b) { return a - b; });
+    const chunkKeys = Object.keys(seen).sort();
 
     return {
       rawManifest: rawManifest,
       manifest: manifest,
-      chunkIndices: chunkIndices
+      chunkKeys: chunkKeys,
+      maxGen: maxGen
     };
   }
 
   /**
    * Persists a JSON-serializable state payload into PropertiesService using deterministic
    * UTF-8 byte-bounded chunks so payloads beyond GAS's 9KB per-property limit round-trip safely.
-   * Overwriting with a smaller payload automatically deletes stale trailing chunks.
+   * New chunks are written under a monotonic generation prefix and the manifest is swapped
+   * atomically before previous-generation/orphaned chunks are deleted, so an interrupted write
+   * leaves the previous state intact.
    *
    * @param {string} key - Logical state key (also stores the chunk manifest)
    * @param {*} value - JSON-serializable state payload
    * @param {Object} [options] - { properties?: Properties, chunkSizeBytes?: number }
-   * @returns {Object} { ok, key, chunks, bytes, clearedStaleChunks }
+   * @returns {Object} { ok, key, chunks, bytes, gen, clearedStaleChunks }
    */
   function writeChunkedState(key, value, options) {
     options = options || {};
@@ -192,22 +219,25 @@ var Harness = (function() {
 
     const split = splitUtf8Chunks_(serialized, chunkSizeBytes);
     const existing = inspectChunkedState_(props, cleanKey);
-    const existingIndices = existing.chunkIndices;
+    const existingKeys = existing.chunkKeys;
+    const nextGen = existing.maxGen + 1;
+    const newPrefix = chunkPrefix_(cleanKey, nextGen);
 
     if (split.chunks.length > 1 && typeof props.setProperties === "function") {
       const chunkBatch = {};
       for (let i = 0; i < split.chunks.length; i++) {
-        chunkBatch[cleanKey + CHUNK_KEY_SUFFIX + i] = split.chunks[i];
+        chunkBatch[newPrefix + i] = split.chunks[i];
       }
       props.setProperties(chunkBatch, false);
     } else {
       for (let i = 0; i < split.chunks.length; i++) {
-        props.setProperty(cleanKey + CHUNK_KEY_SUFFIX + i, split.chunks[i]);
+        props.setProperty(newPrefix + i, split.chunks[i]);
       }
     }
 
     const manifest = {
       __spark_chunked_v: CHUNKED_STATE_VERSION,
+      gen: nextGen,
       chunks: split.chunks.length,
       bytes: split.totalBytes,
       checksum: fnv1aHex_(serialized),
@@ -216,12 +246,9 @@ var Harness = (function() {
     props.setProperty(cleanKey, JSON.stringify(manifest));
 
     let clearedStaleChunks = 0;
-    for (let i = 0; i < existingIndices.length; i++) {
-      const idx = existingIndices[i];
-      if (idx >= split.chunks.length) {
-        props.deleteProperty(cleanKey + CHUNK_KEY_SUFFIX + idx);
-        clearedStaleChunks++;
-      }
+    for (let i = 0; i < existingKeys.length; i++) {
+      props.deleteProperty(existingKeys[i]);
+      clearedStaleChunks++;
     }
 
     return {
@@ -229,12 +256,14 @@ var Harness = (function() {
       key: cleanKey,
       chunks: split.chunks.length,
       bytes: split.totalBytes,
+      gen: nextGen,
       clearedStaleChunks: clearedStaleChunks
     };
   }
 
   /**
    * Reads and reassembles a chunked state payload from PropertiesService.
+   * Supports both legacy unversioned chunk keys and generation-scoped keys.
    * Returns options.defaultValue (default: null) if absent, missing chunks, or corrupt.
    *
    * @param {string} key - Logical state key
@@ -263,12 +292,13 @@ var Harness = (function() {
       return fallback;
     }
 
+    const prefix = chunkPrefix_(cleanKey, manifest.gen);
     const parts = [];
     const allProps = (manifest.chunks > 1 && typeof props.getProperties === "function")
       ? (props.getProperties() || {})
       : null;
     for (let i = 0; i < manifest.chunks; i++) {
-      const chunkKey = cleanKey + CHUNK_KEY_SUFFIX + i;
+      const chunkKey = prefix + i;
       const chunk = allProps
         ? (Object.prototype.hasOwnProperty.call(allProps, chunkKey) ? allProps[chunkKey] : null)
         : props.getProperty(chunkKey);
@@ -298,7 +328,7 @@ var Harness = (function() {
   }
 
   /**
-   * Deletes a chunked state manifest and all associated chunk keys (including orphaned chunks).
+   * Deletes a chunked state manifest and all associated chunk keys (legacy, generation-scoped, and orphaned).
    *
    * @param {string} key - Logical state key
    * @param {Object} [options] - { properties?: Properties }
@@ -317,11 +347,11 @@ var Harness = (function() {
 
     const existing = inspectChunkedState_(props, cleanKey);
     const rawManifest = existing.rawManifest;
-    const chunkIndices = existing.chunkIndices;
+    const chunkKeys = existing.chunkKeys;
 
     let deletedKeys = 0;
-    for (let i = 0; i < chunkIndices.length; i++) {
-      props.deleteProperty(cleanKey + CHUNK_KEY_SUFFIX + chunkIndices[i]);
+    for (let i = 0; i < chunkKeys.length; i++) {
+      props.deleteProperty(chunkKeys[i]);
       deletedKeys++;
     }
 

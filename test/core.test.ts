@@ -2410,19 +2410,20 @@ describe("SparkCore — Shared Library Test Suite", () => {
       const smallState = { step: 2, items: ["done"] };
       const secondWrite = context.SparkCore.writeChunkedState("GTD_STATE", smallState, { chunkSizeBytes: 512 });
       expect(secondWrite.chunks).toBe(1);
-      expect(secondWrite.clearedStaleChunks).toBe(firstWrite.chunks - 1);
+      expect(secondWrite.gen).toBe(2);
+      expect(secondWrite.clearedStaleChunks).toBe(firstWrite.chunks);
 
       const remainingKeys = Object.keys(scriptPropsStore)
         .filter((k) => k.startsWith("GTD_STATE"))
         .sort();
-      expect(remainingKeys).toEqual(["GTD_STATE", "GTD_STATE__chunk_0"]);
+      expect(remainingKeys).toEqual(["GTD_STATE", "GTD_STATE__chunk_g2_0"]);
       expect(context.SparkCore.readChunkedState("GTD_STATE")).toEqual(smallState);
 
       // Even if manifest was corrupted while orphaned chunks existed, a new write cleans them up
       scriptPropsStore["GTD_STATE"] = "{corrupt";
       scriptPropsStore["GTD_STATE__chunk_4"] = "stale_orphan";
       const recoveryWrite = context.SparkCore.writeChunkedState("GTD_STATE", { recovered: true }, { chunkSizeBytes: 512 });
-      expect(recoveryWrite.clearedStaleChunks).toBe(1);
+      expect(recoveryWrite.clearedStaleChunks).toBe(2);
       expect(scriptPropsStore["GTD_STATE__chunk_4"]).toBeUndefined();
       expect(context.SparkCore.readChunkedState("GTD_STATE")).toEqual({ recovered: true });
     });
@@ -2434,8 +2435,8 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(writeRes.chunks).toBeGreaterThanOrEqual(3);
 
       // 1. Missing middle chunk
-      const savedChunk1 = scriptPropsStore["RESUME_STATE__chunk_1"]!;
-      delete scriptPropsStore["RESUME_STATE__chunk_1"];
+      const savedChunk1 = scriptPropsStore["RESUME_STATE__chunk_g1_1"]!;
+      delete scriptPropsStore["RESUME_STATE__chunk_g1_1"];
       expect(context.SparkCore.readChunkedState("RESUME_STATE")).toBeNull();
       expect(context.SparkCore.readChunkedState("RESUME_STATE", { defaultValue: { fallback: true } })).toEqual({
         fallback: true,
@@ -2443,12 +2444,12 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(logs.some((l) => l.includes("missing chunk 1"))).toBe(true);
 
       // 2. Tampered chunk content (same length, still valid JSON if parsed, caught by checksum)
-      scriptPropsStore["RESUME_STATE__chunk_1"] = savedChunk1.replace("z", "y");
+      scriptPropsStore["RESUME_STATE__chunk_g1_1"] = savedChunk1.replace("z", "y");
       expect(context.SparkCore.readChunkedState("RESUME_STATE")).toBeNull();
       expect(logs.some((l) => l.includes("checksum mismatch"))).toBe(true);
 
       // 3. Corrupt manifest JSON
-      scriptPropsStore["RESUME_STATE__chunk_1"] = savedChunk1;
+      scriptPropsStore["RESUME_STATE__chunk_g1_1"] = savedChunk1;
       const savedManifest = scriptPropsStore["RESUME_STATE"]!;
       scriptPropsStore["RESUME_STATE"] = "not-valid-json{{{";
       expect(context.SparkCore.readChunkedState("RESUME_STATE")).toBeNull();
@@ -2495,7 +2496,7 @@ describe("SparkCore — Shared Library Test Suite", () => {
       // Isolated from default ScriptProperties
       expect(Object.keys(scriptPropsStore)).toEqual([]);
       for (let i = 0; i < res.chunks; i++) {
-        const chunk = customStore[`EMOJI_STATE__chunk_${i}`]!;
+        const chunk = customStore[`EMOJI_STATE__chunk_g1_${i}`]!;
         expect(Buffer.byteLength(chunk, "utf8")).toBeLessThanOrEqual(10);
       }
 
@@ -2590,6 +2591,58 @@ describe("SparkCore — Shared Library Test Suite", () => {
       const minClear = context.SparkCore.clearChunkedState("MIN_STATE", { properties: minimalProps });
       expect(minClear.deletedKeys).toBe(minWrite.chunks + 1);
       expect(Object.keys(minStore)).toEqual([]);
+    });
+
+    test("keeps previous state intact if manifest write fails mid-update", () => {
+      const { context } = loadCoreContext();
+      const store: Record<string, string> = {};
+      let failManifestWrite = false;
+      const flakyProps = {
+        getProperty: (k: string) => store[k] ?? null,
+        getProperties: () => ({ ...store }),
+        setProperty: (k: string, v: string) => {
+          if (failManifestWrite && k === "ATOMIC_STATE") {
+            throw new Error("Simulated quota error during manifest write");
+          }
+          store[k] = v;
+        },
+        setProperties: (props: Record<string, string>) => {
+          Object.assign(store, props);
+        },
+        deleteProperty: (k: string) => {
+          delete store[k];
+        },
+      };
+
+      const initial = { version: 1, items: Array.from({ length: 30 }, (_, i) => `v1_${i}_${"a".repeat(20)}`) };
+      const firstWrite = context.SparkCore.writeChunkedState("ATOMIC_STATE", initial, {
+        properties: flakyProps,
+        chunkSizeBytes: 256,
+      });
+      expect(firstWrite.gen).toBe(1);
+
+      failManifestWrite = true;
+      const updated = { version: 2, items: Array.from({ length: 30 }, (_, i) => `v2_${i}_${"b".repeat(20)}`) };
+      expect(() =>
+        context.SparkCore.writeChunkedState("ATOMIC_STATE", updated, {
+          properties: flakyProps,
+          chunkSizeBytes: 256,
+        }),
+      ).toThrow(/Simulated quota error/);
+
+      // Previous generation remains completely intact and readable
+      expect(context.SparkCore.readChunkedState("ATOMIC_STATE", { properties: flakyProps })).toEqual(initial);
+
+      // A subsequent successful write advances generation and cleans up both gen 1 and orphaned gen 2 chunks
+      failManifestWrite = false;
+      const recovery = { version: 3, items: ["ok"] };
+      const thirdWrite = context.SparkCore.writeChunkedState("ATOMIC_STATE", recovery, {
+        properties: flakyProps,
+        chunkSizeBytes: 256,
+      });
+      expect(thirdWrite.gen).toBe(3);
+      expect(context.SparkCore.readChunkedState("ATOMIC_STATE", { properties: flakyProps })).toEqual(recovery);
+      expect(Object.keys(store).sort()).toEqual(["ATOMIC_STATE", "ATOMIC_STATE__chunk_g3_0"]);
     });
   });
 });
