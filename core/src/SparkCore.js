@@ -127,6 +127,21 @@ function getChoiceDecision(results, questionId) {
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
   return fleet.getChoiceDecision(results, questionId);
 }
+function createTokenBudget(maxTokens) {
+  var fleet = getFleet_();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.createTokenBudget(maxTokens);
+}
+function getSessionTokenUsage() {
+  var fleet = getFleet_();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.getSessionTokenUsage();
+}
+function resetSessionTokenBudget(maxTokens) {
+  var fleet = getFleet_();
+  if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
+  return fleet.resetSessionTokenBudget(maxTokens);
+}
 
 // --- DriveMetadata ---
 function parseMetadata(description) {
@@ -339,6 +354,9 @@ var SparkCore = (function() {
     isDiscoverableModelName: isDiscoverableModelName,
     callDecisionsAPI: callDecisionsAPI,
     getChoiceDecision: getChoiceDecision,
+    createTokenBudget: createTokenBudget,
+    getSessionTokenUsage: getSessionTokenUsage,
+    resetSessionTokenBudget: resetSessionTokenBudget,
 
     // Direct Convenience Facades: Drive Metadata
     parseMetadata: parseMetadata,

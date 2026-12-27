@@ -282,6 +282,273 @@ describe("SparkCore — Shared Library Test Suite", () => {
         "gemini-2.5-flash-lite: 200 OK",
       ]);
     });
+
+    test("tracks cumulative prompt/output token usage per run with unbounded default behavior", () => {
+      let fetchCalls = 0;
+      const usageResponses = [
+        { promptTokenCount: 120, candidatesTokenCount: 45, totalTokenCount: 165 },
+        { promptTokenCount: 200, candidatesTokenCount: 80, thoughtsTokenCount: 20, totalTokenCount: 300 },
+        { promptTokenCount: 50, candidatesTokenCount: 10 },
+      ];
+
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: () => {
+            const usageMetadata = usageResponses[fetchCalls++];
+            return {
+              getResponseCode: () => 200,
+              getContentText: () =>
+                JSON.stringify({
+                  candidates: [{ content: { parts: [{ text: '{"ok": true}' }] } }],
+                  usageMetadata,
+                }),
+            };
+          },
+        },
+      });
+
+      // Default session tracker is unbounded and starts at zero
+      const initial = context.SparkCore.getSessionTokenUsage();
+      expect(initial).toEqual({
+        promptTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        callCount: 0,
+        maxTokens: null,
+        remainingTokens: null,
+        exceeded: false,
+      });
+
+      // Three consecutive calls succeed without any cap blocking them
+      for (let i = 0; i < 3; i++) {
+        const res = context.GeminiFleet.callGeminiAPI({ prompt: "run " + i }, "test_key", "gemini-2.5-flash");
+        expect(res).toEqual({ ok: true, _modelUsed: "gemini-2.5-flash" });
+      }
+      expect(fetchCalls).toBe(3);
+
+      const snapshot = context.GeminiFleet.getSessionTokenUsage();
+      expect(snapshot).toEqual({
+        promptTokens: 370,
+        outputTokens: 155,
+        totalTokens: 525,
+        callCount: 3,
+        maxTokens: null,
+        remainingTokens: null,
+        exceeded: false,
+      });
+
+      // Mutating returned snapshot does not corrupt internal counters
+      snapshot.totalTokens = 999999;
+      expect(context.GeminiFleet.getSessionTokenUsage().totalTokens).toBe(525);
+
+      // Reset clears counters and preserves unbounded default when called with no args
+      context.SparkCore.resetSessionTokenBudget();
+      expect(context.GeminiFleet.getSessionTokenUsage()).toEqual({
+        promptTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        callCount: 0,
+        maxTokens: null,
+        remainingTokens: null,
+        exceeded: false,
+      });
+    });
+
+    test("enforces session token budget cap and stops further model calls with structured result or thrown Error", () => {
+      let fetchCalls = 0;
+      const { context, logs } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: () => {
+            fetchCalls++;
+            return {
+              getResponseCode: () => 200,
+              getContentText: () =>
+                JSON.stringify({
+                  candidates: [{ content: { parts: [{ text: '{"step": ' + fetchCalls + "}" }] } }],
+                  usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 100, totalTokenCount: 300 },
+                }),
+            };
+          },
+        },
+      });
+
+      context.GeminiFleet.resetSessionTokenBudget({ maxTokensPerSession: 500 });
+
+      // Call 1: 0 -> 300 tokens (< 500), succeeds
+      const r1 = context.GeminiFleet.callGeminiAPI({ prompt: "one" }, "test_key", "gemini-2.5-flash");
+      expect(r1).toEqual({ step: 1, _modelUsed: "gemini-2.5-flash" });
+      expect(context.GeminiFleet.getSessionTokenUsage().remainingTokens).toBe(200);
+      expect(context.GeminiFleet.getSessionTokenUsage().exceeded).toBe(false);
+
+      // Call 2: 300 -> 600 tokens (>= 500), completes and trips the budget
+      const r2 = context.GeminiFleet.callGeminiAPI({ prompt: "two" }, "test_key", "gemini-2.5-flash");
+      expect(r2).toEqual({ step: 2, _modelUsed: "gemini-2.5-flash" });
+      expect(context.GeminiFleet.getSessionTokenUsage().remainingTokens).toBe(0);
+      expect(context.GeminiFleet.getSessionTokenUsage().exceeded).toBe(true);
+      expect(fetchCalls).toBe(2);
+
+      // Call 3: budget already exceeded -> stopped BEFORE any UrlFetchApp call with structured result
+      let r3Info: any = null;
+      const r3 = context.GeminiFleet.callGeminiAPI({ prompt: "three" }, "test_key", "gemini-2.5-flash", {
+        onBudgetExceeded: (info: any) => {
+          r3Info = info;
+        },
+      });
+      expect(fetchCalls).toBe(2);
+      expect(r3).toBeNull();
+      expect(r3Info).toEqual({
+        error: "TOKEN_BUDGET_EXCEEDED",
+        reason: "Session token budget exceeded (600 / 500 tokens used).",
+        usage: {
+          promptTokens: 400,
+          outputTokens: 200,
+          totalTokens: 600,
+          callCount: 2,
+          maxTokens: 500,
+          remainingTokens: 0,
+          exceeded: true,
+        },
+      });
+      expect(logs.some((l) => l.includes("[TOKEN_BUDGET_EXCEEDED]"))).toBe(true);
+
+      // Call 4 with throwOnFailure: throws structured Error with code & usage without making a network call
+      let caught: any = null;
+      try {
+        context.GeminiFleet.callGeminiAPI({ prompt: "four" }, "test_key", "gemini-2.5-flash", {
+          throwOnFailure: true,
+        });
+      } catch (e) {
+        caught = e;
+      }
+      expect(fetchCalls).toBe(2);
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught.code).toBe("TOKEN_BUDGET_EXCEEDED");
+      expect(caught.usage.totalTokens).toBe(600);
+      expect(caught.usage.maxTokens).toBe(500);
+    });
+
+    test("supports isolated createTokenBudget, per-call maxTokensPerSession, mid-ladder halt, and ScriptProperties limit coercion", () => {
+      const requestedModels: string[] = [];
+      let callIndex = 0;
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: (url: string) => {
+            requestedModels.push(url);
+            callIndex++;
+            if (callIndex === 1) {
+              // Empty candidate text on model 1 that consumes 400 tokens -> trips 350-token cap before model 2
+              return {
+                getResponseCode: () => 200,
+                getContentText: () =>
+                  JSON.stringify({
+                    candidates: [{ content: { parts: [] } }],
+                    usageMetadata: { promptTokenCount: 350, candidatesTokenCount: 50, totalTokenCount: 400 },
+                  }),
+              };
+            }
+            return {
+              getResponseCode: () => 200,
+              getContentText: () =>
+                JSON.stringify({
+                  candidates: [{ content: { parts: [{ text: '{"ok": true}' }] } }],
+                  usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 25, totalTokenCount: 75 },
+                }),
+            };
+          },
+        },
+      });
+
+      // 1. Mid-ladder halt on isolated budget: model 1 consumes 400 tokens (> 350), model 2 is never called
+      const isolated = context.SparkCore.createTokenBudget("350");
+      let midInfo: any = null;
+      const midStop = context.GeminiFleet.callGeminiAPI(
+        { prompt: "mid-ladder" },
+        "test_key",
+        ["gemini-2.5-flash", "gemini-2.5-pro"],
+        { tokenBudget: isolated, onBudgetExceeded: (i: any) => (midInfo = i) }
+      );
+      expect(midStop).toBeNull();
+      expect(midInfo.error).toBe("TOKEN_BUDGET_EXCEEDED");
+      expect(requestedModels.length).toBe(1);
+      expect(requestedModels[0]).toContain("gemini-2.5-flash");
+      expect(isolated.getUsage().totalTokens).toBe(400);
+      // Default session tracker remained untouched and unbounded
+      expect(context.GeminiFleet.getSessionTokenUsage().totalTokens).toBe(0);
+
+      // 2. Per-call maxTokensPerSession override against default session tracker
+      const okRes = context.GeminiFleet.callGeminiAPI({ prompt: "ok" }, "test_key", "gemini-2.5-flash", {
+        maxTokensPerSession: 75,
+      });
+      expect(okRes).toEqual({ ok: true, _modelUsed: "gemini-2.5-flash" });
+      let overInfo: any = null;
+      const blockedByOverride = context.GeminiFleet.callGeminiAPI({ prompt: "over" }, "test_key", "gemini-2.5-flash", {
+        maxTokensPerSession: 75,
+        onBudgetExceeded: (i: any) => (overInfo = i),
+      });
+      expect(blockedByOverride).toBeNull();
+      expect(overInfo.error).toBe("TOKEN_BUDGET_EXCEEDED");
+      expect(overInfo.usage.maxTokens).toBe(75);
+      expect(requestedModels.length).toBe(2);
+
+      // 3. Limit coercion edge cases (GAS PropertiesService returns strings or null -> parseInt NaN)
+      expect(context.GeminiFleet.createTokenBudget(NaN).getUsage().maxTokens).toBeNull();
+      expect(context.GeminiFleet.createTokenBudget("").getUsage().maxTokens).toBeNull();
+      expect(context.GeminiFleet.createTokenBudget(0).isExceeded()).toBe(true);
+      expect(context.GeminiFleet.createTokenBudget(-50).isExceeded()).toBe(true);
+    });
+
+    test("callDecisionsAPI tracks usage tokens and stops with TOKEN_BUDGET_EXCEEDED when budget is exhausted", () => {
+      let fetchCalls = 0;
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: () => {
+            fetchCalls++;
+            return {
+              getResponseCode: () => 200,
+              getContentText: () =>
+                JSON.stringify({
+                  answers: { q1: { choice: "yes", confidence: 0.95 } },
+                  usage: { promptTokenCount: 150, totalTokenCount: 150 },
+                }),
+            };
+          },
+        },
+      });
+
+      const budget = context.GeminiFleet.createTokenBudget(150);
+      const first = context.GeminiFleet.callDecisionsAPI(
+        "doc text",
+        { q1: { type: "choice", options: [{ id: "yes" }, { id: "no" }] } },
+        "test_key",
+        { tokenBudget: budget }
+      );
+      expect(first.ok).toBe(true);
+      expect(fetchCalls).toBe(1);
+      expect(budget.getUsage().promptTokens).toBe(150);
+      expect(budget.getUsage().outputTokens).toBe(0);
+      expect(budget.isExceeded()).toBe(true);
+
+      const second = context.GeminiFleet.callDecisionsAPI(
+        "doc text 2",
+        { q1: { type: "choice", options: [{ id: "yes" }, { id: "no" }] } },
+        "test_key",
+        { tokenBudget: budget }
+      );
+      expect(fetchCalls).toBe(1);
+      expect(second).toEqual({
+        ok: false,
+        reason: "TOKEN_BUDGET_EXCEEDED",
+        usage: {
+          promptTokens: 150,
+          outputTokens: 0,
+          totalTokens: 150,
+          callCount: 1,
+          maxTokens: 150,
+          remainingTokens: 0,
+          exceeded: true,
+        },
+      });
+    });
   });
 
   // -------------------------------------------------------------
