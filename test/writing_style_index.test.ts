@@ -999,11 +999,11 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
         return clock;
       }
     }
-    const fetch = (url: string) => {
+    const urlFetchApp = createUrlFetchAppMock((url) => {
       clock += 300000; // first model burns the whole 240s budget, then fails
       expect(url).toContain("model-one");
-      return { getResponseCode: () => 500, getContentText: () => "Internal error" };
-    };
+      return createHttpResponse(500, "Internal error");
+    });
     const { context, props, logs } = loadWritingStyle({
       ss,
       historicalFiles: [
@@ -1012,7 +1012,7 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
       ],
       triggers,
       props: { GEMINI_MODEL_LADDER: "model-one,model-two" },
-      mocks: { Date: ClockDate, UrlFetchApp: { fetch } },
+      mocks: { Date: ClockDate, UrlFetchApp: urlFetchApp },
     });
     context.scanAndIndexWritingSamples();
     expect(logs.some((l) => l.startsWith("[HALT] Gemini quota exhausted"))).toBe(false);
@@ -1186,15 +1186,15 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
 
   test("a network exception from UrlFetchApp is transient and never counts against the file", () => {
     let n = 0;
-    const fetch = (_url: string, opts: any) => {
+    const urlFetchApp = createUrlFetchAppMock((_url, opts) => {
       n++;
       if (n === 2) throw new Error("Exception: Address unavailable: https://generativelanguage.googleapis.com");
       return geminiFake({}).fetch(_url, opts);
-    };
+    });
     const { ss, triggers } = setup();
     const { context, props, logs } = loadWritingStyle({
       ss, files: essays("DELTA", 3), triggers, props: { LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" },
-      mocks: { UrlFetchApp: { fetch } },
+      mocks: { UrlFetchApp: urlFetchApp },
     });
     context.scanAndIndexWritingSamples();
     expect(props.CLASSIFICATION_FAILURES).toBeUndefined();

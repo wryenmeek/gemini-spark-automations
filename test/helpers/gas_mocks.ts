@@ -35,8 +35,8 @@ export interface GasHttpResponse {
 
 export type GasHttpResponseSpec =
   | GasHttpResponse
-  | { code: number; body: string | unknown }
-  | { status: number; body: string | unknown };
+  | { code: number; body: unknown }
+  | { status: number; body: unknown };
 
 export interface GasFetchCall {
   url: string;
@@ -131,7 +131,7 @@ export function createCacheServiceMock(
 /**
  * Builds a minimal GAS `HTTPResponse` object. Non-string bodies are JSON-serialized.
  */
-export function createHttpResponse(status: number, body: string | unknown = ""): GasHttpResponse {
+export function createHttpResponse(status: number, body: unknown = ""): GasHttpResponse {
   const text = typeof body === "string" ? body : JSON.stringify(body);
   return {
     getResponseCode: () => status,
