@@ -1,10 +1,11 @@
 /**
- * Harness.js — Execution Timer Budget Supervision & Error Dispatching
+ * Harness.js — Execution Timer Budget Supervision, Error Dispatching & Chunked State Persistence
  * Part of SparkCore (Google Apps Script Shared Library)
  *
  * Prevents abrupt execution aborts at Google Apps Script's 6-minute (360s) ceiling,
- * provides granular runtime budgets (default: 4 minutes / 240s), and dispatches
- * structured error notifications.
+ * provides granular runtime budgets (default: 4 minutes / 240s), dispatches
+ * structured error notifications, and persists oversized JSON state safely across
+ * PropertiesService chunks (`writeChunkedState`, `readChunkedState`, `clearChunkedState`).
  */
 
 var Harness = (function() {

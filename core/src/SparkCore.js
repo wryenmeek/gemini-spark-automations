@@ -6,7 +6,7 @@
  * - DriveMetadata: Direct-to-storage Schema v1 JSONL file descriptions (zero-token screening)
  * - DriveUtils: Safe doc creation, BFS recursive crawler, 25+ char ID extraction
  * - SheetKit: Queue deduplication, float year & Excel date normalizers, chunked appends
- * - Harness: 4-minute execution timer budget supervisor & error dispatching
+ * - Harness: 4-minute execution timer budget supervisor, error dispatching & chunked PropertiesService state persistence (`writeChunkedState`, `readChunkedState`, `clearChunkedState`)
  *
  * Google Apps Script Library Contract:
  * GAS exposes top-level `function` declarations (not ending with `_`) and top-level `var`
