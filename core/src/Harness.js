@@ -9,6 +9,333 @@
 
 var Harness = (function() {
   const DEFAULT_MAX_RUNTIME_MS = 240000; // 4 minutes
+  const DEFAULT_STATE_CHUNK_BYTES = 8000; // Safely under GAS PropertiesService 9KB per-property limit
+  const CHUNKED_STATE_VERSION = 1;
+  const CHUNK_KEY_SUFFIX = "__chunk_";
+
+  function logWarn_(msg) {
+    if (typeof Logger !== "undefined" && typeof Logger.log === "function") {
+      Logger.log("[WARN] " + msg);
+    }
+  }
+
+  function resolvePropertiesStore_(options) {
+    if (options && options.properties) {
+      return options.properties;
+    }
+    if (typeof PropertiesService !== "undefined" && typeof PropertiesService.getScriptProperties === "function") {
+      return PropertiesService.getScriptProperties();
+    }
+    return null;
+  }
+
+  function normalizeStateKey_(key) {
+    if (typeof key !== "string") return "";
+    return key.trim();
+  }
+
+  function utf8CodePointBytes_(str, index) {
+    const code = str.charCodeAt(index);
+    if (code <= 0x7f) return 1;
+    if (code <= 0x7ff) return 2;
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < str.length) {
+      const next = str.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) return 4;
+    }
+    return 3;
+  }
+
+  function utf8ByteLength_(str) {
+    let bytes = 0;
+    for (let i = 0; i < str.length; ) {
+      const charBytes = utf8CodePointBytes_(str, i);
+      bytes += charBytes;
+      i += charBytes === 4 ? 2 : 1;
+    }
+    return bytes;
+  }
+
+  function splitUtf8Chunks_(str, maxBytes) {
+    if (str.length === 0) {
+      return { chunks: [""], totalBytes: 0 };
+    }
+    const chunks = [];
+    let chunkStart = 0;
+    let chunkBytes = 0;
+    let totalBytes = 0;
+
+    for (let i = 0; i < str.length; ) {
+      const charBytes = utf8CodePointBytes_(str, i);
+
+      if (chunkBytes > 0 && chunkBytes + charBytes > maxBytes) {
+        chunks.push(str.slice(chunkStart, i));
+        chunkStart = i;
+        chunkBytes = 0;
+      }
+
+      chunkBytes += charBytes;
+      totalBytes += charBytes;
+      i += charBytes === 4 ? 2 : 1;
+    }
+
+    if (chunkStart < str.length) {
+      chunks.push(str.slice(chunkStart));
+    }
+
+    return { chunks: chunks, totalBytes: totalBytes };
+  }
+
+  function fnv1aHex_(str) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return ("00000000" + (hash >>> 0).toString(16)).slice(-8);
+  }
+
+  function parseChunkedManifest_(raw) {
+    if (typeof raw !== "string" || !raw) return null;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (_) {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.__spark_chunked_v !== CHUNKED_STATE_VERSION) return null;
+    if (
+      typeof parsed.chunks !== "number" ||
+      !Number.isFinite(parsed.chunks) ||
+      parsed.chunks < 1 ||
+      Math.floor(parsed.chunks) !== parsed.chunks
+    ) {
+      return null;
+    }
+    if (typeof parsed.checksum !== "string" || !parsed.checksum) return null;
+    return parsed;
+  }
+
+  function inspectChunkedState_(props, cleanKey) {
+    const hasGetAll = typeof props.getProperties === "function";
+    const allProps = hasGetAll ? (props.getProperties() || {}) : null;
+    const rawManifest = hasGetAll
+      ? (Object.prototype.hasOwnProperty.call(allProps, cleanKey) ? allProps[cleanKey] : null)
+      : props.getProperty(cleanKey);
+    const manifest = parseChunkedManifest_(rawManifest);
+
+    const seen = Object.create(null);
+    if (manifest) {
+      for (let i = 0; i < manifest.chunks; i++) {
+        seen[i] = true;
+      }
+    }
+    if (allProps) {
+      const prefix = cleanKey + CHUNK_KEY_SUFFIX;
+      const keys = Object.keys(allProps);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k.indexOf(prefix) === 0) {
+          const suffix = k.slice(prefix.length);
+          if (/^\d+$/.test(suffix)) {
+            seen[parseInt(suffix, 10)] = true;
+          }
+        }
+      }
+    }
+    const chunkIndices = Object.keys(seen)
+      .map(function(s) { return parseInt(s, 10); })
+      .sort(function(a, b) { return a - b; });
+
+    return {
+      rawManifest: rawManifest,
+      manifest: manifest,
+      chunkIndices: chunkIndices
+    };
+  }
+
+  /**
+   * Persists a JSON-serializable state payload into PropertiesService using deterministic
+   * UTF-8 byte-bounded chunks so payloads beyond GAS's 9KB per-property limit round-trip safely.
+   * Overwriting with a smaller payload automatically deletes stale trailing chunks.
+   *
+   * @param {string} key - Logical state key (also stores the chunk manifest)
+   * @param {*} value - JSON-serializable state payload
+   * @param {Object} [options] - { properties?: Properties, chunkSizeBytes?: number }
+   * @returns {Object} { ok, key, chunks, bytes, clearedStaleChunks }
+   */
+  function writeChunkedState(key, value, options) {
+    options = options || {};
+    const cleanKey = normalizeStateKey_(key);
+    if (!cleanKey) {
+      throw new Error("writeChunkedState: key must be a non-empty string");
+    }
+    const props = resolvePropertiesStore_(options);
+    if (!props) {
+      throw new Error("writeChunkedState: PropertiesService is unavailable");
+    }
+    const chunkSizeBytes = typeof options.chunkSizeBytes === "number"
+      ? options.chunkSizeBytes
+      : DEFAULT_STATE_CHUNK_BYTES;
+    if (
+      !Number.isFinite(chunkSizeBytes) ||
+      Math.floor(chunkSizeBytes) !== chunkSizeBytes ||
+      chunkSizeBytes < 4
+    ) {
+      throw new Error("writeChunkedState: chunkSizeBytes must be an integer >= 4");
+    }
+
+    const serialized = JSON.stringify(value);
+    if (typeof serialized !== "string") {
+      throw new Error("writeChunkedState: value must be JSON-serializable");
+    }
+
+    const split = splitUtf8Chunks_(serialized, chunkSizeBytes);
+    const existing = inspectChunkedState_(props, cleanKey);
+    const existingIndices = existing.chunkIndices;
+
+    if (split.chunks.length > 1 && typeof props.setProperties === "function") {
+      const chunkBatch = {};
+      for (let i = 0; i < split.chunks.length; i++) {
+        chunkBatch[cleanKey + CHUNK_KEY_SUFFIX + i] = split.chunks[i];
+      }
+      props.setProperties(chunkBatch, false);
+    } else {
+      for (let i = 0; i < split.chunks.length; i++) {
+        props.setProperty(cleanKey + CHUNK_KEY_SUFFIX + i, split.chunks[i]);
+      }
+    }
+
+    const manifest = {
+      __spark_chunked_v: CHUNKED_STATE_VERSION,
+      chunks: split.chunks.length,
+      bytes: split.totalBytes,
+      checksum: fnv1aHex_(serialized),
+      updatedAt: new Date().toISOString()
+    };
+    props.setProperty(cleanKey, JSON.stringify(manifest));
+
+    let clearedStaleChunks = 0;
+    for (let i = 0; i < existingIndices.length; i++) {
+      const idx = existingIndices[i];
+      if (idx >= split.chunks.length) {
+        props.deleteProperty(cleanKey + CHUNK_KEY_SUFFIX + idx);
+        clearedStaleChunks++;
+      }
+    }
+
+    return {
+      ok: true,
+      key: cleanKey,
+      chunks: split.chunks.length,
+      bytes: split.totalBytes,
+      clearedStaleChunks: clearedStaleChunks
+    };
+  }
+
+  /**
+   * Reads and reassembles a chunked state payload from PropertiesService.
+   * Returns options.defaultValue (default: null) if absent, missing chunks, or corrupt.
+   *
+   * @param {string} key - Logical state key
+   * @param {Object} [options] - { properties?: Properties, defaultValue?: * }
+   * @returns {*} Parsed state payload or defaultValue
+   */
+  function readChunkedState(key, options) {
+    options = options || {};
+    const fallback = Object.prototype.hasOwnProperty.call(options, "defaultValue")
+      ? options.defaultValue
+      : null;
+    const cleanKey = normalizeStateKey_(key);
+    if (!cleanKey) return fallback;
+
+    const props = resolvePropertiesStore_(options);
+    if (!props) return fallback;
+
+    const rawManifest = props.getProperty(cleanKey);
+    if (rawManifest === null || rawManifest === undefined || rawManifest === "") {
+      return fallback;
+    }
+
+    const manifest = parseChunkedManifest_(rawManifest);
+    if (!manifest) {
+      logWarn_("readChunkedState: corrupt or invalid manifest for key '" + cleanKey + "'");
+      return fallback;
+    }
+
+    const parts = [];
+    const allProps = (manifest.chunks > 1 && typeof props.getProperties === "function")
+      ? (props.getProperties() || {})
+      : null;
+    for (let i = 0; i < manifest.chunks; i++) {
+      const chunkKey = cleanKey + CHUNK_KEY_SUFFIX + i;
+      const chunk = allProps
+        ? (Object.prototype.hasOwnProperty.call(allProps, chunkKey) ? allProps[chunkKey] : null)
+        : props.getProperty(chunkKey);
+      if (typeof chunk !== "string") {
+        logWarn_("readChunkedState: missing chunk " + i + " of " + manifest.chunks + " for key '" + cleanKey + "'");
+        return fallback;
+      }
+      parts.push(chunk);
+    }
+
+    const serialized = parts.join("");
+    if (fnv1aHex_(serialized) !== manifest.checksum) {
+      logWarn_("readChunkedState: checksum mismatch for key '" + cleanKey + "'");
+      return fallback;
+    }
+    if (typeof manifest.bytes === "number" && utf8ByteLength_(serialized) !== manifest.bytes) {
+      logWarn_("readChunkedState: byte length mismatch for key '" + cleanKey + "'");
+      return fallback;
+    }
+
+    try {
+      return JSON.parse(serialized);
+    } catch (err) {
+      logWarn_("readChunkedState: failed to parse reassembled JSON for key '" + cleanKey + "': " + err.toString());
+      return fallback;
+    }
+  }
+
+  /**
+   * Deletes a chunked state manifest and all associated chunk keys (including orphaned chunks).
+   *
+   * @param {string} key - Logical state key
+   * @param {Object} [options] - { properties?: Properties }
+   * @returns {Object} { ok, key, deletedKeys }
+   */
+  function clearChunkedState(key, options) {
+    options = options || {};
+    const cleanKey = normalizeStateKey_(key);
+    if (!cleanKey) {
+      throw new Error("clearChunkedState: key must be a non-empty string");
+    }
+    const props = resolvePropertiesStore_(options);
+    if (!props) {
+      return { ok: false, key: cleanKey, deletedKeys: 0 };
+    }
+
+    const existing = inspectChunkedState_(props, cleanKey);
+    const rawManifest = existing.rawManifest;
+    const chunkIndices = existing.chunkIndices;
+
+    let deletedKeys = 0;
+    for (let i = 0; i < chunkIndices.length; i++) {
+      props.deleteProperty(cleanKey + CHUNK_KEY_SUFFIX + chunkIndices[i]);
+      deletedKeys++;
+    }
+
+    if (rawManifest !== null && rawManifest !== undefined) {
+      deletedKeys++;
+    }
+    props.deleteProperty(cleanKey);
+
+    return {
+      ok: true,
+      key: cleanKey,
+      deletedKeys: deletedKeys
+    };
+  }
 
   /**
    * Creates an execution runtime supervisor that tracks elapsed time and signals
@@ -408,7 +735,11 @@ var Harness = (function() {
 
   return {
     DEFAULT_MAX_RUNTIME_MS: DEFAULT_MAX_RUNTIME_MS,
+    DEFAULT_STATE_CHUNK_BYTES: DEFAULT_STATE_CHUNK_BYTES,
     createExecutionBudget: createExecutionBudget,
+    writeChunkedState: writeChunkedState,
+    readChunkedState: readChunkedState,
+    clearChunkedState: clearChunkedState,
     dispatchError: dispatchError,
     safeExecute: safeExecute,
     clearTriggers: clearTriggers,

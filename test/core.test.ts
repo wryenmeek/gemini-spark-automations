@@ -2359,4 +2359,237 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(appendedVals).toEqual([["c1", "c2", "c3", "c4"]]);
     });
   });
+
+  // -------------------------------------------------------------
+  // 10. Chunked PropertiesService State Persistence
+  // -------------------------------------------------------------
+  describe("10. Chunked PropertiesService State Persistence", () => {
+    test("round-trips payloads larger than 9KB across multiple UTF-8 byte-bounded chunks and clears cleanly", () => {
+      const { context, scriptPropsStore } = loadCoreContext();
+      const largePayload = {
+        cursor: "page_42",
+        processedIds: Array.from({ length: 300 }, (_, i) => `file_${String(i).padStart(4, "0")}_${"x".repeat(40)}`),
+        unicodeNote: "Résumé 🚀 日本語 — ".repeat(120),
+      };
+
+      const writeRes = context.SparkCore.writeChunkedState("KG_INGEST_STATE", largePayload);
+      expect(writeRes.ok).toBe(true);
+      expect(writeRes.key).toBe("KG_INGEST_STATE");
+      expect(writeRes.chunks).toBeGreaterThan(2);
+      expect(writeRes.bytes).toBeGreaterThan(9216);
+
+      // Every stored property value must stay safely under Google's 9KB (9,216 byte) per-property limit
+      for (const [k, v] of Object.entries(scriptPropsStore)) {
+        if (k === "KG_INGEST_STATE" || k.startsWith("KG_INGEST_STATE__chunk_")) {
+          expect(Buffer.byteLength(v, "utf8")).toBeLessThanOrEqual(8000);
+        }
+      }
+
+      const restored = context.SparkCore.readChunkedState("KG_INGEST_STATE");
+      expect(restored).toEqual(largePayload);
+
+      // Top-level GAS library exports work identically
+      expect(context.readChunkedState("KG_INGEST_STATE")).toEqual(largePayload);
+
+      const clearRes = context.SparkCore.clearChunkedState("KG_INGEST_STATE");
+      expect(clearRes.ok).toBe(true);
+      expect(clearRes.deletedKeys).toBe(writeRes.chunks + 1);
+      expect(Object.keys(scriptPropsStore).filter((k) => k.startsWith("KG_INGEST_STATE"))).toEqual([]);
+      expect(context.SparkCore.readChunkedState("KG_INGEST_STATE")).toBeNull();
+    });
+
+    test("overwriting with a shrinking payload deletes stale trailing chunks and reads back cleanly", () => {
+      const { context, scriptPropsStore } = loadCoreContext();
+      const bigState = { step: 1, items: Array.from({ length: 80 }, (_, i) => `item_${i}_${"a".repeat(30)}`) };
+
+      const firstWrite = context.SparkCore.writeChunkedState("GTD_STATE", bigState, { chunkSizeBytes: 512 });
+      expect(firstWrite.chunks).toBeGreaterThanOrEqual(5);
+      expect(firstWrite.clearedStaleChunks).toBe(0);
+
+      // Shrink down to a 1-chunk payload
+      const smallState = { step: 2, items: ["done"] };
+      const secondWrite = context.SparkCore.writeChunkedState("GTD_STATE", smallState, { chunkSizeBytes: 512 });
+      expect(secondWrite.chunks).toBe(1);
+      expect(secondWrite.clearedStaleChunks).toBe(firstWrite.chunks - 1);
+
+      const remainingKeys = Object.keys(scriptPropsStore)
+        .filter((k) => k.startsWith("GTD_STATE"))
+        .sort();
+      expect(remainingKeys).toEqual(["GTD_STATE", "GTD_STATE__chunk_0"]);
+      expect(context.SparkCore.readChunkedState("GTD_STATE")).toEqual(smallState);
+
+      // Even if manifest was corrupted while orphaned chunks existed, a new write cleans them up
+      scriptPropsStore["GTD_STATE"] = "{corrupt";
+      scriptPropsStore["GTD_STATE__chunk_4"] = "stale_orphan";
+      const recoveryWrite = context.SparkCore.writeChunkedState("GTD_STATE", { recovered: true }, { chunkSizeBytes: 512 });
+      expect(recoveryWrite.clearedStaleChunks).toBe(1);
+      expect(scriptPropsStore["GTD_STATE__chunk_4"]).toBeUndefined();
+      expect(context.SparkCore.readChunkedState("GTD_STATE")).toEqual({ recovered: true });
+    });
+
+    test("handles missing chunks, corrupt manifests, and tampered chunks without throwing", () => {
+      const { context, logs, scriptPropsStore } = loadCoreContext();
+      const payload = { cursor: "abc", rows: Array.from({ length: 40 }, (_, i) => `row_${i}_${"z".repeat(25)}`) };
+      const writeRes = context.SparkCore.writeChunkedState("RESUME_STATE", payload, { chunkSizeBytes: 256 });
+      expect(writeRes.chunks).toBeGreaterThanOrEqual(3);
+
+      // 1. Missing middle chunk
+      const savedChunk1 = scriptPropsStore["RESUME_STATE__chunk_1"]!;
+      delete scriptPropsStore["RESUME_STATE__chunk_1"];
+      expect(context.SparkCore.readChunkedState("RESUME_STATE")).toBeNull();
+      expect(context.SparkCore.readChunkedState("RESUME_STATE", { defaultValue: { fallback: true } })).toEqual({
+        fallback: true,
+      });
+      expect(logs.some((l) => l.includes("missing chunk 1"))).toBe(true);
+
+      // 2. Tampered chunk content (same length, still valid JSON if parsed, caught by checksum)
+      scriptPropsStore["RESUME_STATE__chunk_1"] = savedChunk1.replace("z", "y");
+      expect(context.SparkCore.readChunkedState("RESUME_STATE")).toBeNull();
+      expect(logs.some((l) => l.includes("checksum mismatch"))).toBe(true);
+
+      // 3. Corrupt manifest JSON
+      scriptPropsStore["RESUME_STATE__chunk_1"] = savedChunk1;
+      const savedManifest = scriptPropsStore["RESUME_STATE"]!;
+      scriptPropsStore["RESUME_STATE"] = "not-valid-json{{{";
+      expect(context.SparkCore.readChunkedState("RESUME_STATE")).toBeNull();
+      expect(logs.some((l) => l.includes("corrupt or invalid manifest"))).toBe(true);
+
+      // 4. Invalid manifest version / schema
+      scriptPropsStore["RESUME_STATE"] = JSON.stringify({ __spark_chunked_v: 99, chunks: 1, checksum: "deadbeef" });
+      expect(context.SparkCore.readChunkedState("RESUME_STATE")).toBeNull();
+
+      // 5. clearChunkedState removes orphaned chunks even when manifest is missing
+      delete scriptPropsStore["RESUME_STATE"];
+      const clearOrphans = context.SparkCore.clearChunkedState("RESUME_STATE");
+      expect(clearOrphans.ok).toBe(true);
+      expect(clearOrphans.deletedKeys).toBe(writeRes.chunks);
+      expect(Object.keys(scriptPropsStore).filter((k) => k.startsWith("RESUME_STATE"))).toEqual([]);
+
+      // Restore manifest only (all chunks gone) -> returns fallback cleanly
+      scriptPropsStore["RESUME_STATE"] = savedManifest;
+      expect(context.SparkCore.readChunkedState("RESUME_STATE", { defaultValue: [] })).toEqual([]);
+    });
+
+    test("preserves multi-byte UTF-8 and surrogate pairs across chunk boundaries and supports custom properties store", () => {
+      const { context, scriptPropsStore } = loadCoreContext();
+      const customStore: Record<string, string> = {};
+      const customProps = {
+        getProperty: (k: string) => customStore[k] ?? null,
+        setProperty: (k: string, v: string) => {
+          customStore[k] = v;
+        },
+        deleteProperty: (k: string) => {
+          delete customStore[k];
+        },
+        getProperties: () => ({ ...customStore }),
+      };
+
+      // Force tight 10-byte chunk boundaries across 4-byte emoji surrogate pairs
+      const emojiPayload = { icons: "🚀🎉🧪🔥✨".repeat(5), text: "café日本語" };
+      const res = context.SparkCore.writeChunkedState("EMOJI_STATE", emojiPayload, {
+        properties: customProps,
+        chunkSizeBytes: 10,
+      });
+
+      expect(res.chunks).toBeGreaterThan(5);
+      // Isolated from default ScriptProperties
+      expect(Object.keys(scriptPropsStore)).toEqual([]);
+      for (let i = 0; i < res.chunks; i++) {
+        const chunk = customStore[`EMOJI_STATE__chunk_${i}`]!;
+        expect(Buffer.byteLength(chunk, "utf8")).toBeLessThanOrEqual(10);
+      }
+
+      expect(context.SparkCore.readChunkedState("EMOJI_STATE", { properties: customProps })).toEqual(emojiPayload);
+      context.SparkCore.clearChunkedState("EMOJI_STATE", { properties: customProps });
+      expect(Object.keys(customStore)).toEqual([]);
+    });
+
+    test("validates inputs and handles unavailable PropertiesService safely", () => {
+      const { context } = loadCoreContext();
+      expect(() => context.SparkCore.writeChunkedState("", { a: 1 })).toThrow(/non-empty string/);
+      expect(() => context.SparkCore.writeChunkedState("K", undefined)).toThrow(/JSON-serializable/);
+      expect(() => context.SparkCore.writeChunkedState("K", { a: 1 }, { chunkSizeBytes: 2 })).toThrow(/integer >= 4/);
+      expect(() => context.SparkCore.clearChunkedState("   ")).toThrow(/non-empty string/);
+      expect(context.SparkCore.readChunkedState("")).toBeNull();
+
+      const { context: noPropsCtx } = loadCoreContext({ PropertiesService: undefined });
+      expect(() => noPropsCtx.SparkCore.writeChunkedState("K", { a: 1 })).toThrow(/PropertiesService is unavailable/);
+      expect(noPropsCtx.SparkCore.readChunkedState("K", { defaultValue: "none" })).toBe("none");
+      expect(noPropsCtx.SparkCore.clearChunkedState("K")).toEqual({ ok: false, key: "K", deletedKeys: 0 });
+    });
+
+    test("batches PropertiesService RPCs when setProperties/getProperties are available and falls back cleanly for minimal stores", () => {
+      const { context } = loadCoreContext();
+      const store: Record<string, string> = {};
+      const calls: string[] = [];
+      const batchedProps = {
+        getProperty: (k: string) => {
+          calls.push(`getProperty:${k}`);
+          return store[k] ?? null;
+        },
+        getProperties: () => {
+          calls.push("getProperties");
+          return { ...store };
+        },
+        setProperty: (k: string, v: string) => {
+          calls.push(`setProperty:${k}`);
+          store[k] = v;
+        },
+        setProperties: (props: Record<string, string>, deleteAllOthers?: boolean) => {
+          calls.push(`setProperties:${Object.keys(props).length}:deleteAll=${String(deleteAllOthers)}`);
+          Object.assign(store, props);
+        },
+        deleteProperty: (k: string) => {
+          calls.push(`deleteProperty:${k}`);
+          delete store[k];
+        },
+      };
+
+      const payload = { rows: Array.from({ length: 30 }, (_, i) => `item_${i}_${"x".repeat(20)}`) };
+      const writeRes = context.SparkCore.writeChunkedState("BATCH_STATE", payload, {
+        properties: batchedProps,
+        chunkSizeBytes: 256,
+      });
+      expect(writeRes.chunks).toBeGreaterThan(2);
+      // Single getProperties() inspect (no redundant getProperty), single setProperties(batch, false) before manifest setProperty
+      expect(calls).toEqual([
+        "getProperties",
+        `setProperties:${writeRes.chunks}:deleteAll=false`,
+        "setProperty:BATCH_STATE",
+      ]);
+
+      calls.length = 0;
+      expect(context.SparkCore.readChunkedState("BATCH_STATE", { properties: batchedProps })).toEqual(payload);
+      // Single manifest getProperty + single getProperties() for all chunks
+      expect(calls).toEqual(["getProperty:BATCH_STATE", "getProperties"]);
+
+      calls.length = 0;
+      const clearRes = context.SparkCore.clearChunkedState("BATCH_STATE", { properties: batchedProps });
+      expect(clearRes.deletedKeys).toBe(writeRes.chunks + 1);
+      // Single getProperties() inspect (no redundant getProperty) followed by deletes
+      expect(calls[0]).toBe("getProperties");
+      expect(calls.filter((c) => c.startsWith("getProperty:"))).toEqual([]);
+
+      // Minimal mock without getProperties/setProperties still works end-to-end
+      const minStore: Record<string, string> = {};
+      const minimalProps = {
+        getProperty: (k: string) => minStore[k] ?? null,
+        setProperty: (k: string, v: string) => {
+          minStore[k] = v;
+        },
+        deleteProperty: (k: string) => {
+          delete minStore[k];
+        },
+      };
+      const minWrite = context.SparkCore.writeChunkedState("MIN_STATE", payload, {
+        properties: minimalProps,
+        chunkSizeBytes: 256,
+      });
+      expect(minWrite.chunks).toBeGreaterThan(2);
+      expect(context.SparkCore.readChunkedState("MIN_STATE", { properties: minimalProps })).toEqual(payload);
+      const minClear = context.SparkCore.clearChunkedState("MIN_STATE", { properties: minimalProps });
+      expect(minClear.deletedKeys).toBe(minWrite.chunks + 1);
+      expect(Object.keys(minStore)).toEqual([]);
+    });
+  });
 });

@@ -120,6 +120,7 @@ All shared infrastructure resides in [`core/src/`](file:///Users/wryen/.gemini/a
 
 ### 3.6 Execution Supervisor & Trigger Lifecycle (`Harness.js`)
 - **Runtime Budget Supervisor:** Monitor execution time against Google's hard 6-minute cutoff (default budget: 240,000ms), allowing loops to exit cleanly, persist state checkpoints, and reschedule without script crashes.
+- **Chunked `PropertiesService` State Persistence:** Provide `writeChunkedState(key, value, options)`, `readChunkedState(key, options)`, and `clearChunkedState(key, options)` (exposed via `Harness` and `SparkCore`) to serialize and persist multi-step suspend/resume state beyond Google Apps Script's 9KB per-property limit using UTF-8 byte-bounded chunks (default 8,000 bytes), manifest checksum verification, automatic stale-chunk cleanup on shrinking overwrites, and safe fallback on corrupt or missing chunks.
 - **Idempotent Trigger Lifecycle Management:** Provide `clearTriggers(handlerNames)`, `installDailyTrigger(handlerName, hour, minute)`, `installIntervalTrigger(handlerName, intervalMinutes)`, and `installWeeklyTrigger(handlerName, dayOfWeek, hour)` to prevent stale or duplicate trigger accumulation across script redeployments.
 - **Consolidated Alerting & Notifications:** Standardize `createTaskAlert(title, notes, options)` for actionable Google Tasks creation with fallback email routing, and `sendEmailDigest(options)` for multi-recipient digest delivery.
 - **Safe Execution Wrapping:** Standardize `safeExecute` wrappers for resilient execution with default fallback return values.
