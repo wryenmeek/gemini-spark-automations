@@ -9,7 +9,7 @@ This project is indexed by Infigraph (`.infigraph/`). Use the `infigraph` CLI fo
 - `infigraph skeleton <file>` — Compact file signatures, complexity, and fan-in.
 
 ## Repo-Specific Caveats
-- **Cross-file `SparkCore` calls:** All 5 pipelines live in `projects/*/Code.js` and are indexed by `infigraph`, though cross-project `SparkCore.<fn>` calls are resolved dynamically by the GAS library runtime rather than static imports—pair `infigraph` with `infigraph search-code` across `projects/*/Code.js` before claiming zero callers of any `SparkCore` export.
+- **Cross-file `SparkCore` calls:** All 5 pipelines live in `projects/*/Code.js` and are indexed by `infigraph`, though cross-project `SparkCore.<fn>` calls are resolved dynamically by the GAS library runtime rather than static imports—pair `infigraph` with `infigraph search-code -f "projects/*/Code.js"` (so the default `--limit 50` cap does not silently truncate matches in `projects/*/Code.js`) before claiming zero callers of any `SparkCore` export.
 - **VM-loaded GAS tests:** `infigraph test-coverage` reports `0%` for `core/src/*.js` and `projects/*/Code.js` because tests execute them via `vm.runInContext`; run `bun test` for real coverage.
 - **Shared Cross-Tier Contracts (`contracts.json`):** Never hardcode `schema_v`, `max_description_chars`, `max_chunk_mb`, `gas_max_pdf_mb`, or `Extracted_Chapters` in new Python scripts; import `load_contracts` from `scripts/_contracts.py` (enforced by `tests/python/test_cross_tier_contracts.py`).
 <!-- infigraph-instructions -->
