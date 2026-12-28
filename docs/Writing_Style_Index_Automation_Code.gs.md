@@ -801,19 +801,18 @@ function classifyGeminiFailure(errStr) {
  */
 function loadClassificationFailures(scriptProps) {
   try {
+    if (typeof SparkCore !== 'undefined' && typeof SparkCore.readChunkedState === 'function') {
+      const reassembled = SparkCore.readChunkedState('CLASSIFICATION_FAILURES', {
+        properties: scriptProps,
+        defaultValue: null
+      });
+      if (reassembled && typeof reassembled === 'object' && !Array.isArray(reassembled)) {
+        return reassembled;
+      }
+    }
     const raw = scriptProps.getProperty('CLASSIFICATION_FAILURES');
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.__spark_chunked_v) {
-      if (typeof SparkCore !== 'undefined' && typeof SparkCore.readChunkedState === 'function') {
-        const reassembled = SparkCore.readChunkedState('CLASSIFICATION_FAILURES', {
-          properties: scriptProps,
-          defaultValue: {}
-        });
-        return (reassembled && typeof reassembled === 'object' && !Array.isArray(reassembled)) ? reassembled : {};
-      }
-      return {};
-    }
     return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
   } catch (_e) {
     return {};
