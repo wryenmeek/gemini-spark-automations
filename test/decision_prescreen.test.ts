@@ -9,7 +9,7 @@ import * as vm from "vm";
 const repoRoot = path.join(import.meta.dir, "..");
 const coreFiles = ["GeminiFleet.js", "DriveMetadata.js", "DriveUtils.js", "SheetKit.js", "Harness.js", "SparkCore.js"];
 const coreCode = coreFiles.map((f) => fs.readFileSync(path.join(repoRoot, "core", "src", f), "utf-8"));
-const wsiCode = fs.readFileSync(path.join(repoRoot, "projects", "writing-style-index", "Code.gs"), "utf-8");
+const wsiCode = fs.readFileSync(path.join(repoRoot, "projects", "writing-style-index", "Code.js"), "utf-8");
 
 type FetchCall = { url: string; options: any };
 type FetchHandler = (url: string, options: any) => { code: number; body: any };

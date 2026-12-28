@@ -20,7 +20,7 @@ for (const file of coreFiles) {
 }
 
 function loadGasContext(projectFolder: string, mocks: Record<string, any> = {}) {
-  const codePath = path.join(projectsDir, projectFolder, "Code.gs");
+  const codePath = path.join(projectsDir, projectFolder, "Code.js");
   const code = fs.readFileSync(codePath, "utf-8");
   const logs: string[] = [];
   const scriptCacheStore: Record<string, string> = {};
@@ -94,7 +94,7 @@ function loadGasContext(projectFolder: string, mocks: Record<string, any> = {}) 
   return { context, logs };
 }
 
-describe("1. Financial Receipts Ingestion (Code.gs)", () => {
+describe("1. Financial Receipts Ingestion (Code.js)", () => {
   test("extractReceiptMetadata parses SOP vendors and disqualifies surveys/pickup alerts", () => {
     const { context } = loadGasContext("receipts-ingestion");
 
@@ -713,7 +713,7 @@ describe("1. Financial Receipts Ingestion (Code.gs)", () => {
   });
 });
 
-describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
+describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
   test("getIndexedFileIds extracts 25+ char Drive File IDs from full URLs", () => {
     const mockSheets: Record<string, any[][]> = {
       "Master Index": [
@@ -1040,7 +1040,7 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
     const appended: any[][] = [];
     const scriptErrors: string[] = [];
     const defaultConfig = vm.runInContext("DEFAULT_CONFIG", context);
-    // Top-level Code.gs functions must be rebound inside the VM context to be stubbed.
+    // Top-level Code.js functions must be rebound inside the VM context to be stubbed.
     context.__stubs = {
       loadSystemConfig: () => ({
         ...defaultConfig,
@@ -1322,7 +1322,7 @@ describe("2. Writing Style & Tone Reference Index (Code.gs)", () => {
   });
 });
 
-describe("3. Drive Tagging Automation (Code.gs)", () => {
+describe("3. Drive Tagging Automation (Code.js)", () => {
   test("getQueuedFileIds prevents duplicate queueing and extractFileTextSnippet avoids raw PDF bytes", () => {
     const { context } = loadGasContext("drive-tagging");
 
@@ -1444,7 +1444,7 @@ describe("3. Drive Tagging Automation (Code.gs)", () => {
   });
 });
 
-describe("4. Semantic Knowledge Graph Ingestion (Code.gs)", () => {
+describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
   test("generateCypherSeed produces idempotent MERGE statements for vertices and relationships", () => {
     const { context } = loadGasContext("knowledge-graph-ingestion");
 

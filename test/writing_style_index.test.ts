@@ -6,7 +6,7 @@ import * as vm from "vm";
 /**
  * Writing Style Index regression suite.
  *
- * Loads SparkCore + projects/writing-style-index/Code.gs into one vm context (as the GAS runtime does
+ * Loads SparkCore + projects/writing-style-index/Code.js into one vm context (as the GAS runtime does
  * with the SparkCore library linked) and drives the pipeline against in-memory fakes of SpreadsheetApp,
  * DriveApp, and the Gemini endpoint. Nothing here touches a live Google service.
  */
@@ -16,7 +16,7 @@ const projectDir = path.join(repoRoot, "projects", "writing-style-index");
 const coreDir = path.join(repoRoot, "core", "src");
 const coreFiles = ["GeminiFleet.js", "DriveMetadata.js", "DriveUtils.js", "SheetKit.js", "Harness.js", "SparkCore.js"];
 const coreSources = coreFiles.map((f) => fs.readFileSync(path.join(coreDir, f), "utf-8"));
-const codeSource = fs.readFileSync(path.join(projectDir, "Code.gs"), "utf-8");
+const codeSource = fs.readFileSync(path.join(projectDir, "Code.js"), "utf-8");
 
 const OWNER = "wryenmeek@gmail.com";
 
@@ -384,7 +384,7 @@ function loadWritingStyle(opts: LoadOptions = {}) {
   return { context, logs, props, triggers, searchQueries };
 }
 
-/** Reads the column contract that Code.gs declares (vm `const` bindings are not context properties). */
+/** Reads the column contract that Code.js declares (vm `const` bindings are not context properties). */
 function readContract(context: Record<string, any>): Record<string, string[]> {
   return JSON.parse(vm.runInContext("JSON.stringify(SHEET_COLUMNS)", context));
 }
@@ -605,7 +605,7 @@ describe("Writing Style Index — scanAndIndexWritingSamples routing regression"
 });
 
 describe("Writing Style Index — manifest & read-only service probes", () => {
-  test("appsscript.json declares every Advanced Service and scope that Code.gs uses", () => {
+  test("appsscript.json declares every Advanced Service and scope that Code.js uses", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(projectDir, "appsscript.json"), "utf-8"));
     const services: Array<{ userSymbol: string; serviceId: string; version: string }> =
       manifest.dependencies?.enabledAdvancedServices || [];

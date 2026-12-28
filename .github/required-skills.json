@@ -51,7 +51,7 @@
       "enforcement": "advisory"
     },
     {
-      "pattern": "projects/*/*.gs",
+      "pattern": "projects/*/*.js",
       "required_skills": [
         "code-review",
         "setup-matt-pocock-skills",

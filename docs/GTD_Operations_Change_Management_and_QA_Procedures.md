@@ -1,6 +1,6 @@
 # GTD Operations, Change Management, and QA Procedures
 
-This document covers operational controls, change management, and QA verification for [`projects/gtd-state-machine/Code.gs`](../projects/gtd-state-machine/Code.gs).
+This document covers operational controls, change management, and QA verification for [`projects/gtd-state-machine/Code.js`](../projects/gtd-state-machine/Code.js).
 
 ## 1. Operational Architecture
 - **Tier 1 (Deterministic):** `loadSenderRules()` and `matchSenderRule()` evaluate `Sender_Rules` and enforce mutually exclusive `GTD/*` labels (`applyExclusiveGtdLabel()`).
@@ -12,7 +12,7 @@ This document covers operational controls, change management, and QA verificatio
 - **Weekly Log Rotation:** `ensureWeeklyLogSheet()` creates `GTD_Log_YYYY-Www` (`Execution_Log`, `State_Transitions`), moves it into `GTD_CONFIG.LOGS_FOLDER_ID`, and registers it in `Weekly_Log_Registry`.
 
 ## 2. Change Management
-1. Edit code in `projects/gtd-state-machine/Code.gs` on a feature branch.
+1. Edit code in `projects/gtd-state-machine/Code.js` on a feature branch.
 2. Run `bun test` and `python3 -m pytest -v tests/python`.
 3. Confirm `test/architecture.test.ts` passes (no direct `:generateContent` calls, manifest parity, no new empty `catch` blocks, no new raw `appendRow()` calls).
 4. Remember that `appsscript.json` scope or Advanced Service changes pause time-driven triggers until re-authorized in the Apps Script editor.

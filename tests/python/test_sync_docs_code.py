@@ -27,7 +27,7 @@ def _setup_fixture(tmp_path: Path, in_sync: bool = True) -> Path:
     ]:
         proj_dir = tmp_path / "projects" / proj
         proj_dir.mkdir(parents=True)
-        (proj_dir / "Code.gs").write_text(code + "\n", encoding="utf-8")
+        (proj_dir / "Code.js").write_text(code + "\n", encoding="utf-8")
 
     (tmp_path / "docs" / "Receipts_Ingestion_Automation_Code.gs.md").write_text(
         f"# Header\n\n```javascript\n{code}\n```\n\n---\nFooter\n",
@@ -62,7 +62,7 @@ def test_sync_gtd_state_machine_updates_mirror_without_bom(tmp_path: Path) -> No
         sync_docs_code.sync_targets(
             root=root,
             check=False,
-            files=["projects/gtd-state-machine/Code.gs"],
+            files=["projects/gtd-state-machine/Code.js"],
         )
         == 0
     )
@@ -84,7 +84,7 @@ def test_sync_gtd_state_machine_updates_mirror_without_bom(tmp_path: Path) -> No
         sync_docs_code.sync_targets(
             root=root,
             check=False,
-            files=["projects/gtd-state-machine/Code.gs"],
+            files=["projects/gtd-state-machine/Code.js"],
         )
         == 0
     )
@@ -104,7 +104,7 @@ def test_sync_check_fails_when_drifted_and_respects_files_filter(tmp_path: Path)
         sync_docs_code.sync_targets(
             root=root,
             check=True,
-            files=["projects/receipts-ingestion/Code.gs"],
+            files=["projects/receipts-ingestion/Code.js"],
         )
         == 0
     )
@@ -112,7 +112,7 @@ def test_sync_check_fails_when_drifted_and_respects_files_filter(tmp_path: Path)
         sync_docs_code.sync_targets(
             root=root,
             check=True,
-            files=["projects/gtd-state-machine/Code.gs"],
+            files=["projects/gtd-state-machine/Code.js"],
         )
         == 1
     )

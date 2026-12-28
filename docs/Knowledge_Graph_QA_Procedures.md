@@ -13,7 +13,7 @@ This document specifies the Quality Assurance (QA), validation checks, and opera
 
 ---
 
-## 2. Apps Script Ingestion QA (`Code.gs`)
+## 2. Apps Script Ingestion QA (`Code.js`)
 
 ### Validation Checklist
 - [ ] **Secret Isolation**: Confirm that `GEMINI_API_KEY` is retrieved from `PropertiesService.getScriptProperties()` and never committed to source files.
