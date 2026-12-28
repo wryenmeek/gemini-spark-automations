@@ -2144,9 +2144,6 @@ describe("Writing Style Index — Phase 3 Drive Comments/Replies & cross-modalit
       sleep: (ms: number) => sleeps.push(ms),
       formatDate: () => "2026-12-28",
     };
-    context.classifySampleWithGemini = () => {
-      throw new Error("HTTP 429 RESOURCE_EXHAUSTED quota exceeded");
-    };
     const config = context.loadSystemConfig(ss);
     config.RATE_LIMIT_DELAY_MS = 4321;
     const existingIds = context.getIndexedFileIds(ss, config);
