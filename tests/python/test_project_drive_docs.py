@@ -237,3 +237,26 @@ def test_dry_run_performs_no_mutations_and_partial_failure_returns_nonzero(
 def test_main_fails_nonzero_when_credentials_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DRIVE_SYNC_CREDENTIALS_JSON", raising=False)
     assert project_drive_docs.main(["--dry-run"]) == 1
+
+
+def test_main_resolves_root_from_manifest_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_path = tmp_path / "pipeline_manifest.json"
+    manifest_path.write_text('{"drive_docs": [], "pipelines": []}', encoding="utf-8")
+    creds_path = tmp_path / "creds.json"
+    creds_path.write_text(
+        '{"client_id":"c","client_secret":"s","refresh_token":"r"}', encoding="utf-8"
+    )
+    captured: dict[str, Path] = {}
+
+    def fake_run_projection(**kwargs):
+        captured["root"] = kwargs["root"]
+        return project_drive_docs.ProjectionReport(dry_run=True)
+
+    monkeypatch.setattr(project_drive_docs, "run_projection", fake_run_projection)
+    rc = project_drive_docs.main(
+        ["--dry-run", "--manifest", str(manifest_path), "--credentials-file", str(creds_path)]
+    )
+    assert rc == 0
+    assert captured["root"] == tmp_path.resolve()

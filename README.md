@@ -48,6 +48,8 @@ This repository contains the production source code, unit tests, clasp bindings,
 
 ## Production Pipeline Matrix
 
+> Canonical pipeline metadata, Drive projection targets, and `Pipeline_Registry` mappings live in [`pipeline_manifest.json`](pipeline_manifest.json) and are projected one-way into Google Drive / Control Plane by [`scripts/project_drive_docs.py`](scripts/project_drive_docs.py) via [`.github/workflows/project-drive.yml`](.github/workflows/project-drive.yml).
+
 | Pipeline / System | Script ID & Clasp Target | Bound Target / Resource | Execution Triggers |
 | :--- | :--- | :--- | :--- |
 | **SparkCore Library** (`core/`) | [`1ivaQzWjBEYWT0bfohNiZR9acwhrIGJSF9TXSsDmM_wvxeqN2f3RgmWVh`](https://script.google.com/d/1ivaQzWjBEYWT0bfohNiZR9acwhrIGJSF9TXSsDmM_wvxeqN2f3RgmWVh/edit) (v1.0.0) | Global Apps Script Standalone Library | Exported library namespace `SparkCore` |
