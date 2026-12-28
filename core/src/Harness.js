@@ -809,12 +809,17 @@ var Harness = (function() {
       const trimmed = options.spreadsheetId.trim();
       if (trimmed) return trimmed;
     }
-    const props = resolvePropertiesStore_(options);
-    if (!props || typeof props.getProperty !== "function") {
+    try {
+      const props = resolvePropertiesStore_(options);
+      if (!props || typeof props.getProperty !== "function") {
+        return "";
+      }
+      const raw = props.getProperty(CONTROL_PLANE_SHEET_ID_KEY);
+      return typeof raw === "string" ? raw.trim() : "";
+    } catch (err) {
+      logWarn_("resolveControlPlaneSpreadsheetId_: PropertiesService read failed: " + String(err && err.message ? err.message : err));
       return "";
     }
-    const raw = props.getProperty(CONTROL_PLANE_SHEET_ID_KEY);
-    return typeof raw === "string" ? raw.trim() : "";
   }
 
   function resolveControlPlaneSpreadsheet_(options, callerName) {
@@ -931,7 +936,13 @@ var Harness = (function() {
         return true;
       }
       if (typeof sheet.appendRow === "function") {
-        sheet.appendRow(row);
+        const sanitizedRow = row.map(function (cell) {
+          if (typeof cell === "string" && /^[=+\-@\t\r]/.test(cell)) {
+            return "'" + cell;
+          }
+          return cell;
+        });
+        sheet.appendRow(sanitizedRow);
         return true;
       }
       logWarn_("logRunTelemetry: neither options.sheetKit.batchAppendRows nor sheet.appendRow is available; skipping write.");
