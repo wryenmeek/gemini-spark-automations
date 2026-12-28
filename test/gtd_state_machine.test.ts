@@ -845,20 +845,24 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     const AUTOMATION_CONTROL_PLANE_ID = "13XUywbF6EFQRCsFqTXvP9UzuSM-6601XDoM8FbG43G8";
     const GTD_CONTROL_PLANE_ID = "1g8rKl7G2ruW5NEHtD7gGEOy64dhs1nmcCyvO7q7v-Yk";
 
-    function makeTelemetrySheet() {
-      const rows: any[][] = [["Run Timestamp", "Pipeline Name", "Execution Engine", "Run Status", "Items Processed", "Items Queued / Flagged", "Tokens / Model Used", "Errors", "Output Link", "Run Summary"]];
+    function makeTelemetrySheet(headerRow?: any[]) {
+      const defaultHeader = ["Run Timestamp", "Pipeline Name", "Execution Engine", "Run Status", "Items Processed", "Items Queued / Flagged", "Tokens / Model Used", "Errors", "Output Link", "Run Summary"];
+      const header = headerRow || defaultHeader;
+      const rows: any[][] = [header];
       let maxRows = 1;
       const sheet = {
         getLastRow: () => rows.length,
+        getLastColumn: () => header.length,
         getMaxRows: () => maxRows,
         insertRowsAfter: (_after: number, n: number) => {
           maxRows += n;
         },
-        getMaxColumns: () => 10,
+        getMaxColumns: () => Math.max(10, header.length),
         insertColumnsAfter: () => {},
-        getRange: (row: number, _col: number, numRows: number, _numCols: number) => {
+        getRange: (row: number, col: number, numRows: number, numCols: number) => {
           if (row + numRows - 1 > maxRows) throw new Error("Run_Telemetry range out of bounds");
           return {
+            getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice(col - 1, col - 1 + numCols)),
             setValues: (vals: any[][]) => {
               vals.forEach((v, i) => (rows[row - 1 + i] = v));
             },
@@ -955,7 +959,36 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       expect(res.inserted).toBe(3);
       expect(audit.rows.length).toBe(3);
       expect(telemetry.rows.length).toBe(1);
-      expect(logs.some((l) => l.startsWith("[WARN] Run_Telemetry write skipped") && l.includes("timed out"))).toBe(true);
+      expect(logs.some((l) => l.includes("[WARN]") && l.includes("logRunTelemetry") && l.includes("timed out"))).toBe(true);
+    });
+
+    test("aligns Run_Telemetry row under Run Timestamp header when Column A is a leading spacer", () => {
+      const audit = makeAuditSheet([]);
+      const telemetry = makeTelemetrySheet([
+        "",
+        "Run Timestamp",
+        "Pipeline Name",
+        "Execution Engine",
+        "Run Status",
+        "Items Processed",
+        "Items Queued / Flagged",
+        "Tokens / Model Used",
+        "Errors",
+        "Output Link",
+        "Run Summary",
+      ]);
+      const router = openByIdRouter(makeSubscriptionSS(audit.sheet), telemetry.sheet);
+      const { gmail } = makeGmailMock((offset) => (offset === 0 ? subscriptionThreads() : []));
+      const { context } = loadGtdContext({ SpreadsheetApp: { openById: router.openById }, GmailApp: gmail });
+
+      const res = context.runWeeklySubscriptionAudit();
+      expect(res.status).toBe("SUCCESS");
+      expect(telemetry.rows.length).toBe(2);
+      const row = telemetry.rows[1]!;
+      expect(row.length).toBe(11);
+      expect(row[0]).toBe("");
+      expect(Number.isNaN(Date.parse(row[1]))).toBe(false);
+      expect(row.slice(2, 5)).toEqual(["GTD-State-Machine-Automation", "Apps Script", "SUCCESS"]);
     });
 
     test("records PARTIAL when the execution budget expires mid-run", () => {
