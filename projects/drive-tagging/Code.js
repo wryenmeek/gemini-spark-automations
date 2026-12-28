@@ -94,6 +94,12 @@ function ensureMasterSheetSchema(ss) {
  * 1. MAIN TRIGGER FUNCTION: Scans Drive Root for loose files without JSONL descriptions
  */
 function scanAndTagDriveFiles() {
+  return SparkCore.Harness.withScriptLock(scanAndTagDriveFiles_, {
+    contextName: 'Drive Tagging scanAndTagDriveFiles'
+  });
+}
+
+function scanAndTagDriveFiles_() {
   const ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
   ensureMasterSheetSchema(ss);
 
@@ -181,6 +187,12 @@ function scanAndTagDriveFiles() {
  * 2. SYNC APPROVED TAGS: Writes JSONL description for approved items in Review_Queue and updates Taxonomy
  */
 function syncApprovedTagsFromSheet() {
+  return SparkCore.Harness.withScriptLock(syncApprovedTagsFromSheet_, {
+    contextName: 'Drive Tagging syncApprovedTagsFromSheet'
+  });
+}
+
+function syncApprovedTagsFromSheet_() {
   const ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
   const queueSheet = ss.getSheetByName('Review_Queue');
   const taxonomySheet = ss.getSheetByName('Tag_Taxonomy_Master');

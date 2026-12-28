@@ -10,6 +10,7 @@
 
 var Harness = (function() {
   const DEFAULT_MAX_RUNTIME_MS = 240000; // 4 minutes
+  const DEFAULT_LOCK_TIMEOUT_MS = 1000;
   const DEFAULT_STATE_CHUNK_BYTES = 8000; // Safely under GAS PropertiesService 9KB per-property limit
   const CHUNKED_STATE_VERSION = 1;
   const CHUNK_KEY_SUFFIX = "__chunk_";
@@ -451,6 +452,40 @@ var Harness = (function() {
   }
 
   /**
+   * Acquires the Apps Script lock before running `fn`, cleanly skipping and logging
+   * on contention without throwing. Always releases the lock in `finally`.
+   *
+   * @param {Function} fn - Work to execute while holding the script lock
+   * @param {Object} [options] - { timeoutMs?: number, contextName?: string, fallbackValue?: *, lock?: Object|null }
+   * @returns {*} Return value of `fn`, or `options.fallbackValue` when skipped due to contention
+   */
+  function withScriptLock(fn, options) {
+    options = options || {};
+    const timeoutMs = typeof options.timeoutMs === "number" ? options.timeoutMs : DEFAULT_LOCK_TIMEOUT_MS;
+    const contextName = options.contextName || "Script";
+    const lock = options.lock !== undefined
+      ? options.lock
+      : ((typeof LockService !== "undefined" && typeof LockService.getScriptLock === "function")
+        ? LockService.getScriptLock()
+        : null);
+
+    if (lock && typeof lock.tryLock === "function" && !lock.tryLock(timeoutMs)) {
+      if (typeof Logger !== "undefined" && typeof Logger.log === "function") {
+        Logger.log("[LOCKED] " + contextName + " is already running; skipping this invocation.");
+      }
+      return options.fallbackValue;
+    }
+
+    try {
+      return fn();
+    } finally {
+      if (lock && typeof lock.releaseLock === "function") {
+        lock.releaseLock();
+      }
+    }
+  }
+
+  /**
    * Safely wraps a function execution with the error dispatcher.
    */
   function safeExecute(contextName, fn, fallbackValue, options) {
@@ -766,6 +801,7 @@ var Harness = (function() {
 
   return {
     DEFAULT_MAX_RUNTIME_MS: DEFAULT_MAX_RUNTIME_MS,
+    DEFAULT_LOCK_TIMEOUT_MS: DEFAULT_LOCK_TIMEOUT_MS,
     DEFAULT_STATE_CHUNK_BYTES: DEFAULT_STATE_CHUNK_BYTES,
     createExecutionBudget: createExecutionBudget,
     writeChunkedState: writeChunkedState,
@@ -773,6 +809,7 @@ var Harness = (function() {
     clearChunkedState: clearChunkedState,
     dispatchError: dispatchError,
     safeExecute: safeExecute,
+    withScriptLock: withScriptLock,
     clearTriggers: clearTriggers,
     installDailyTrigger: installDailyTrigger,
     installIntervalTrigger: installIntervalTrigger,

@@ -24,6 +24,12 @@ const CONFIG = {
  * Main Entry Point: Runs daily via Time-Driven Trigger (8:30 AM)
  */
 function runDailyReceiptIngestion() {
+  return SparkCore.Harness.withScriptLock(runDailyReceiptIngestion_, {
+    contextName: 'Receipts Ingestion runDailyReceiptIngestion'
+  });
+}
+
+function runDailyReceiptIngestion_() {
   ensureLabelsExist();
 
   const sourceLabel = GmailApp.getUserLabelByName(CONFIG.LABELS.SOURCE);
