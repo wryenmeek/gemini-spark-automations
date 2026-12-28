@@ -349,6 +349,7 @@ function getCachedGtdLabel_(name, labelCache) {
   }
   var label = GmailApp.getUserLabelByName(name);
   if (hasCache) {
+    // Negative caching (storing null when missing) is intentional to avoid repeated lookups.
     labelCache[name] = label;
   }
   return label;

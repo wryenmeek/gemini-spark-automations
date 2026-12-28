@@ -1669,8 +1669,9 @@ describe("GTD runDailyGtdTriage", () => {
       lookupCounts.set(name, (lookupCounts.get(name) ?? 0) + 1);
     }
     expect(lookupCounts.size).toBeLessThanOrEqual(labelNames.length);
+    // Bounded O(1) per-label lookups (at most 2: once in syncReferenceRequestLabels, once in buildGtdLabelCache_).
     for (const count of lookupCounts.values()) {
-      expect(count).toBeLessThan(threads.length);
+      expect(count).toBeLessThanOrEqual(2);
     }
     for (const t of threads) {
       expect(t._labels.has("GTD/Next-Action")).toBe(true);
