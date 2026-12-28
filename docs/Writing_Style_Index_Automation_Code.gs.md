@@ -283,24 +283,20 @@ function loadSystemConfig(ss) {
 }
 
 function ensureModalityHeaders(ss, config) {
-  const masterSheet = ss.getSheetByName(config.SHEETS.MASTER_INDEX);
-  if (masterSheet && masterSheet.getLastRow() >= 2) {
-    const masterHeaderCell = masterSheet.getRange(2, SHEET_COLUMNS.MASTER_INDEX.length, 1, 1);
-    const current = masterHeaderCell.getValues();
+  const targets = [
+    { sheetName: config.SHEETS.MASTER_INDEX, row: 2, col: SHEET_COLUMNS.MASTER_INDEX.length },
+    { sheetName: config.SHEETS.REVIEW_QUEUE, row: 1, col: SHEET_COLUMNS.REVIEW_QUEUE.length }
+  ];
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i];
+    const sheet = ss.getSheetByName(t.sheetName);
+    if (!sheet || sheet.getLastRow() < t.row) continue;
+    const cell = sheet.getRange(t.row, t.col, 1, 1);
+    const current = cell.getValues();
     const val = current && current[0] ? current[0][0] : '';
     if (String(val || '').trim() !== 'Modality') {
-      masterHeaderCell.setValues([['Modality']]);
-      if (typeof masterHeaderCell.setFontWeight === 'function') masterHeaderCell.setFontWeight('bold');
-    }
-  }
-  const queueSheet = ss.getSheetByName(config.SHEETS.REVIEW_QUEUE);
-  if (queueSheet && queueSheet.getLastRow() >= 1) {
-    const queueHeaderCell = queueSheet.getRange(1, SHEET_COLUMNS.REVIEW_QUEUE.length, 1, 1);
-    const current = queueHeaderCell.getValues();
-    const val = current && current[0] ? current[0][0] : '';
-    if (String(val || '').trim() !== 'Modality') {
-      queueHeaderCell.setValues([['Modality']]);
-      if (typeof queueHeaderCell.setFontWeight === 'function') queueHeaderCell.setFontWeight('bold');
+      cell.setValues([['Modality']]);
+      if (typeof cell.setFontWeight === 'function') cell.setFontWeight('bold');
     }
   }
 }
@@ -1606,42 +1602,45 @@ function evaluateAndRouteTextEntry(ss, config, entry, out) {
   out.evaluated++;
   let classification;
   try {
-    classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
-  } catch (err) {
-    const kind = typeof classifyGeminiFailure === 'function' ? classifyGeminiFailure(err && err.message ? err.message : String(err)) : 'unknown';
-    Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + String(err && err.message ? err.message : err));
-    return;
-  }
-  if (classification.isAiGenerated) {
-    out.rejectedRows.push([
-      entry.title, entry.todayStr, 'Gemini / GenAI Agent', 'AI-Generated / GenAI Artifact',
-      classification.audience, classification.topic, classification.style, classification.tone,
-      classification.rejectionReason || 'Identified as GenAI-generated or automated output; fails Rule 1.',
-      rejectedSource, 'Excluded [Modality:' + entry.modality + ']'
-    ]);
-    return;
-  }
+    try {
+      classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
+    } catch (err) {
+      const kind = typeof classifyGeminiFailure === 'function' ? classifyGeminiFailure(err && err.message ? err.message : String(err)) : 'unknown';
+      Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + String(err && err.message ? err.message : err));
+      return;
+    }
+    if (classification.isAiGenerated) {
+      out.rejectedRows.push([
+        entry.title, entry.todayStr, 'Gemini / GenAI Agent', 'AI-Generated / GenAI Artifact',
+        classification.audience, classification.topic, classification.style, classification.tone,
+        classification.rejectionReason || 'Identified as GenAI-generated or automated output; fails Rule 1.',
+        rejectedSource, 'Excluded [Modality:' + entry.modality + ']'
+      ]);
+      return;
+    }
 
-  const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
-  if (isHighConfidence) {
-    out.masterRows.push([
-      entry.title, entry.docYear, classification.audience, classification.topic,
-      classification.style, classification.tone, classification.exemplaryQuote,
-      sourceCol, classification.strategicNotes, entry.modality
-    ]);
-    syncTaxonomy(ss, config, classification, entry.title, entry.docYear);
-    logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.autoAction);
-  } else {
-    out.queueRows.push([
-      entry.title, entry.url, entry.dedupKey, entry.docYear,
-      classification.audience, classification.topic, classification.style,
-      classification.tone, classification.exemplaryQuote, classification.strategicNotes,
-      classification.confidenceScore, 'PENDING_REVIEW', entry.modality
-    ]);
-    logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.queueAction);
-  }
-  if (!entry.budget || !entry.budget.isTimeExpiring()) {
-    Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
+    const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
+    if (isHighConfidence) {
+      out.masterRows.push([
+        entry.title, entry.docYear, classification.audience, classification.topic,
+        classification.style, classification.tone, classification.exemplaryQuote,
+        sourceCol, classification.strategicNotes, entry.modality
+      ]);
+      syncTaxonomy(ss, config, classification, entry.title, entry.docYear);
+      logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.autoAction);
+    } else {
+      out.queueRows.push([
+        entry.title, entry.url, entry.dedupKey, entry.docYear,
+        classification.audience, classification.topic, classification.style,
+        classification.tone, classification.exemplaryQuote, classification.strategicNotes,
+        classification.confidenceScore, 'PENDING_REVIEW', entry.modality
+      ]);
+      logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.queueAction);
+    }
+  } finally {
+    if (!entry.budget || !entry.budget.isTimeExpiring()) {
+      Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
+    }
   }
 }
 
@@ -1797,10 +1796,9 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     for (let r = 0; r < replies.length; r++) {
       let reply = replies[r];
       if (!reply || reply.deleted) continue;
-      // Pre-filter non-user authors and empty resolve/reopen actions when present on list() output.
+      // Pre-filter non-user authors and empty content/resolve/reopen actions when present on list() output.
       if (reply.author !== undefined && !isCurrentUserAuthor(reply.author, config)) continue;
-      if (reply.action && !String(reply.content || '').trim()) continue;
-      if (reply.content !== undefined && !String(reply.content || '').trim()) continue;
+      if ((reply.action || reply.content !== undefined) && !String(reply.content || '').trim()) continue;
       const replyKey = 'comment:' + fileId + ':' + comment.id + ':' + reply.id;
       if (reply.id && !existingIds.has(replyKey) && Drive.Replies && typeof Drive.Replies.get === 'function') {
         try {
