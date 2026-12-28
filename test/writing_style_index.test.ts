@@ -1120,7 +1120,7 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
       props = { ...r.props };
       expect(props.LAST_RUN_TIMESTAMP).toBe(start);
       expect(dataRows(ss, "Rejected Files", 1).length).toBe(0);
-      expect(Object.values(JSON.parse(props.CLASSIFICATION_FAILURES!))).toEqual(new Array(10).fill(run));
+      expect(Object.values(r.context.loadClassificationFailures(r.context.PropertiesService.getScriptProperties()))).toEqual(new Array(10).fill(run));
     }
 
     // Run 3: the third failure rejects those ten files, which is progress, so a continuation is scheduled.
@@ -1138,7 +1138,7 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     const run4 = loadWritingStyle({ ss, files: delta, triggers, props: { ...props }, mocks: { UrlFetchApp: geminiFake(failing) } });
     run4.context.continueBackfillScan();
     expect(run4.props.LAST_RUN_TIMESTAMP).not.toBe(start);
-    expect(Object.keys(JSON.parse(run4.props.CLASSIFICATION_FAILURES!)).length).toBe(2);
+    expect(Object.keys(run4.context.loadClassificationFailures(run4.context.PropertiesService.getScriptProperties())).length).toBe(2);
   });
 
   /** Runs the same failing delta batch `runs` times and returns the final props and the logs of the last run. */
@@ -1149,6 +1149,7 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     let props: Record<string, string> = { LAST_RUN_TIMESTAMP: start };
     let logs: string[] = [];
     let calls: string[] = [];
+    let context: any;
     for (let run = 1; run <= runs; run++) {
       calls = [];
       const r = loadWritingStyle({
@@ -1158,8 +1159,9 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
       r.context.scanAndIndexWritingSamples();
       props = { ...r.props };
       logs = r.logs;
+      context = r.context;
     }
-    return { ss, triggers, props, logs, calls, start };
+    return { ss, triggers, props, logs, calls, start, context };
   }
 
   for (const [label, answer] of [
@@ -1245,7 +1247,9 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     const badRequest = { status: 400, body: JSON.stringify({ error: { code: 400, message: "Request contains an invalid argument.", status: "INVALID_ARGUMENT" } }) };
     for (const answer of [NO_CANDIDATE, badRequest]) {
       const one = runRepeatedly(answer, 1);
-      expect(JSON.parse(one.props.CLASSIFICATION_FAILURES!)).toEqual({ [`DELTA_${"1".padStart(28, "0")}`]: 1 });
+      expect(one.context.loadClassificationFailures(one.context.PropertiesService.getScriptProperties())).toEqual({
+        [`DELTA_${"1".padStart(28, "0")}`]: 1,
+      });
       const three = runRepeatedly(answer, 3);
       expect(dataRows(three.ss, "Rejected Files", 1).map((r) => r[3])).toEqual(["Classification Failed Repeatedly"]);
       expect(three.props.CLASSIFICATION_FAILURES).toBeUndefined();
