@@ -227,6 +227,29 @@ function loadSystemConfig(ss) {
   return config;
 }
 
+function ensureModalityHeaders(ss, config) {
+  const masterSheet = ss.getSheetByName(config.SHEETS.MASTER_INDEX);
+  if (masterSheet && masterSheet.getLastRow() >= 2) {
+    const masterHeaderCell = masterSheet.getRange(2, SHEET_COLUMNS.MASTER_INDEX.length, 1, 1);
+    const current = masterHeaderCell.getValues();
+    const val = current && current[0] ? current[0][0] : '';
+    if (String(val || '').trim() !== 'Modality') {
+      masterHeaderCell.setValues([['Modality']]);
+      if (typeof masterHeaderCell.setFontWeight === 'function') masterHeaderCell.setFontWeight('bold');
+    }
+  }
+  const queueSheet = ss.getSheetByName(config.SHEETS.REVIEW_QUEUE);
+  if (queueSheet && queueSheet.getLastRow() >= 1) {
+    const queueHeaderCell = queueSheet.getRange(1, SHEET_COLUMNS.REVIEW_QUEUE.length, 1, 1);
+    const current = queueHeaderCell.getValues();
+    const val = current && current[0] ? current[0][0] : '';
+    if (String(val || '').trim() !== 'Modality') {
+      queueHeaderCell.setValues([['Modality']]);
+      if (typeof queueHeaderCell.setFontWeight === 'function') queueHeaderCell.setFontWeight('bold');
+    }
+  }
+}
+
 /**
  * Ensures Review_Queue, Taxonomy_Proposals, and Evals_Log exist with standard headers
  */
@@ -239,6 +262,7 @@ function ensureAuxiliaryTabsExist(ss, config) {
     queueSheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
     queueSheet.setFrozenRows(1);
   }
+  ensureModalityHeaders(ss, config);
   try {
     const statusRule = SpreadsheetApp.newDataValidation()
       .requireValueInList(['PENDING_REVIEW', 'APPROVED', 'REJECTED', 'INDEXED', 'REJECTED_ARCHIVED'], true)
@@ -613,6 +637,20 @@ function runScanBatch() {
         if (!budget || !budget.isTimeExpiring()) {
           Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
         }
+        if (!haltReason && (!budget || !budget.isTimeExpiring()) && typeof scanDriveCommentsForFile === 'function') {
+          try {
+            const commentRes = scanDriveCommentsForFile(ss, file, config, existingFileIds, { todayStr, budget });
+            if (commentRes) {
+              scannedCount += commentRes.scanned || 0;
+              geminiEvaluatedCount += commentRes.evaluated || 0;
+              if (commentRes.masterRows && commentRes.masterRows.length) masterRows.push(...commentRes.masterRows);
+              if (commentRes.queueRows && commentRes.queueRows.length) queueRows.push(...commentRes.queueRows);
+              if (commentRes.rejectedRows && commentRes.rejectedRows.length) rejectedRows.push(...commentRes.rejectedRows);
+            }
+          } catch (commentErr) {
+            Logger.log('[WARN] scanDriveCommentsForFile failed for ' + fileId + ': ' + ((commentErr && commentErr.message) || commentErr));
+          }
+        }
       } catch (classifyErr) {
         const errStr = classifyErr.toString();
         const failureKind = classifyGeminiFailure(errStr);
@@ -669,6 +707,26 @@ function runScanBatch() {
     if (deltaExhausted && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       historicalFiles = openBackfillIterator(scriptProps, historicalQuery);
       processFileIterator(historicalFiles);
+    }
+
+    const emailBudgetRemaining = Math.max(0, config.BATCH_SIZE - geminiEvaluatedCount);
+    if (!haltReason && (!budget || !budget.isTimeExpiring()) && emailBudgetRemaining > 0 && typeof scanSentEmails === 'function') {
+      try {
+        const emailRes = scanSentEmails(ss, config, existingFileIds, {
+          maxMessages: emailBudgetRemaining,
+          todayStr,
+          budget
+        });
+        if (emailRes) {
+          scannedCount += emailRes.scanned || 0;
+          geminiEvaluatedCount += emailRes.evaluated || 0;
+          if (emailRes.masterRows && emailRes.masterRows.length) masterRows.push(...emailRes.masterRows);
+          if (emailRes.queueRows && emailRes.queueRows.length) queueRows.push(...emailRes.queueRows);
+          if (emailRes.rejectedRows && emailRes.rejectedRows.length) rejectedRows.push(...emailRes.rejectedRows);
+        }
+      } catch (emailErr) {
+        Logger.log('[WARN] scanSentEmails failed: ' + ((emailErr && emailErr.message) || emailErr));
+      }
     }
 
     if (rejectedRows.length > 0) {
@@ -1527,6 +1585,9 @@ function evaluateAndRouteTextEntry(ss, config, entry, out) {
     ]);
     logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.queueAction);
   }
+  if (!entry.budget || !entry.budget.isTimeExpiring()) {
+    Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
+  }
 }
 
 /**
@@ -1544,55 +1605,63 @@ function scanSentEmails(ss, config, existingIds, options) {
 
   const out = { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
 
-  const listRes = Gmail.Users.Messages.list('me', {
-    q: 'in:sent',
-    maxResults: maxMessages,
-    fields: 'messages(id, threadId)'
-  });
-  const messages = (listRes && listRes.messages) || [];
+  let pageToken = null;
+  do {
+    if (budget && budget.isTimeExpiring()) break;
+    const listParams = {
+      q: 'in:sent',
+      maxResults: maxMessages,
+      fields: 'messages(id, threadId), nextPageToken'
+    };
+    if (pageToken) listParams.pageToken = pageToken;
+    const listRes = Gmail.Users.Messages.list('me', listParams);
+    const messages = (listRes && listRes.messages) || [];
+    pageToken = (listRes && listRes.nextPageToken) || null;
 
-  for (let i = 0; i < messages.length; i++) {
-    const msgId = messages[i].id;
-    const dedupKey = 'gmail:' + msgId;
-    if (!msgId || existingIds.has(dedupKey)) continue;
-    existingIds.add(dedupKey);
-    out.scanned++;
+    for (let i = 0; i < messages.length && out.scanned < maxMessages; i++) {
+      if (budget && budget.isTimeExpiring()) break;
+      const msgId = messages[i].id;
+      const dedupKey = 'gmail:' + msgId;
+      if (!msgId || existingIds.has(dedupKey)) continue;
+      existingIds.add(dedupKey);
+      out.scanned++;
 
-    const fullMsg = Gmail.Users.Messages.get('me', msgId, { format: 'full' });
-    const subject = getGmailHeader(fullMsg, 'Subject') || '(No Subject)';
-    const rawDate = getGmailHeader(fullMsg, 'Date');
-    const msgDate = rawDate ? new Date(rawDate) : new Date();
-    const docYear = isNaN(msgDate.getTime())
-      ? String(new Date().getFullYear())
-      : Utilities.formatDate(msgDate, Session.getScriptTimeZone(), 'yyyy');
-    const msgUrl = 'https://mail.google.com/mail/u/0/#all/' + msgId;
+      const fullMsg = Gmail.Users.Messages.get('me', msgId, { format: 'full' });
+      const subject = getGmailHeader(fullMsg, 'Subject') || '(No Subject)';
+      const rawDate = getGmailHeader(fullMsg, 'Date');
+      const msgDate = rawDate ? new Date(rawDate) : new Date();
+      const docYear = isNaN(msgDate.getTime())
+        ? String(new Date().getFullYear())
+        : Utilities.formatDate(msgDate, Session.getScriptTimeZone(), 'yyyy');
+      const msgUrl = 'https://mail.google.com/mail/u/0/#all/' + msgId;
 
-    if (isExcludedTitlePrefix(subject, config.EXCLUDED_TITLE_PREFIXES)) {
-      out.rejectedRows.push([
-        subject, todayStr, 'Wryen Meek / Automated System', 'Zero-Token Gatekeeper Filter',
-        'Self & Operations', 'Self-Referential Style Artifact / Calendar Auto-Reply',
-        'Structured Reference / Template', 'Functional & Objective',
-        'Excluded by title prefix (calendar auto-reply or self-referential artifact).',
-        msgUrl, 'Excluded [Modality:Email]'
-      ]);
-      continue;
+      if (isExcludedTitlePrefix(subject, config.EXCLUDED_TITLE_PREFIXES)) {
+        out.rejectedRows.push([
+          subject, todayStr, 'Wryen Meek / Automated System', 'Zero-Token Gatekeeper Filter',
+          'Self & Operations', 'Self-Referential Style Artifact / Calendar Auto-Reply',
+          'Structured Reference / Template', 'Functional & Objective',
+          'Excluded by title prefix (calendar auto-reply or self-referential artifact).',
+          msgUrl, 'Excluded [Modality:Email]'
+        ]);
+        continue;
+      }
+
+      const strippedBody = stripEmailBody(extractPlainTextFromGmailMessage(fullMsg));
+      evaluateAndRouteTextEntry(ss, config, {
+        title: subject,
+        url: msgUrl,
+        dedupKey,
+        docYear,
+        modality: 'Email',
+        text: strippedBody,
+        todayStr,
+        budget,
+        shortReasonPrefix: 'Post-strip',
+        autoAction: 'AUTO_INDEXED_EMAIL',
+        queueAction: 'QUEUED_EMAIL'
+      }, out);
     }
-
-    const strippedBody = stripEmailBody(extractPlainTextFromGmailMessage(fullMsg));
-    evaluateAndRouteTextEntry(ss, config, {
-      title: subject,
-      url: msgUrl,
-      dedupKey,
-      docYear,
-      modality: 'Email',
-      text: strippedBody,
-      todayStr,
-      budget,
-      shortReasonPrefix: 'Post-strip',
-      autoAction: 'AUTO_INDEXED_EMAIL',
-      queueAction: 'QUEUED_EMAIL'
-    }, out);
-  }
+  } while (pageToken && out.scanned < maxMessages);
 
   return out;
 }
@@ -1654,7 +1723,9 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     let comment = comments[i];
     if (!comment || comment.deleted) continue;
     const commentKey = 'comment:' + fileId + ':' + comment.id;
-    if (comment.id && !existingIds.has(commentKey) && typeof Drive.Comments.get === 'function') {
+    const hasKnownNonUserCommentAuthor = comment.author !== undefined && !isCurrentUserAuthor(comment.author, config);
+    const hasKnownEmptyCommentContent = comment.content !== undefined && !String(comment.content || '').trim();
+    if (!hasKnownNonUserCommentAuthor && !hasKnownEmptyCommentContent && comment.id && !existingIds.has(commentKey) && typeof Drive.Comments.get === 'function') {
       try {
         const fetched = Drive.Comments.get(fileId, comment.id, {
           fields: 'id, content, deleted, author(me, emailAddress, displayName), createdTime, replies(id, action, content, deleted, author(me, emailAddress, displayName), createdTime)'
@@ -1671,6 +1742,10 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     for (let r = 0; r < replies.length; r++) {
       let reply = replies[r];
       if (!reply || reply.deleted) continue;
+      // Pre-filter non-user authors and empty resolve/reopen actions when present on list() output.
+      if (reply.author !== undefined && !isCurrentUserAuthor(reply.author, config)) continue;
+      if (reply.action && !String(reply.content || '').trim()) continue;
+      if (reply.content !== undefined && !String(reply.content || '').trim()) continue;
       const replyKey = 'comment:' + fileId + ':' + comment.id + ':' + reply.id;
       if (reply.id && !existingIds.has(replyKey) && Drive.Replies && typeof Drive.Replies.get === 'function') {
         try {
@@ -1683,7 +1758,6 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
         }
       }
       if (reply.deleted) continue;
-      // Empty resolve/reopen actions are skipped because replyContent is empty.
       const replyContent = String(reply.content || '').trim();
       if (!replyContent) continue;
       handleEntry(replyKey, 'Reply', replyContent, reply.author, reply.createdTime);
