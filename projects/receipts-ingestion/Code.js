@@ -43,6 +43,9 @@ function runDailyReceiptIngestion() {
 
   const existingKeys2025 = getExistingSheetKeys(CONFIG.SHEETS.INVENTORY_2025_ID);
   const existingKeys2026 = getExistingSheetKeys(CONFIG.SHEETS.INVENTORY_2026_ID);
+  const pendingRowsBySheet = {};
+  const handledThreads = [];
+  const reviewThreads = [];
 
   let processed2025 = 0;
   let processed2026 = 0;
@@ -110,10 +113,13 @@ function runDailyReceiptIngestion() {
       // 1. Archive Receipt Document/PDF in Google Drive
       const receiptFile = archiveReceiptInDrive(msg, parsedData, targetFolderId);
 
-      // 2. Append Row to Master Inventory Sheet
+      // 2. Queue Row for Batched Append to Master Inventory Sheet
       if (receiptFile) {
         if (!existingKeys.has(receiptFile.getName())) {
-          appendRowToSheet(targetSheetId, receiptFile.getName(), parsedData);
+          if (!pendingRowsBySheet[targetSheetId]) {
+            pendingRowsBySheet[targetSheetId] = [];
+          }
+          pendingRowsBySheet[targetSheetId].push(buildReceiptRow(targetSheetId, receiptFile.getName(), parsedData));
           existingKeys.add(receiptFile.getName());
           if (parsedData.orderId) existingKeys.add(parsedData.orderId);
         }
@@ -125,12 +131,26 @@ function runDailyReceiptIngestion() {
     });
 
     if (threadHandled) {
-      thread.addLabel(indexedLabel);
-      thread.removeLabel(reviewLabel);
+      handledThreads.push(thread);
     } else {
-      thread.addLabel(reviewLabel);
+      reviewThreads.push(thread);
     }
   }
+
+  Object.keys(pendingRowsBySheet).forEach(sheetId => {
+    const rows = pendingRowsBySheet[sheetId];
+    if (rows && rows.length > 0) {
+      appendRowsToSheet(sheetId, rows);
+    }
+  });
+
+  handledThreads.forEach(thread => {
+    thread.addLabel(indexedLabel);
+    thread.removeLabel(reviewLabel);
+  });
+  reviewThreads.forEach(thread => {
+    thread.addLabel(reviewLabel);
+  });
 
   Logger.log(
     `Ingestion Complete. 2025: ${processed2025}, 2026: ${processed2026}, Total Logged: $${totalAmountLogged.toFixed(2)}`
@@ -452,25 +472,13 @@ function archiveReceiptInDrive(msg, data, folderId) {
 }
 
 /**
- * Appends transaction row directly to the master inventory sheet (handling 2025 10-col vs 2026 8-col schemas).
- * Sanitizes untrusted text fields via SparkCore.SheetKit.sanitizeCellValue to defend against formula injection.
+ * Builds a receipt inventory row matching either the 2025 10-column or 2026 8-column schema.
  */
-function appendRowToSheet(sheetId, filename, data) {
-  const cleanSheetId = typeof SparkCore !== "undefined" && SparkCore.extractFileId
-    ? (SparkCore.extractFileId(sheetId) || sheetId)
-    : sheetId;
-  const ss = SpreadsheetApp.openById(cleanSheetId);
-  const sheet = ss.getSheetByName(CONFIG.SHEETS.TAB_NAME) || ss.getSheets()[0];
-
-  const sanitize = typeof SparkCore !== "undefined" && SparkCore.sanitizeCellValue
-    ? SparkCore.sanitizeCellValue
-    : function(v) { return v; };
-
-  let row;
+function buildReceiptRow(sheetId, filename, data) {
   if (data.year === 2025 || sheetId === CONFIG.SHEETS.INVENTORY_2025_ID) {
     // 2025 10-column reconciliation schema:
     // [Receipt Filename, Merchant / Issuer, Receipt Date, Receipt Amount, Payment Method, Matched Account, Reference / Order Details, Matched Tx Date, Matched Tx Amount, Status]
-    row = [
+    return [
       filename,
       data.merchant,
       data.date,
@@ -482,32 +490,57 @@ function appendRowToSheet(sheetId, filename, data) {
       data.amount,
       'Unreconciled (Auto-Ingested)'
     ];
-  } else {
-    // 2026 8-column expense schema:
-    // [Receipt Filename, Merchant / Issuer, Date, Amount Paid ($), Payment Method, Category, Reference / Order IDs, Description / Items]
-    row = [
-      filename,
-      data.merchant,
-      data.date,
-      data.amount,
-      data.paymentMethod,
-      data.category,
-      data.orderId,
-      data.description
-    ];
   }
+  // 2026 8-column expense schema:
+  // [Receipt Filename, Merchant / Issuer, Date, Amount Paid ($), Payment Method, Category, Reference / Order IDs, Description / Items]
+  return [
+    filename,
+    data.merchant,
+    data.date,
+    data.amount,
+    data.paymentMethod,
+    data.category,
+    data.orderId,
+    data.description
+  ];
+}
+
+/**
+ * Appends a batch of transaction rows to the master inventory sheet in a single openById/write.
+ * Sanitizes untrusted text fields via SparkCore.SheetKit.sanitizeCellValue to defend against formula injection.
+ */
+function appendRowsToSheet(sheetId, rows) {
+  if (!rows || rows.length === 0) return;
+  const cleanSheetId = typeof SparkCore !== "undefined" && SparkCore.extractFileId
+    ? (SparkCore.extractFileId(sheetId) || sheetId)
+    : sheetId;
+  const ss = SpreadsheetApp.openById(cleanSheetId);
+  const sheet = ss.getSheetByName(CONFIG.SHEETS.TAB_NAME) || ss.getSheets()[0];
+
+  const sanitize = typeof SparkCore !== "undefined" && SparkCore.sanitizeCellValue
+    ? SparkCore.sanitizeCellValue
+    : function(v) { return v; };
 
   if (typeof SparkCore !== "undefined" && SparkCore.SheetKit && SparkCore.SheetKit.batchAppendRows) {
-    SparkCore.SheetKit.batchAppendRows(sheet, [row]);
+    SparkCore.SheetKit.batchAppendRows(sheet, rows);
   } else if (typeof SparkCore !== "undefined" && SparkCore.batchAppendRows) {
-    SparkCore.batchAppendRows(sheet, [row]);
+    SparkCore.batchAppendRows(sheet, rows);
   } else {
-    const sanitizedRow = row.map(v => (typeof v === 'string' ? sanitize(v) : v));
+    const sanitizedRows = rows.map(row => row.map(v => (typeof v === 'string' ? sanitize(v) : v)));
     const targetRow = sheet.getLastRow() + 1;
-    sheet.getRange(targetRow, 1, 1, sanitizedRow.length).setValues([sanitizedRow]);
+    sheet.getRange(targetRow, 1, sanitizedRows.length, sanitizedRows[0].length).setValues(sanitizedRows);
   }
 
-  Logger.log(`Appended to Sheet ${cleanSheetId}: ${data.merchant} - $${data.amount.toFixed(2)}`);
+  Logger.log(`Appended ${rows.length} row(s) to Sheet ${cleanSheetId}`);
+}
+
+/**
+ * Appends transaction row directly to the master inventory sheet (handling 2025 10-col vs 2026 8-col schemas).
+ * Sanitizes untrusted text fields via SparkCore.SheetKit.sanitizeCellValue to defend against formula injection.
+ */
+function appendRowToSheet(sheetId, filename, data) {
+  appendRowsToSheet(sheetId, [buildReceiptRow(sheetId, filename, data)]);
+  Logger.log(`Appended to Sheet ${sheetId}: ${data.merchant} - $${data.amount.toFixed(2)}`);
 }
 
 /**
