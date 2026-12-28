@@ -694,6 +694,46 @@ describe("1. Financial Receipts Ingestion (Code.js)", () => {
     context.setupDailyTrigger();
     expect(installedArgs).toEqual(["runDailyReceiptIngestion", 8, 30]);
   });
+
+  test("appendRowsToSheet batches multiple buildReceiptRow entries into a single SheetKit.batchAppendRows call", () => {
+    const batchCalls: { sheetName: string; rows: any[][] }[] = [];
+    const targetSheet = { name: "Receipts", getLastRow: () => 1 };
+    const { context } = loadGasContext("receipts-ingestion", {
+      SpreadsheetApp: {
+        openById: () => ({
+          getSheetByName: () => targetSheet,
+          getSheets: () => [targetSheet],
+        }),
+      },
+    });
+    context.SparkCore.SheetKit.batchAppendRows = (sheet: any, rows: any[][]) => {
+      batchCalls.push({ sheetName: sheet.name, rows });
+    };
+
+    const row1 = context.buildReceiptRow("SHEET_2026_ID", "2026-01-10_Acme.pdf", {
+      merchant: "Acme",
+      date: "2026-01-10",
+      amount: 12.5,
+      currency: "USD",
+      category: "Office",
+      orderId: "ORD-1",
+      summary: "Paper",
+    });
+    const row2 = context.buildReceiptRow("SHEET_2026_ID", "2026-01-11_Globex.pdf", {
+      merchant: "Globex",
+      date: "2026-01-11",
+      amount: 40.0,
+      currency: "USD",
+      category: "Software",
+      orderId: "ORD-2",
+      summary: "License",
+    });
+
+    context.appendRowsToSheet("SHEET_2026_ID", [row1, row2]);
+    expect(batchCalls.length).toBe(1);
+    expect(batchCalls[0]!.sheetName).toBe("Receipts");
+    expect(batchCalls[0]!.rows.length).toBe(2);
+  });
 });
 
 describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
@@ -869,78 +909,6 @@ describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
     expect(proposalStatus).toBe("CONSOLIDATED");
     expect(proposalGetRangeListCalls).toBe(1);
     expect(proposalBatchedA1s).toEqual(["D2"]);
-  });
-
-  test("syncApprovedTagsFromSheet batches status updates and appends once per target sheet", () => {
-    const getRangeListCalls: { a1s: string[]; value: string }[] = [];
-    const batchAppendCalls: { sheet: string; rows: any[][] }[] = [];
-    const fileDescriptions: Record<string, string> = {};
-
-    const queueSheet = {
-      name: "Review_Queue",
-      getLastRow: () => 4,
-      getDataRange: () => ({
-        getValues: () => [
-          ["Name", "URL", "FileId", "AI DocType", "AI Existing", "AI New", "Conf", "Action", "Final DocType", "Final Tags", "Reasoning", "Status"],
-          ["Doc1", "u1", "f1", "Note", "alpha", "beta", 0.9, "Approved with Corrections", "Note", "alpha, beta, gamma", "r1", "PENDING_REVIEW"],
-          ["Doc2", "u2", "f2", "Guide", "delta", "", 0.9, "Approved", "Guide", "delta, epsilon", "r2", "PENDING_REVIEW"],
-          ["Doc3", "u3", "f3", "Draft", "", "", 0.5, "Rejected", "Draft", "", "r3", "PENDING_REVIEW"],
-        ],
-      }),
-      getRangeList: (a1s: string[]) => ({
-        setValue: (value: string) => {
-          getRangeListCalls.push({ a1s, value });
-        },
-      }),
-    };
-    const taxonomySheet = {
-      name: "Tag_Taxonomy_Master",
-      getLastRow: () => 2,
-      getDataRange: () => ({
-        getValues: () => [["Tag"], ["alpha"]],
-      }),
-    };
-    const evalsSheet = {
-      name: "Evals_and_Corrections_Log",
-      getLastRow: () => 1,
-    };
-
-    const { context } = loadGasContext("drive-tagging", {
-      SpreadsheetApp: {
-        openById: () => ({
-          getSheetByName: (name: string) => {
-            if (name === "Review_Queue") return queueSheet;
-            if (name === "Tag_Taxonomy_Master") return taxonomySheet;
-            if (name === "Evals_and_Corrections_Log") return evalsSheet;
-            return null;
-          },
-        }),
-      },
-      DriveApp: {
-        getFileById: (id: string) => ({
-          setDescription: (desc: string) => {
-            fileDescriptions[id] = desc;
-          },
-        }),
-      },
-    });
-    context.SparkCore.SheetKit.batchAppendRows = (sheet: any, rows: any[][]) => {
-      batchAppendCalls.push({ sheet: sheet.name, rows });
-    };
-
-    context.syncApprovedTagsFromSheet();
-
-    expect(Object.keys(fileDescriptions)).toEqual(["f1", "f2"]);
-    expect(getRangeListCalls).toEqual([
-      { a1s: ["L2", "L3"], value: "COMPLETED" },
-      { a1s: ["L4"], value: "REJECTED" },
-    ]);
-    const taxCalls = batchAppendCalls.filter((c) => c.sheet === "Tag_Taxonomy_Master");
-    expect(taxCalls.length).toBe(1);
-    expect(taxCalls[0]!.rows.length).toBe(4); // beta, gamma, delta, epsilon
-    const evalCalls = batchAppendCalls.filter((c) => c.sheet === "Evals_and_Corrections_Log");
-    expect(evalCalls.length).toBe(1);
-    expect(evalCalls[0]!.rows.length).toBe(2); // Doc1 (Correction) + Doc2 (Tag Refinement)
   });
 
   test("classifySampleWithGemini cascades through dynamic model ladder on HTTP 429 quota exhaustion", () => {
@@ -1388,6 +1356,78 @@ describe("3. Drive Tagging Automation (Code.js)", () => {
 
     expect(context.isDailyQuotaError(429, "Quota exceeded for quota metric 'GenerateContent requests per day'")).toBe(true);
     expect(context.isDailyQuotaError(429, "Rate limit reached per minute")).toBe(false);
+  });
+
+  test("syncApprovedTagsFromSheet batches status updates and appends once per target sheet", () => {
+    const getRangeListCalls: { a1s: string[]; value: string }[] = [];
+    const batchAppendCalls: { sheet: string; rows: any[][] }[] = [];
+    const fileDescriptions: Record<string, string> = {};
+
+    const queueSheet = {
+      name: "Review_Queue",
+      getLastRow: () => 4,
+      getDataRange: () => ({
+        getValues: () => [
+          ["Name", "URL", "FileId", "AI DocType", "AI Existing", "AI New", "Conf", "Action", "Final DocType", "Final Tags", "Reasoning", "Status"],
+          ["Doc1", "u1", "f1", "Note", "alpha", "beta", 0.9, "Approved with Corrections", "Note", "alpha, beta, gamma", "r1", "PENDING_REVIEW"],
+          ["Doc2", "u2", "f2", "Guide", "delta", "", 0.9, "Approved", "Guide", "delta, epsilon", "r2", "PENDING_REVIEW"],
+          ["Doc3", "u3", "f3", "Draft", "", "", 0.5, "Rejected", "Draft", "", "r3", "PENDING_REVIEW"],
+        ],
+      }),
+      getRangeList: (a1s: string[]) => ({
+        setValue: (value: string) => {
+          getRangeListCalls.push({ a1s, value });
+        },
+      }),
+    };
+    const taxonomySheet = {
+      name: "Tag_Taxonomy_Master",
+      getLastRow: () => 2,
+      getDataRange: () => ({
+        getValues: () => [["Tag"], ["alpha"]],
+      }),
+    };
+    const evalsSheet = {
+      name: "Evals_and_Corrections_Log",
+      getLastRow: () => 1,
+    };
+
+    const { context } = loadGasContext("drive-tagging", {
+      SpreadsheetApp: {
+        openById: () => ({
+          getSheetByName: (name: string) => {
+            if (name === "Review_Queue") return queueSheet;
+            if (name === "Tag_Taxonomy_Master") return taxonomySheet;
+            if (name === "Evals_and_Corrections_Log") return evalsSheet;
+            return null;
+          },
+        }),
+      },
+      DriveApp: {
+        getFileById: (id: string) => ({
+          setDescription: (desc: string) => {
+            fileDescriptions[id] = desc;
+          },
+        }),
+      },
+    });
+    context.SparkCore.SheetKit.batchAppendRows = (sheet: any, rows: any[][]) => {
+      batchAppendCalls.push({ sheet: sheet.name, rows });
+    };
+
+    context.syncApprovedTagsFromSheet();
+
+    expect(Object.keys(fileDescriptions)).toEqual(["f1", "f2"]);
+    expect(getRangeListCalls).toEqual([
+      { a1s: ["L2", "L3"], value: "COMPLETED" },
+      { a1s: ["L4"], value: "REJECTED" },
+    ]);
+    const taxCalls = batchAppendCalls.filter((c) => c.sheet === "Tag_Taxonomy_Master");
+    expect(taxCalls.length).toBe(1);
+    expect(taxCalls[0]!.rows.length).toBe(4); // beta, gamma, delta, epsilon
+    const evalCalls = batchAppendCalls.filter((c) => c.sheet === "Evals_and_Corrections_Log");
+    expect(evalCalls.length).toBe(1);
+    expect(evalCalls[0]!.rows.length).toBe(2); // Doc1 (Correction) + Doc2 (Tag Refinement)
   });
 });
 

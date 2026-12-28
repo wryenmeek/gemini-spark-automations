@@ -594,12 +594,14 @@ describe("Writing Style Index — scanAndIndexWritingSamples routing regression"
     const rowIdx = queue.rows.findIndex((r) => r[0] === "Borderline Essay");
     queue.rows[rowIdx]![statusIdx] = "APPROVED";
     const loaded = loadWritingStyle({ ss, files: [makeFile({ id: "QUEUED_LOW_CONF_000000000000000000", name: "Borderline Essay" })] });
+    const opsBefore = queue.ops.length;
     loaded.context.syncApprovedReviewsFromQueue();
     const master = dataRows(ss, "Master Index", 2);
     expect(master.length).toBe(2);
     expect(master[1]!.length).toBe(contract.MASTER_INDEX!.length);
     expect(master[1]![col(contract, "MASTER_INDEX", "Document Title") - 1]).toBe("Borderline Essay");
     expect(queue.rows[rowIdx]![statusIdx]).toBe("INDEXED");
+    expect(queue.ops.slice(opsBefore).filter((o) => o.kind === "setValue").length).toBe(1);
   });
 });
 
