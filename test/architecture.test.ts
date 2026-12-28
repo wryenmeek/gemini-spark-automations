@@ -785,4 +785,13 @@ describe("SparkCore Architecture Guardrails", () => {
       expect(body).toContain("normalizeCorpusEntryId(");
     }
   });
+
+  test("27. Writing Style Index Pacing Seam Guard: evaluateAndRouteTextEntry does not sleep directly", () => {
+    const code = fs.readFileSync(path.join(repoRoot, "projects", "writing-style-index", "Code.js"), "utf8");
+    const start = code.indexOf("function evaluateAndRouteTextEntry(");
+    expect(start).toBeGreaterThan(-1);
+    const nextFn = code.indexOf("\nfunction ", start + 1);
+    const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
+    expect(body).not.toContain("Utilities.sleep(");
+  });
 });

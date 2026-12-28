@@ -375,6 +375,20 @@ function runScanBatch() {
   const maxClassificationAttempts = config.MAX_CLASSIFICATION_ATTEMPTS || DEFAULT_CONFIG.MAX_CLASSIFICATION_ATTEMPTS;
   const classificationFailures = loadClassificationFailures(scriptProps);
 
+  const filesForComments = [];
+
+  function isZeroTokenExcludedForComments(file) {
+    const fileName = file.getName();
+    const parentId = getPrimaryParentId(file);
+    return (
+      isExcludedTitlePrefix(fileName, config.EXCLUDED_TITLE_PREFIXES) ||
+      isFolderExcluded(file, config.EXCLUDED_FOLDER_IDS) ||
+      isFolderExcludedByCutoff(parentId, file, config.EXCLUDED_FOLDER_IDS_AFTER) ||
+      isTitleExcluded(fileName, config.EXCLUDED_TITLE_KEYWORDS) ||
+      isAiTaggedInDescription(file)
+    );
+  }
+
   function processFileIterator(files) {
     while (files.hasNext() && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       if (budget && budget.isTimeExpiring()) {
@@ -384,7 +398,12 @@ function runScanBatch() {
       }
       const file = files.next();
       const fileId = file.getId();
-      if (existingFileIds.has(fileId)) continue;
+      if (existingFileIds.has(fileId)) {
+        if (!isZeroTokenExcludedForComments(file)) {
+          filesForComments.push(file);
+        }
+        continue;
+      }
 
       existingFileIds.add(fileId);
       scannedCount++;
@@ -455,6 +474,8 @@ function runScanBatch() {
         ]);
         continue;
       }
+
+      filesForComments.push(file);
 
       // RULE 2: Human Authorship & Provenance Verification
       // Non-owned files stay in the pipeline only when Drive shows Wryen revisions (then they route to Review_Queue).
@@ -633,14 +654,6 @@ function runScanBatch() {
         if (!budget || !budget.isTimeExpiring()) {
           Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
         }
-        if (!haltReason && (!budget || !budget.isTimeExpiring()) && typeof scanDriveCommentsForFile === 'function') {
-          try {
-            const commentRes = scanDriveCommentsForFile(ss, file, config, existingFileIds, { todayStr, budget });
-            mergeScanResult(commentRes);
-          } catch (commentErr) {
-            Logger.log('[WARN] scanDriveCommentsForFile failed for ' + fileId + ': ' + ((commentErr && commentErr.message) || commentErr));
-          }
-        }
       } catch (classifyErr) {
         const errStr = classifyErr.toString();
         const failureKind = classifyGeminiFailure(errStr);
@@ -704,6 +717,9 @@ function runScanBatch() {
       if (res.rejectedRows) {
         for (let i = 0; i < res.rejectedRows.length; i++) rejectedRows.push(res.rejectedRows[i]);
       }
+      if (res.haltReason && !haltReason) {
+        haltReason = res.haltReason;
+      }
     };
 
     processFileIterator(deltaFiles);
@@ -712,6 +728,25 @@ function runScanBatch() {
     if (deltaExhausted && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       historicalFiles = openBackfillIterator(scriptProps, historicalQuery);
       processFileIterator(historicalFiles);
+    }
+
+    const commentBudgetRemaining = Math.max(0, config.BATCH_SIZE - geminiEvaluatedCount);
+    if (!haltReason && (!budget || !budget.isTimeExpiring()) && commentBudgetRemaining > 0 && typeof scanDriveCommentsForFile === 'function') {
+      for (let cf = 0; cf < filesForComments.length; cf++) {
+        const remaining = Math.max(0, config.BATCH_SIZE - geminiEvaluatedCount);
+        if (haltReason || remaining <= 0 || (budget && budget.isTimeExpiring())) break;
+        const cFile = filesForComments[cf];
+        try {
+          const commentRes = scanDriveCommentsForFile(ss, cFile, config, existingFileIds, {
+            maxEntries: remaining,
+            todayStr,
+            budget
+          });
+          mergeScanResult(commentRes);
+        } catch (commentErr) {
+          Logger.log('[WARN] scanDriveCommentsForFile failed for ' + cFile.getId() + ': ' + ((commentErr && commentErr.message) || commentErr));
+        }
+      }
     }
 
     const emailBudgetRemaining = Math.max(0, config.BATCH_SIZE - geminiEvaluatedCount);
@@ -1550,45 +1585,42 @@ function evaluateAndRouteTextEntry(ss, config, entry, out) {
   out.evaluated++;
   let classification;
   try {
-    try {
-      classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
-    } catch (err) {
-      const kind = typeof classifyGeminiFailure === 'function' ? classifyGeminiFailure(err && err.message ? err.message : String(err)) : 'unknown';
-      Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + String(err && err.message ? err.message : err));
-      return;
+    classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
+  } catch (err) {
+    const kind = typeof classifyGeminiFailure === 'function' ? classifyGeminiFailure(err && err.message ? err.message : String(err)) : 'unknown';
+    Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + String(err && err.message ? err.message : err));
+    if (kind === 'auth' || kind === 'quota' || kind === 'transient') {
+      out.haltReason = (kind !== 'auth' && entry.budget && entry.budget.isTimeExpiring()) ? 'budget' : kind;
     }
-    if (classification.isAiGenerated) {
-      out.rejectedRows.push([
-        entry.title, entry.todayStr, 'Gemini / GenAI Agent', 'AI-Generated / GenAI Artifact',
-        classification.audience, classification.topic, classification.style, classification.tone,
-        classification.rejectionReason || 'Identified as GenAI-generated or automated output; fails Rule 1.',
-        rejectedSource, 'Excluded [Modality:' + entry.modality + ']'
-      ]);
-      return;
-    }
+    return;
+  }
+  if (classification.isAiGenerated) {
+    out.rejectedRows.push([
+      entry.title, entry.todayStr, 'Gemini / GenAI Agent', 'AI-Generated / GenAI Artifact',
+      classification.audience, classification.topic, classification.style, classification.tone,
+      classification.rejectionReason || 'Identified as GenAI-generated or automated output; fails Rule 1.',
+      rejectedSource, 'Excluded [Modality:' + entry.modality + ']'
+    ]);
+    return;
+  }
 
-    const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
-    if (isHighConfidence) {
-      out.masterRows.push([
-        entry.title, entry.docYear, classification.audience, classification.topic,
-        classification.style, classification.tone, classification.exemplaryQuote,
-        sourceCol, classification.strategicNotes, entry.modality
-      ]);
-      syncTaxonomy(ss, config, classification, entry.title, entry.docYear);
-      logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.autoAction);
-    } else {
-      out.queueRows.push([
-        entry.title, entry.url, entry.dedupKey, entry.docYear,
-        classification.audience, classification.topic, classification.style,
-        classification.tone, classification.exemplaryQuote, classification.strategicNotes,
-        classification.confidenceScore, 'PENDING_REVIEW', entry.modality
-      ]);
-      logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.queueAction);
-    }
-  } finally {
-    if (!entry.budget || !entry.budget.isTimeExpiring()) {
-      Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
-    }
+  const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
+  if (isHighConfidence) {
+    out.masterRows.push([
+      entry.title, entry.docYear, classification.audience, classification.topic,
+      classification.style, classification.tone, classification.exemplaryQuote,
+      sourceCol, classification.strategicNotes, entry.modality
+    ]);
+    syncTaxonomy(ss, config, classification, entry.title, entry.docYear);
+    logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.autoAction);
+  } else {
+    out.queueRows.push([
+      entry.title, entry.url, entry.dedupKey, entry.docYear,
+      classification.audience, classification.topic, classification.style,
+      classification.tone, classification.exemplaryQuote, classification.strategicNotes,
+      classification.confidenceScore, 'PENDING_REVIEW', entry.modality
+    ]);
+    logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.queueAction);
   }
 }
 
@@ -1649,6 +1681,7 @@ function scanSentEmails(ss, config, existingIds, options) {
       }
 
       const strippedBody = stripEmailBody(extractPlainTextFromGmailMessage(fullMsg));
+      const prevEvaluated = out.evaluated;
       evaluateAndRouteTextEntry(ss, config, {
         title: subject,
         url: msgUrl,
@@ -1662,8 +1695,12 @@ function scanSentEmails(ss, config, existingIds, options) {
         autoAction: 'AUTO_INDEXED_EMAIL',
         queueAction: 'QUEUED_EMAIL'
       }, out);
+      if (out.haltReason) break;
+      if (out.evaluated > prevEvaluated && (!budget || !budget.isTimeExpiring())) {
+        Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
+      }
     }
-  } while (pageToken && out.scanned < maxMessages);
+  } while (pageToken && out.scanned < maxMessages && !out.haltReason);
 
   return out;
 }
@@ -1677,6 +1714,7 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     return { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
   }
   const opts = options || {};
+  const maxEntries = opts.maxEntries !== undefined ? opts.maxEntries : (config.BATCH_SIZE || 10);
   const todayStr = opts.todayStr || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
   const budget = opts.budget || null;
   const fileId = file.getId();
@@ -1684,6 +1722,7 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
   const fileUrl = file.getUrl();
 
   const out = { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
+  if (maxEntries <= 0) return out;
 
   const res = Drive.Comments.list(fileId, {
     pageSize: 100,
@@ -1693,6 +1732,7 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
   const comments = (res && res.comments) || [];
 
   const handleEntry = (entryId, entryType, rawContent, author, createdTime) => {
+    if (out.evaluated >= maxEntries || out.haltReason || (budget && budget.isTimeExpiring())) return;
     if (!isCurrentUserAuthor(author, config)) return;
     const text = String(rawContent || '').trim();
     if (!text || existingIds.has(entryId)) return;
@@ -1704,6 +1744,7 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
       ? String(new Date().getFullYear())
       : Utilities.formatDate(createdDate, Session.getScriptTimeZone(), 'yyyy');
 
+    const prevEvaluated = out.evaluated;
     evaluateAndRouteTextEntry(ss, config, {
       title: fileName + ' [' + entryType + ']',
       url: fileUrl,
@@ -1719,6 +1760,9 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
       autoAction: 'AUTO_INDEXED_COMMENT',
       queueAction: 'QUEUED_COMMENT'
     }, out);
+    if (!out.haltReason && out.evaluated > prevEvaluated && (!budget || !budget.isTimeExpiring())) {
+      Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
+    }
   };
 
   const shouldPreSkipCommentItem = (item) => {
@@ -1726,7 +1770,7 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     return (item.action || item.content !== undefined) && !String(item.content || '').trim();
   };
 
-  for (let i = 0; i < comments.length; i++) {
+  for (let i = 0; i < comments.length && out.evaluated < maxEntries && !out.haltReason; i++) {
     let comment = comments[i];
     if (!comment || comment.deleted) continue;
     const commentKey = 'comment:' + fileId + ':' + comment.id;
@@ -1742,9 +1786,10 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     }
     if (comment.deleted) continue;
     handleEntry(commentKey, 'Comment', comment.content, comment.author, comment.createdTime);
+    if (out.evaluated >= maxEntries || out.haltReason) break;
 
     const replies = Array.isArray(comment.replies) ? comment.replies : [];
-    for (let r = 0; r < replies.length; r++) {
+    for (let r = 0; r < replies.length && out.evaluated < maxEntries && !out.haltReason; r++) {
       let reply = replies[r];
       if (!reply || reply.deleted) continue;
       // Pre-filter non-user authors and empty content/resolve/reopen actions when present on list() output.
