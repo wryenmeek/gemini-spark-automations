@@ -20,7 +20,7 @@ for (const file of coreFiles) {
 }
 
 function loadGtdContext(mocks: Record<string, any> = {}) {
-  const code = fs.readFileSync(path.join(projectsDir, "gtd-state-machine", "Code.gs"), "utf-8");
+  const code = fs.readFileSync(path.join(projectsDir, "gtd-state-machine", "Code.js"), "utf-8");
   const logs: string[] = [];
 
   const context: Record<string, any> = {
@@ -70,7 +70,7 @@ function loadGtdContext(mocks: Record<string, any> = {}) {
   return { context, logs };
 }
 
-describe("GTD State Machine (projects/gtd-state-machine/Code.gs)", () => {
+describe("GTD State Machine (projects/gtd-state-machine/Code.js)", () => {
   test("syncReferenceRequestLabels swaps references/pending -> references/reviewed on GTD/Done or completed task", () => {
     const labelObjects: Record<string, { getName: () => string }> = {
       "references/pending": { getName: () => "references/pending" },

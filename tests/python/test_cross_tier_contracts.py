@@ -92,17 +92,17 @@ def test_drive_metadata_matches_contracts_manifest():
 def test_contracts_gas_max_pdf_mb_matches_knowledge_graph_ingestion():
     """
     Contract: contracts.json gas_max_pdf_mb must match KG_DEFAULTS.MAX_PDF_BYTES
-    in projects/knowledge-graph-ingestion/Code.gs so the manifest cannot drift
+    in projects/knowledge-graph-ingestion/Code.js so the manifest cannot drift
     from the live Apps Script ceiling.
     """
     import re
 
-    kg_path = os.path.join(REPO_ROOT, "projects", "knowledge-graph-ingestion", "Code.gs")
+    kg_path = os.path.join(REPO_ROOT, "projects", "knowledge-graph-ingestion", "Code.js")
     with open(kg_path, "r", encoding="utf-8") as f:
         source = f.read()
 
     match = re.search(r"MAX_PDF_BYTES\s*:\s*(\d+)\s*\*\s*1024\s*\*\s*1024", source)
-    assert match, "Could not locate MAX_PDF_BYTES in knowledge-graph-ingestion/Code.gs"
+    assert match, "Could not locate MAX_PDF_BYTES in knowledge-graph-ingestion/Code.js"
     gas_mb = float(match.group(1))
     contracts = _load_contracts()
     assert float(contracts["gas_max_pdf_mb"]) == gas_mb, (

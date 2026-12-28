@@ -80,10 +80,12 @@ flowchart TD
 
 ## 3. Google Workspace Runtime Traps & Concrete Fixes
 
+*Benchmarks and runtime limits below incorporate primary findings from [`tanaikech/taking-advantage-of-google-apps-script`](https://github.com/tanaikech/taking-advantage-of-google-apps-script).*
+
 | Trap / Anti-Pattern | Runtime Consequence | Correct Production Pattern |
 | :--- | :--- | :--- |
 | **`DriveApp.Folder.createFile` with `MimeType.GOOGLE_DOCS`** | Throws `Invalid argument: mimeType`. DriveApp cannot convert HTML/text into native Docs. | Use `DocumentApp.create(name)` + `body.setText(...)` + `docFile.moveTo(targetFolder)`. |
-| **Drive API v3 Query Syntax in Apps Script (`modifiedTime`)** | Fails with invalid query parameter error at runtime. `DriveApp.searchFiles()` uses Drive API v2 syntax. | Use `modifiedDate > '...'` instead of `modifiedTime`. |
+| **Drive API v2 Query Traps in `DriveApp.searchFiles()` (`modifiedTime`, `createdDate`)** | Fails with invalid query parameter error at runtime because `DriveApp.searchFiles()` uses Drive API v2 syntax (which lacks `modifiedTime` and `createdDate`). | Use `modifiedDate > '...'` for modification filters in `DriveApp.searchFiles()`. For creation-time filters or minimal payload reads, use Advanced Drive API v3 (`Drive.Files.list` with `createdTime` and an explicit `fields` mask; note Section 6 manifest re-auth when enabling Drive v3) or filter timestamps post-fetch. |
 | **Direct String Deduplication on Sheet URLs** | Never matches existing files because the sheet stores full URLs (`https://docs.google.com/document/d/.../edit`), not plain IDs. | Always extract IDs with regex: `const id = (val.match(/[-\w]{25,}/) \|\| [])[0];` |
 | **Raw Binary PDF String Extraction (`getDataAsString()`)** | Sends unparsed `%PDF-1.5...` byte streams to Gemini, exhausting context and failing inference. | Base64-encode the raw blob and pass via Gemini multimodal `inlineData` (`mimeType: 'application/pdf'`). |
 | **Global Row Counting for Dynamic Exclusions** | Counting total rows in a rejection log (e.g. 800+ rows) causes the script to exclude *every* folder immediately. | Tag rejections with `[FolderID:<id>]` and count only matching markers per folder (`count >= 3`), guarding `root`. |
@@ -92,6 +94,15 @@ flowchart TD
 | **Oversized PDF Heap Blowup (`Failed` / Out of Memory)** | Calling `getBlob().getBytes()` on 40–100 MB PDFs crashes the 128 MB Apps Script V8 heap and exceeds `UrlFetchApp` limits. | Enforce `file.getSize() < 14 MB` in Apps Script. Pre-process all oversized books with `scripts/fleet_prechunker.py`, which slices them into `< 13.5 MB` chapters with 150 DPI rasterization and uploads them to `Extracted_Chapters` subfolders for seamless ingestion. |
 | **HTTP 429 Quota Exhaustion (`RESOURCE_EXHAUSTED`)** | Narrow model regexes or hardcoded ladders fail silently when deprecated models throw 404, artificially restricting failover to 1–2 models. | Implement **Dynamic Full-Fleet Discovery & Daily Quota State Tracking**: query `GET /v1beta/models`, filter out single-modality endpoints (`tts`, `image`, `lyria`), prioritize high-throughput Flash tiers (`2.5-flash`, `2.5-flash-lite`, `flash-latest`, `3.5-flash`, `3.1-flash-lite`, etc.) followed by Pro tiers (`2.5-pro`, `pro-latest`, `gemini-4-argon`), ban daily-exhausted models (RPD) until UTC midnight via `CacheService` + `ScriptProperties`, and rotate across 18+ independent quota buckets. |
 | **Flat Folder Enumeration (`Folder.getFiles()`)** | Fails to discover documents nested in subdirectories (e.g., issue folders, playtest packets, media archives). | Implement **Recursive Breadth-First Traversal (BFS)** with a visited folder ID `Set`, discovering child folders via `Folder.getFolders()` while strictly enforcing batch limits and execution time budgets across iterations. |
+| **Per-Row `setValue()` or 1-Row Appends Inside Loops** | Triggers N+1 Sheets RPCs and repeated formula recalculation on large sheets, burning the 6-minute execution budget. | Accumulate appends into a single 2D array and flush once via `SparkCore.SheetKit.batchAppendRows` / `setValues()`. For discontinuous cell updates, use zero-manifest `Sheet.getRangeList(a1List).setValue(...)` (uniform values) or Advanced Sheets API `Sheets.Spreadsheets.Values.batchUpdate` (mixed values; enabling `Sheets` v4 in `appsscript.json` triggers Section 6 re-auth). |
+| **Full-Sheet `getValues()` Scans for Targeted Lookups or Column Bounds** | Loads entire grids into V8 memory just to locate one value or the last non-empty row in a column. | Use `TextFinder` to locate matching rows or the last non-empty cell from the bottom of a column, and `getNextDataCell` to find the first empty cell from the top. |
+| **Missing `LockService` on Scheduled + Manual Pipelines** | Concurrent time-trigger and menu executions race on Sheet appends/updates, silently dropping or overwriting rows. | Wrap mutating entrypoints in `LockService.getScriptLock().tryLock(ms)`, skip cleanly on contention, and release in `finally`. |
+| **`PropertiesService` 9 KB Limit Assumption** | Payloads near 9 KB fail with storage errors because the empirical value ceiling is **8,066 bytes** (with a 1-byte key) and the **524,287-byte** store cap counts key + value bytes combined. | Keep individual property values under 8 KB, chunk multi-step state across numbered keys, or spill large payloads to Drive. |
+| **Per-Thread `getMessages()` / Uncached `getUserLabelByName()` in Loops** | Multiplies Gmail RPC count by batch size (e.g. `getMessagesForThreads([thread])` or repeated label lookups per thread). | Pre-fetch all messages for a page in one call with `GmailApp.getMessagesForThreads(threads)` and cache `GmailApp.getUserLabelByName()` results in a per-run map. For bulk writes (>20 operations), use `multipart/mixed` Gmail/Drive API batch requests (up to 100 sub-requests/call; note Section 6 manifest re-auth if adding Advanced Services). |
+| **Serial `UrlFetchApp.fetch()` in Loops** | Blocks synchronously on each HTTP round-trip, inflating wall-clock runtime under the 6-minute ceiling. | Dispatch independent HTTP requests concurrently via `UrlFetchApp.fetchAll(requests)`, which executes asynchronously and returns responses in request order. |
+| **V8 `push.apply`, Spread, or `.concat()` Inside Hot Loops** | `Array.prototype.push.apply` throws `RangeError: Maximum call stack size exceeded` on large arrays under V8; loop spread (`[...a, ...b]`) and `.concat()` are 3,040%–36,666% slower than `push()`. | Mutate accumulators directly with `Array.prototype.push()`, `Set`, or `Map` inside loops. |
+| **Hardcoded `gemini-decision-1` on Low-Criterion Checks** | Higher latency and more `< 0.85` escalations on separate-input or single-criterion Decisions API calls. | Prefer `gemini-decision-2` for separate-input and single-criterion checks (lower latency and fewer escalations), reserving `gemini-decision-1` for high-criterion batches (50–1,000 criteria per call). |
+| **20-Trigger-Per-Script Quota Exhaustion** | `ScriptApp.newTrigger(...).create()` throws once a script reaches Google's 20-trigger-per-user cap. | Delete obsolete triggers before installing replacements (`SparkCore.Harness.clearTriggers`) and self-clean one-shot continuation triggers before scheduling the next daisy-chain hop. |
 
 ---
 
@@ -101,7 +112,7 @@ Every production Google Workspace automation must adhere to the following delive
 
 ### 1. The Documentation Triad
 Never deploy code in isolation. Every production automation in `gemini-spark` must maintain three co-located artifacts:
-1. **Technical Specification & Code (`<Name>_Automation_Code.gs.md`):** Complete system architecture, schema definitions, and production `Code.gs` source.
+1. **Technical Specification & Code (`<Name>_Automation_Code.gs.md`):** Complete system architecture, schema definitions, and production `Code.js` source.
 2. **Operational Companion SOP / QA Rubric (`<Name>_Procedure.md` or `QA_Procedures.md`):** Explicit qualification/disqualification rules, error-handling protocols, and human review steps.
 3. **Live Container-Bound Project:** Linked directly to the Master Google Spreadsheet via `@google/clasp`.
 
@@ -116,7 +127,7 @@ Do not rely on clicking **Run** in the Apps Script browser editor for rapid deve
 
 ### 3. Container-Bound Architecture & Secrets Isolation
 * **Container-Bound Scripts:** Always bind the Apps Script project to its master spreadsheet (`clasp create --parentId <SHEET_ID>`). This enables UI menu triggers (`onOpen`), simplifies permission models, and ensures the code travels with the sheet.
-* **Secrets in Script Properties:** Never commit API keys or personal credentials into `Code.gs`. Access secrets via:
+* **Secrets in Script Properties:** Never commit API keys or personal credentials into `Code.js`. Access secrets via:
   ```javascript
   const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   ```
