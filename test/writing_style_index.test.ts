@@ -1149,6 +1149,7 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     let props: Record<string, string> = { LAST_RUN_TIMESTAMP: start };
     let logs: string[] = [];
     let calls: string[] = [];
+    let context: any;
     for (let run = 1; run <= runs; run++) {
       calls = [];
       const r = loadWritingStyle({
@@ -1158,8 +1159,9 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
       r.context.scanAndIndexWritingSamples();
       props = { ...r.props };
       logs = r.logs;
+      context = r.context;
     }
-    return { ss, triggers, props, logs, calls, start };
+    return { ss, triggers, props, logs, calls, start, context };
   }
 
   for (const [label, answer] of [
@@ -1245,11 +1247,9 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
     const badRequest = { status: 400, body: JSON.stringify({ error: { code: 400, message: "Request contains an invalid argument.", status: "INVALID_ARGUMENT" } }) };
     for (const answer of [NO_CANDIDATE, badRequest]) {
       const one = runRepeatedly(answer, 1);
-      const manifest = JSON.parse(one.props.CLASSIFICATION_FAILURES!);
-      expect(manifest.__spark_chunked_v).toBe(1);
-      const chunkKey = Object.keys(one.props).find((k) => k.startsWith("CLASSIFICATION_FAILURES__chunk_") && k.endsWith("_0"));
-      expect(chunkKey).toBeDefined();
-      expect(JSON.parse(one.props[chunkKey!]!)).toEqual({ [`DELTA_${"1".padStart(28, "0")}`]: 1 });
+      expect(one.context.loadClassificationFailures(one.context.PropertiesService.getScriptProperties())).toEqual({
+        [`DELTA_${"1".padStart(28, "0")}`]: 1,
+      });
       const three = runRepeatedly(answer, 3);
       expect(dataRows(three.ss, "Rejected Files", 1).map((r) => r[3])).toEqual(["Classification Failed Repeatedly"]);
       expect(three.props.CLASSIFICATION_FAILURES).toBeUndefined();
