@@ -68,7 +68,7 @@ class FakeSheet {
       setValue: (v: any) => {
         a1List.forEach((a1) => {
           const m = /^([A-Z]+)(\d+)$/i.exec(a1);
-          if (!m) return;
+          if (!m) throw new Error(`Invalid A1 reference in getRangeList: ${a1}`);
           const colStr = m[1]!.toUpperCase();
           let colIdx = 0;
           for (let i = 0; i < colStr.length; i++) {
@@ -440,16 +440,17 @@ describe("Writing Style Index — schema contract", () => {
     const statusCol = col(contract, "REVIEW_QUEUE", "Review Status");
     const statusColLetter = String.fromCharCode(64 + statusCol);
     expect(src).toContain(`queueSheet.getRange(2, ${statusCol}, 999, 1).setDataValidation(statusRule)`);
-    expect(src).toContain(`indexedA1.push('${statusColLetter}' + (i + 1))`);
-    expect(src).toContain(`reviewSheet.getRangeList(indexedA1).setValue('INDEXED')`);
-    expect(src).toContain(`rejectedA1.push('${statusColLetter}' + (i + 1))`);
-    expect(src).toContain(`reviewSheet.getRangeList(rejectedA1).setValue('REJECTED_ARCHIVED')`);
+    expect(src).toMatch(new RegExp(`\\.push\\('${statusColLetter}' \\+ \\(i \\+ 1\\)\\)`));
+    expect(src).toMatch(/reviewSheet\.getRangeList\(\w+\)\.setValue\('INDEXED'\)/);
+    expect(src).toMatch(/reviewSheet\.getRangeList\(\w+\)\.setValue\('REJECTED_ARCHIVED'\)/);
+    expect(src).not.toMatch(/reviewSheet\.getRange\(i \+ 1,\s*\d+\)\.setValue\(/);
     // Taxonomy_Proposals Status column (batched via getRangeList)
     const proposalStatus = col(contract, "TAXONOMY_PROPOSALS", "Status");
     const proposalStatusLetter = String.fromCharCode(64 + proposalStatus);
     expect(src).toContain(`proposalsSheet.getRange(2, ${proposalStatus}, 999, 1).setDataValidation(proposalRule)`);
-    expect(src).toContain(`consolidatedA1.push('${proposalStatusLetter}' + (i + 1))`);
-    expect(src).toContain(`proposalsSheet.getRangeList(consolidatedA1).setValue('CONSOLIDATED')`);
+    expect(src).toMatch(new RegExp(`\\.push\\('${proposalStatusLetter}' \\+ \\(i \\+ 1\\)\\)`));
+    expect(src).toMatch(/proposalsSheet\.getRangeList\(\w+\)\.setValue\('CONSOLIDATED'\)/);
+    expect(src).not.toMatch(/proposalsSheet\.getRange\(i \+ 1,\s*\d+\)\.setValue\(/);
     // Rejected Files Notes column carries the [FolderID:...] marker used by auto-discovery
     expect(src).toContain(`rejectedSheet.getRange(2, ${col(contract, "REJECTED_LOG", "Notes")}, rejectedSheet.getLastRow() - 1, 1)`);
     // Taxonomy merge rewrites the Master Index taxonomy columns
