@@ -2010,21 +2010,28 @@ describe("Writing Style Index — Phase 3 Drive Comments/Replies & cross-modalit
     expect(queue.getRange(1, contract.REVIEW_QUEUE!.length, 1, 1).getValues()[0]?.[0]).toBe("Modality");
   });
 
-  test("evaluateAndRouteTextEntry sleeps even when Gemini throws or classifies as AI-generated", () => {
+  test("evaluateAndRouteTextEntry does not sleep directly and propagates haltReason on auth/quota errors", () => {
     const ss = new FakeSpreadsheet();
     const sleeps: number[] = [];
-    const { context } = loadWritingStyle({ ss });
+    const { context } = loadWritingStyle({
+      ss,
+      mocks: {
+        UrlFetchApp: {
+          fetch: () => ({
+            getResponseCode: () => 401,
+            getContentText: () => JSON.stringify({ error: { message: "API key invalid" } }),
+          }),
+        },
+      },
+    });
     context.Utilities = {
       sleep: (ms: number) => sleeps.push(ms),
       formatDate: () => "2026-12-28",
     };
-    context.classifySampleWithGemini = () => {
-      throw new Error("Simulated Gemini failure");
-    };
     const config = context.loadSystemConfig(ss);
     config.MIN_WORD_COUNT = 5;
     config.RATE_LIMIT_DELAY_MS = 1234;
-    const out = { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
+    const out: Record<string, unknown> = { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
     context.evaluateAndRouteTextEntry(
       ss,
       config,
@@ -2044,6 +2051,109 @@ describe("Writing Style Index — Phase 3 Drive Comments/Replies & cross-modalit
       out,
     );
     expect(out.evaluated).toBe(1);
-    expect(sleeps).toEqual([1234]);
+    expect(out.haltReason).toBe("auth");
+    expect(sleeps).not.toContain(1234);
+  });
+
+  test("scanDriveCommentsForFile enforces maxEntries cap and sleeps at the batch-loop seam", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const sleeps: number[] = [];
+    const calls: string[] = [];
+    let listCalls = 0;
+
+    const file = makeFile({ id: "DOC_MANY_COMMENTS_000000000000", name: "Big Doc" });
+    const { context } = loadWritingStyle({
+      ss,
+      files: [file],
+      mocks: {
+        Drive: {
+          Comments: {
+            list: () => {
+              listCalls++;
+              return {
+                comments: [
+                  { id: "c1", content: words(170), author: { emailAddress: OWNER, me: true }, createdTime: "2025-02-01T12:00:00Z" },
+                  { id: "c2", content: words(170), author: { emailAddress: OWNER, me: true }, createdTime: "2025-02-02T12:00:00Z" },
+                  { id: "c3", content: words(170), author: { emailAddress: OWNER, me: true }, createdTime: "2025-02-03T12:00:00Z" },
+                ],
+              };
+            },
+          },
+        },
+        UrlFetchApp: geminiFake(
+          {
+            "Big Doc [Comment]": classification(),
+          },
+          calls
+        ),
+      },
+    });
+    context.Utilities = {
+      sleep: (ms: number) => sleeps.push(ms),
+      formatDate: () => "2026-12-28",
+    };
+    const config = context.loadSystemConfig(ss);
+    config.RATE_LIMIT_DELAY_MS = 4321;
+    const existingIds = context.getIndexedFileIds(ss, config);
+
+    // maxEntries: 0 returns immediately without calling Drive.Comments.list
+    const emptyRes = context.scanDriveCommentsForFile(ss, file, config, existingIds, { maxEntries: 0 });
+    expect(emptyRes.evaluated).toBe(0);
+    expect(listCalls).toBe(0);
+
+    // maxEntries: 2 stops after 2 evaluated comments and sleeps once per evaluated entry
+    const res = context.scanDriveCommentsForFile(ss, file, config, existingIds, { maxEntries: 2 });
+    expect(listCalls).toBe(1);
+    expect(res.evaluated).toBe(2);
+    expect(calls.length).toBe(2);
+    expect(sleeps).toEqual([4321, 4321]);
+  });
+
+  test("scanDriveCommentsForFile halts loop without sleeping on Gemini quota error", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const sleeps: number[] = [];
+
+    const file = makeFile({ id: "DOC_QUOTA_COMMENTS_00000000000", name: "Quota Doc" });
+    const { context } = loadWritingStyle({
+      ss,
+      files: [file],
+      mocks: {
+        Drive: {
+          Comments: {
+            list: () => ({
+              comments: [
+                { id: "c1", content: words(170), author: { emailAddress: OWNER, me: true }, createdTime: "2025-02-01T12:00:00Z" },
+                { id: "c2", content: words(170), author: { emailAddress: OWNER, me: true }, createdTime: "2025-02-02T12:00:00Z" },
+              ],
+            }),
+          },
+        },
+        UrlFetchApp: {
+          fetch: () => ({
+            getResponseCode: () => 429,
+            getContentText: () => JSON.stringify({ error: { message: "RESOURCE_EXHAUSTED quota exceeded" } }),
+          }),
+        },
+      },
+    });
+    context.Utilities = {
+      sleep: (ms: number) => sleeps.push(ms),
+      formatDate: () => "2026-12-28",
+    };
+    context.classifySampleWithGemini = () => {
+      throw new Error("HTTP 429 RESOURCE_EXHAUSTED quota exceeded");
+    };
+    const config = context.loadSystemConfig(ss);
+    config.RATE_LIMIT_DELAY_MS = 4321;
+    const existingIds = context.getIndexedFileIds(ss, config);
+    const res = context.scanDriveCommentsForFile(ss, file, config, existingIds, { maxEntries: 5 });
+
+    expect(res.evaluated).toBe(1);
+    expect(res.haltReason).toBe("quota");
+    expect(sleeps).not.toContain(4321);
   });
 });
