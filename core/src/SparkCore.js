@@ -6,7 +6,7 @@
  * - DriveMetadata: Direct-to-storage Schema v1 JSONL file descriptions (zero-token screening)
  * - DriveUtils: Safe doc creation, BFS recursive crawler, 25+ char ID extraction
  * - SheetKit: Queue deduplication, float year & Excel date normalizers, chunked appends
- * - Harness: 4-minute execution timer budget supervisor & error dispatching
+ * - Harness: 4-minute execution timer budget supervisor, error dispatching & chunked PropertiesService state persistence (`writeChunkedState`, `readChunkedState`, `clearChunkedState`)
  *
  * Google Apps Script Library Contract:
  * GAS exposes top-level `function` declarations (not ending with `_`) and top-level `var`
@@ -265,6 +265,21 @@ function createExecutionBudget(maxRunTimeMs) {
   if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
   return harness.createExecutionBudget(maxRunTimeMs);
 }
+function writeChunkedState(key, value, options) {
+  var harness = getHarness_();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.writeChunkedState(key, value, options);
+}
+function readChunkedState(key, options) {
+  var harness = getHarness_();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.readChunkedState(key, options);
+}
+function clearChunkedState(key, options) {
+  var harness = getHarness_();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.clearChunkedState(key, options);
+}
 function dispatchError(contextName, error, options) {
   var harness = getHarness_();
   if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
@@ -373,6 +388,9 @@ var SparkCore = (function() {
 
     // Direct Convenience Facades: Harness
     createExecutionBudget: createExecutionBudget,
+    writeChunkedState: writeChunkedState,
+    readChunkedState: readChunkedState,
+    clearChunkedState: clearChunkedState,
     dispatchError: dispatchError,
     safeExecute: safeExecute,
     clearTriggers: clearTriggers,

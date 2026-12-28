@@ -120,6 +120,7 @@ All shared infrastructure resides in [`core/src/`](file:///Users/wryen/.gemini/a
 
 ### 3.6 Execution Supervisor & Trigger Lifecycle (`Harness.js`)
 - **Runtime Budget Supervisor:** Monitor execution time against Google's hard 6-minute cutoff (default budget: 240,000ms), allowing loops to exit cleanly, persist state checkpoints, and reschedule without script crashes.
+- **Chunked `PropertiesService` State Persistence:** Provide `writeChunkedState(key, value, options)`, `readChunkedState(key, options)`, and `clearChunkedState(key, options)` (exposed via `Harness` and `SparkCore`) to serialize and persist multi-step suspend/resume state beyond Google Apps Script's 9KB per-property limit using UTF-8 byte-bounded chunks (default 8,000 bytes), manifest checksum verification, automatic stale-chunk cleanup on shrinking overwrites, and safe fallback on corrupt or missing chunks.
 - **Idempotent Trigger Lifecycle Management:** Provide `clearTriggers(handlerNames)`, `installDailyTrigger(handlerName, hour, minute)`, `installIntervalTrigger(handlerName, intervalMinutes)`, and `installWeeklyTrigger(handlerName, dayOfWeek, hour)` to prevent stale or duplicate trigger accumulation across script redeployments.
 - **Consolidated Alerting & Notifications:** Standardize `createTaskAlert(title, notes, options)` for actionable Google Tasks creation with fallback email routing, and `sendEmailDigest(options)` for multi-recipient digest delivery.
 - **Safe Execution Wrapping:** Standardize `safeExecute` wrappers for resilient execution with default fallback return values.
@@ -185,9 +186,9 @@ To support documents exceeding Google Apps Script limits (such as 100MB+ ruleboo
 
 ```mermaid
 flowchart LR
-    subgraph TS["TypeScript / Bun Suite (65 Tests)"]
-        CoreTest["test/core.test.ts<br><i>42 Unit Tests</i>"]
-        AppsTest["test/apps_script.test.ts<br><i>23 Pipeline Tests</i>"]
+    subgraph TS["TypeScript / Bun Suite"]
+        CoreTest["test/core.test.ts<br><i>Unit Tests</i>"]
+        AppsTest["test/apps_script.test.ts<br><i>Pipeline Tests</i>"]
         Typecheck["tsc --noEmit<br><i>Strict Static Typing</i>"]
     end
 
@@ -209,13 +210,13 @@ flowchart LR
 
 ### 6.1 Test Suite Breakdown
 1. **SparkCore Test Suite ([`test/core.test.ts`](file:///Users/wryen/.gemini/antigravity/scratch/gemini-spark-automations/test/core.test.ts)):**
-   - 42 comprehensive unit tests verifying CommonJS/TS module resolution, safety filter fast-exit, heap OOM sampling, quota tracking, formula injection escaping, column expansion, tag trimming, trigger management, slide extraction, sheet hygiene, and task/email alerting.
+   - Comprehensive unit tests verifying CommonJS/TS module resolution, safety filter fast-exit, heap OOM sampling, quota tracking, formula injection escaping, column expansion, tag trimming, trigger management, slide extraction, sheet hygiene, chunked `PropertiesService` state persistence, and task/email alerting.
 2. **Production Pipeline Regression Suite ([`test/apps_script.test.ts`](file:///Users/wryen/.gemini/antigravity/scratch/gemini-spark-automations/test/apps_script.test.ts)):**
-   - 23 end-to-end simulated tests for receipt extraction, writing style delta indexing, drive tagging vision payloads, and knowledge graph Cypher generation.
+   - End-to-end simulated tests for receipt extraction, writing style delta indexing, drive tagging vision payloads, and knowledge graph Cypher generation.
 3. **Python Regression Suite ([`tests/python/`](file:///Users/wryen/.gemini/antigravity/scratch/gemini-spark-automations/tests/python)):**
-   - 11 unit tests covering 4-token CLI parsing, subprocess timeout handling, partial upload failure marking, path traversal sanitization, and fail-closed folder creation.
+   - Unit tests covering 4-token CLI parsing, subprocess timeout handling, partial upload failure marking, path traversal sanitization, and fail-closed folder creation.
 4. **Total Repository Test Coverage:**
-   - 65 automated Bun tests (42 unit + 23 pipeline) + 11 Pytest tests = 76 automated tests executed across local runs and CI.
+   - Automated Bun tests (unit, pipeline, and architecture guardrails) plus Pytest tests are executed across local runs and CI.
 
 ### 6.2 CI Fail-Closed Guarantees
 - Continuous integration in [`.github/workflows/ci.yml`](file:///Users/wryen/.gemini/antigravity/scratch/gemini-spark-automations/.github/workflows/ci.yml) runs Python tests directly via `pytest -v tests/python` without skip conditions, ensuring tests cannot be silently bypassed.
