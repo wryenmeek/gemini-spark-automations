@@ -560,6 +560,7 @@ describe("SparkCore — Shared Library Test Suite", () => {
       });
       expect(fallback404.ok).toBe(true);
       expect(fallback404.model).toBe("gemini-decision-1");
+      expect(fallback404.usage).toEqual({});
       expect(requestedModels).toEqual(["gemini-decision-2", "gemini-decision-1"]);
 
       // Daily-quota 429 on gemini-decision-2 bans only gemini-decision-2 and falls back to gemini-decision-1
@@ -568,6 +569,7 @@ describe("SparkCore — Shared Library Test Suite", () => {
       });
       expect(fallback429.ok).toBe(true);
       expect(fallback429.model).toBe("gemini-decision-1");
+      expect(fallback429.usage).toEqual({});
       expect(context.GeminiFleet.isModelDailyExhausted("gemini-decision-2")).toBe(true);
       expect(context.GeminiFleet.isModelDailyExhausted("gemini-decision-1")).toBe(false);
     });
