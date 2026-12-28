@@ -43,3 +43,7 @@ Default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, 
 ### Domain docs
 
 Single-context (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+## PR-Time Drift Cue
+
+When a PR diff modifies a **sheet schema**, **trigger cadence**, **active modality**, or **deployment flow**, include a single line in the PR summary naming the changed category (e.g., `External drift check: trigger cadence — human review needed for dependent Gemini Skills, Memories, and Scheduled Actions`). This keeps the check verifiable from the diff alone because external Gemini surfaces are not inventoried in this repository.

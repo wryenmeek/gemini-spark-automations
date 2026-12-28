@@ -3296,5 +3296,41 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(missingTabCtx.Harness.logRunTelemetry({ status: "SUCCESS" })).toBe(false);
       expect(logs.some((l) => l.includes("missing tab 'Run_Telemetry'"))).toBe(true);
     });
+
+    test("logRunTelemetry aligns row under Run Timestamp header when Column A is a leading spacer", () => {
+      const appended: any[][] = [];
+      const mockSheet = {
+        getLastColumn: () => 11,
+        getRange: (row: number, col: number, numRows: number, numCols: number) => {
+          expect(row).toBe(1);
+          expect(col).toBe(1);
+          expect(numRows).toBe(1);
+          expect(numCols).toBe(11);
+          return {
+            getValues: () => [["", "Run Timestamp", "Pipeline", "Engine", "Status"]],
+          };
+        },
+        appendRow: (row: any[]) => appended.push(row),
+      };
+      const { context } = loadCoreContext({
+        PropertiesService: { getScriptProperties: () => makeProps({ CONTROL_PLANE_SHEET_ID: "cp-id" }) },
+        SpreadsheetApp: {
+          openById: () => ({
+            getSheetByName: (name: string) => (name === "Run_Telemetry" ? mockSheet : null),
+          }),
+        },
+      });
+      const ok = context.Harness.logRunTelemetry({
+        runTimestamp: "2026-12-28T01:00:00.000Z",
+        pipelineName: "Aligned-Pipeline",
+        status: "SUCCESS",
+      });
+      expect(ok).toBe(true);
+      expect(appended.length).toBe(1);
+      expect(appended[0]![0]).toBe("");
+      expect(appended[0]![1]).toBe("2026-12-28T01:00:00.000Z");
+      expect(appended[0]![2]).toBe("Aligned-Pipeline");
+      expect(appended[0]![4]).toBe("SUCCESS");
+    });
   });
 });
