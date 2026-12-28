@@ -725,4 +725,11 @@ describe("SparkCore Architecture Guardrails", () => {
     }
     expect(conflicts).toEqual([]);
   });
+
+  test("GTD processInboxThread_ does not call GmailApp.getUserLabelByName directly", () => {
+    const gtdCode = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.js"), "utf8");
+    const match = gtdCode.match(/function processInboxThread_\([^)]*\)\s*\{[\s\S]*?\n\}/);
+    expect(match).not.toBeNull();
+    expect(match![0]).not.toContain("GmailApp.getUserLabelByName(");
+  });
 });

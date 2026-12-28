@@ -1554,3 +1554,128 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     });
   });
 });
+
+describe("GTD runDailyGtdTriage", () => {
+  test("runDailyGtdTriage batches getMessagesForThreads and caches getUserLabelByName calls", () => {
+    const labelNames = [
+      "GTD/Next-Action",
+      "GTD/Waiting-For",
+      "GTD/Scheduled",
+      "GTD/Someday",
+      "GTD/Done",
+      "references/pending",
+      "references/reviewed",
+    ];
+    const labelObjects: Record<string, { getName: () => string }> = {};
+    for (const name of labelNames) {
+      labelObjects[name] = { getName: () => name };
+    }
+
+    let getMessagesCalls = 0;
+    const getUserLabelCalls: string[] = [];
+
+    const makeThread = (id: string, subject: string, from: string) => {
+      const current = new Set<string>();
+      const msg = {
+        getSubject: () => subject,
+        getFrom: () => from,
+        getPlainBody: () => "Body for " + subject,
+      };
+      return {
+        getId: () => id,
+        getLabels: () => Array.from(current).map((name) => labelObjects[name]!),
+        removeLabel: (l: { getName: () => string }) => current.delete(l.getName()),
+        addLabel: (l: { getName: () => string }) => current.add(l.getName()),
+        moveToArchive: () => {},
+        _messages: [msg],
+        _labels: current,
+      };
+    };
+
+    const threads = [
+      makeThread("t1", "Ref check 1", "a@skillsurvey.com"),
+      makeThread("t2", "Ref check 2", "b@skillsurvey.com"),
+      makeThread("t3", "Ref check 3", "c@skillsurvey.com"),
+      makeThread("t4", "Ref check 4", "d@skillsurvey.com"),
+    ];
+
+    const mockSS = {
+      getSheetByName: (name: string) => {
+        if (name === "System_Config") {
+          return {
+            getLastRow: () => 2,
+            getDataRange: () => ({
+              getValues: () => [
+                ["Key", "Value"],
+                ["SYSTEM_STATE_MACHINE", "ACTIVE"],
+              ],
+            }),
+          };
+        }
+        if (name === "Sender_Rules") {
+          return {
+            getLastRow: () => 4,
+            getDataRange: () => ({
+              getValues: () => [
+                ["GTD Control Plane — Sender Rules"],
+                [],
+                ["Rule ID", "Rule Name", "Match Field", "Match Operator", "Match Pattern", "Target GTD State", "Assigned Priority", "Auto-Archive", "Apply Label", "Rule Status", "Execution Notes"],
+                ["RUL-011", "Ref", "Sender Domain", "CONTAINS", "skillsurvey.com", "GTD/Next-Action", "Medium", "TRUE", "TRUE", "Active", "references/pending"],
+              ],
+            }),
+          };
+        }
+        return null;
+      },
+    };
+
+    const { context } = loadGtdContext({
+      SpreadsheetApp: {
+        openById: () => mockSS,
+      },
+      GmailApp: {
+        getUserLabelByName: (name: string) => {
+          getUserLabelCalls.push(name);
+          return labelObjects[name] || null;
+        },
+        search: (q: string) => (q.includes("in:inbox") ? threads : []),
+        getMessagesForThreads: (ts: any[]) => {
+          getMessagesCalls++;
+          return ts.map((t: any) => t._messages);
+        },
+      },
+      Tasks: {
+        Tasks: {
+          list: () => ({ items: [] }),
+          insert: (payload: any) => ({ id: "task_1", ...payload }),
+        },
+      },
+    });
+
+    context.ensureWeeklyLogSheet = () => ({
+      getSheetByName: () => ({
+        getLastRow: () => 1,
+        getRange: () => ({ setValues: () => {} }),
+      }),
+    });
+
+    const res = context.runDailyGtdTriage();
+    expect(res.status).toBe("SUCCESS");
+    expect(res.processed).toBe(4);
+    expect(getMessagesCalls).toBe(1);
+    // Label lookups must be bounded and must not scale with the number of inbox threads.
+    const lookupCounts = new Map<string, number>();
+    for (const name of getUserLabelCalls) {
+      lookupCounts.set(name, (lookupCounts.get(name) ?? 0) + 1);
+    }
+    expect(lookupCounts.size).toBeLessThanOrEqual(labelNames.length);
+    // Bounded O(1) per-label lookups (at most 2: once in syncReferenceRequestLabels, once in buildGtdLabelCache_).
+    for (const count of lookupCounts.values()) {
+      expect(count).toBeLessThanOrEqual(2);
+    }
+    for (const t of threads) {
+      expect(t._labels.has("GTD/Next-Action")).toBe(true);
+      expect(t._labels.has("references/pending")).toBe(true);
+    }
+  });
+});

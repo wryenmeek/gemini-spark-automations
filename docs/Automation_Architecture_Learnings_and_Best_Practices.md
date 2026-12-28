@@ -86,6 +86,9 @@ flowchart TD
      - `callGeminiAPI`: returns `null` by default, invokes `options.onBudgetExceeded(info)` when provided, or throws an `Error` with `code: "TOKEN_BUDGET_EXCEEDED"` when `options.throwOnFailure` is `true`.
      - `callDecisionsAPI`: returns `{ ok: false, reason: "TOKEN_BUDGET_EXCEEDED", usage }`.
 
+### F. Per-Run Gmail Label Caching (Avoiding N+1 Lookups)
+* **Pattern:** Pre-warm a per-run label map (e.g. `buildGtdLabelCache_`) and route lookups through a helper (`getCachedGtdLabel_(name, labelCache)`) that caches misses as `null` (negative caching) so missing labels do not trigger repeated `GmailApp.getUserLabelByName()` calls inside thread loops.
+
 ---
 
 ## 3. Google Workspace Runtime Traps & Concrete Fixes
