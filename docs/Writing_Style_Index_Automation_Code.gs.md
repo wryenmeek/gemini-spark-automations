@@ -11,7 +11,7 @@ ________________
 
 
 1. Overview & Architecture
-This Google Apps Script solution provides an autonomous, token-efficient, and self-maintaining pipeline for indexing, analyzing, and categorizing writing samples across Google Drive, Gmail (`in:sent`), and Drive Comments/Replies into the centralized Writing Style & Tone Reference Index. It supports multi-format text extraction across Google Workspace (Docs, Slides), Markdown, plain text, sent emails (via `scanSentEmails`, staged helper pending orchestration wiring), and Drive comments/replies (via `scanDriveCommentsForFile`, staged helper pending orchestration wiring). It consolidates the v1 incremental delta scanner and the v2 autonomous pipeline while enforcing all rules in the sheet's Rules & Guidelines tab.
+This Google Apps Script solution provides an autonomous, token-efficient, and self-maintaining pipeline for indexing, analyzing, and categorizing writing samples across Google Drive, Gmail (`in:sent`), and Drive Comments/Replies into the centralized Writing Style & Tone Reference Index. It supports multi-format text extraction across Google Workspace (Docs, Slides), Markdown, plain text, sent emails (via `scanSentEmails`, wired into `runScanBatch()` with `pageToken` pagination), and Drive comments/replies (via `scanDriveCommentsForFile`, wired into `runScanBatch()` with non-user author and empty-action pre-filtering). It consolidates the v1 incremental delta scanner and the v2 autonomous pipeline while enforcing all rules in the sheet's Rules & Guidelines tab.
 Key Architectural Pillars
 1. Rule 0 Mandatory Pagination & Historical Backfill: First scans files modified within the delta window (modifiedDate > startIso). If fewer than `DEFAULT_CONFIG.BATCH_SIZE` (10) unprocessed files are found in the recent delta window, automatically continues paginating through the historical Google Drive corpus (Document and Presentation files).
 2. Dynamic Zero-Token Gatekeeping & Rule 2 Authorship Screening: Before invoking Gemini, deterministic pre-filters evaluate file ownership (wryenmeek@gmail.com), excluded parent folders, title keywords, and word count (>= 150 words). Unsuitable or third-party files are logged to Rejected Files with complete audit metadata without incurring LLM token costs.
@@ -28,12 +28,12 @@ ________________
 The master Google Sheet (1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8) uses the following tabs:
 
 
-* Master Index: Row 1 banner, Row 2 headers (Document Title, Year/Date, Target Audience, Primary Topic, Style Characteristics, Tone Markers, Key Excerpts / Quotes, Source URL, Strategic Notes, Modality).
+* Master Index (10 cols): Row 1 banner, Row 2 headers (Document Title, Year/Date, Target Audience, Primary Topic, Style Characteristics, Tone Markers, Key Excerpts / Quotes, Source URL, Strategic Notes, Modality). Existing tabs missing column 10 are migrated automatically by `ensureModalityHeaders()`.
 * Rules & Guidelines & Maintenance & Workflow: Canonical governance SOPs.
 * Audiences: (Term, Description, Example)
 * Topics, Styles, Tones: (Term, Description)
 * Rejected Files: (File Title, Date Assessed, Author / Generator, Rejection Category, Target Audience, Primary Topic, Style Characteristics, Tone Markers, Detailed Rejection Reason, File ID / URL, Notes)
-* Review_Queue: (Document Title, File URL, File ID, Year/Date, AI Suggested Target Audience, AI Suggested Primary Topic, AI Suggested Style Characteristics, AI Suggested Tone Markers, AI Suggested Key Quotes, AI Suggested Strategic Notes, AI Confidence, Review Status, Modality)
+* Review_Queue (13 cols): (Document Title, File URL, File ID, Year/Date, AI Suggested Target Audience, AI Suggested Primary Topic, AI Suggested Style Characteristics, AI Suggested Tone Markers, AI Suggested Key Quotes, AI Suggested Strategic Notes, AI Confidence, Review Status, Modality). Existing tabs missing column 13 are migrated automatically by `ensureModalityHeaders()`.
 * System_Config: Manages dynamic runtime settings including EXCLUDED_FOLDER_IDS (including Campaign Generated Documents 10tPOp6kaCSb99sDpwUqdgX3tiCEQ3oS7) and RATE_LIMIT_DELAY_MS (12,500 ms delay between Gemini calls to enforce <5 RPM on Free Tier quota). Auto-created with Taxonomy_Proposals and Evals_Log by loadSystemConfig(ss) if absent.
 
 
@@ -282,6 +282,25 @@ function loadSystemConfig(ss) {
   return config;
 }
 
+function ensureModalityHeaders(ss, config) {
+  const targets = [
+    { sheetName: config.SHEETS.MASTER_INDEX, row: 2, col: SHEET_COLUMNS.MASTER_INDEX.length },
+    { sheetName: config.SHEETS.REVIEW_QUEUE, row: 1, col: SHEET_COLUMNS.REVIEW_QUEUE.length }
+  ];
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i];
+    const sheet = ss.getSheetByName(t.sheetName);
+    if (!sheet || sheet.getLastRow() < t.row) continue;
+    const cell = sheet.getRange(t.row, t.col, 1, 1);
+    const current = cell.getValues();
+    const val = current && current[0] ? current[0][0] : '';
+    if (String(val || '').trim() !== 'Modality') {
+      cell.setValues([['Modality']]);
+      if (typeof cell.setFontWeight === 'function') cell.setFontWeight('bold');
+    }
+  }
+}
+
 /**
  * Ensures Review_Queue, Taxonomy_Proposals, and Evals_Log exist with standard headers
  */
@@ -294,6 +313,7 @@ function ensureAuxiliaryTabsExist(ss, config) {
     queueSheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
     queueSheet.setFrozenRows(1);
   }
+  ensureModalityHeaders(ss, config);
   try {
     const statusRule = SpreadsheetApp.newDataValidation()
       .requireValueInList(['PENDING_REVIEW', 'APPROVED', 'REJECTED', 'INDEXED', 'REJECTED_ARCHIVED'], true)
@@ -668,6 +688,14 @@ function runScanBatch() {
         if (!budget || !budget.isTimeExpiring()) {
           Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
         }
+        if (!haltReason && (!budget || !budget.isTimeExpiring()) && typeof scanDriveCommentsForFile === 'function') {
+          try {
+            const commentRes = scanDriveCommentsForFile(ss, file, config, existingFileIds, { todayStr, budget });
+            mergeScanResult(commentRes);
+          } catch (commentErr) {
+            Logger.log('[WARN] scanDriveCommentsForFile failed for ' + fileId + ': ' + ((commentErr && commentErr.message) || commentErr));
+          }
+        }
       } catch (classifyErr) {
         const errStr = classifyErr.toString();
         const failureKind = classifyGeminiFailure(errStr);
@@ -718,12 +746,41 @@ function runScanBatch() {
 
   try {
     const deltaFiles = DriveApp.searchFiles(deltaQuery);
+    const mergeScanResult = (res) => {
+      if (!res) return;
+      scannedCount += res.scanned || 0;
+      geminiEvaluatedCount += res.evaluated || 0;
+      if (res.masterRows) {
+        for (let i = 0; i < res.masterRows.length; i++) masterRows.push(res.masterRows[i]);
+      }
+      if (res.queueRows) {
+        for (let i = 0; i < res.queueRows.length; i++) queueRows.push(res.queueRows[i]);
+      }
+      if (res.rejectedRows) {
+        for (let i = 0; i < res.rejectedRows.length; i++) rejectedRows.push(res.rejectedRows[i]);
+      }
+    };
+
     processFileIterator(deltaFiles);
     const deltaExhausted = !haltReason && !deltaFiles.hasNext();
     let historicalFiles = null;
     if (deltaExhausted && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
       historicalFiles = openBackfillIterator(scriptProps, historicalQuery);
       processFileIterator(historicalFiles);
+    }
+
+    const emailBudgetRemaining = Math.max(0, config.BATCH_SIZE - geminiEvaluatedCount);
+    if (!haltReason && (!budget || !budget.isTimeExpiring()) && emailBudgetRemaining > 0 && typeof scanSentEmails === 'function') {
+      try {
+        const emailRes = scanSentEmails(ss, config, existingFileIds, {
+          maxMessages: emailBudgetRemaining,
+          todayStr,
+          budget
+        });
+        mergeScanResult(emailRes);
+      } catch (emailErr) {
+        Logger.log('[WARN] scanSentEmails failed: ' + ((emailErr && emailErr.message) || emailErr));
+      }
     }
 
     if (rejectedRows.length > 0) {
@@ -1548,39 +1605,45 @@ function evaluateAndRouteTextEntry(ss, config, entry, out) {
   out.evaluated++;
   let classification;
   try {
-    classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
-  } catch (err) {
-    const kind = typeof classifyGeminiFailure === 'function' ? classifyGeminiFailure(err && err.message ? err.message : String(err)) : 'unknown';
-    Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + String(err && err.message ? err.message : err));
-    return;
-  }
-  if (classification.isAiGenerated) {
-    out.rejectedRows.push([
-      entry.title, entry.todayStr, 'Gemini / GenAI Agent', 'AI-Generated / GenAI Artifact',
-      classification.audience, classification.topic, classification.style, classification.tone,
-      classification.rejectionReason || 'Identified as GenAI-generated or automated output; fails Rule 1.',
-      rejectedSource, 'Excluded [Modality:' + entry.modality + ']'
-    ]);
-    return;
-  }
+    try {
+      classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
+    } catch (err) {
+      const kind = typeof classifyGeminiFailure === 'function' ? classifyGeminiFailure(err && err.message ? err.message : String(err)) : 'unknown';
+      Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + String(err && err.message ? err.message : err));
+      return;
+    }
+    if (classification.isAiGenerated) {
+      out.rejectedRows.push([
+        entry.title, entry.todayStr, 'Gemini / GenAI Agent', 'AI-Generated / GenAI Artifact',
+        classification.audience, classification.topic, classification.style, classification.tone,
+        classification.rejectionReason || 'Identified as GenAI-generated or automated output; fails Rule 1.',
+        rejectedSource, 'Excluded [Modality:' + entry.modality + ']'
+      ]);
+      return;
+    }
 
-  const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
-  if (isHighConfidence) {
-    out.masterRows.push([
-      entry.title, entry.docYear, classification.audience, classification.topic,
-      classification.style, classification.tone, classification.exemplaryQuote,
-      sourceCol, classification.strategicNotes, entry.modality
-    ]);
-    syncTaxonomy(ss, config, classification, entry.title, entry.docYear);
-    logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.autoAction);
-  } else {
-    out.queueRows.push([
-      entry.title, entry.url, entry.dedupKey, entry.docYear,
-      classification.audience, classification.topic, classification.style,
-      classification.tone, classification.exemplaryQuote, classification.strategicNotes,
-      classification.confidenceScore, 'PENDING_REVIEW', entry.modality
-    ]);
-    logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.queueAction);
+    const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
+    if (isHighConfidence) {
+      out.masterRows.push([
+        entry.title, entry.docYear, classification.audience, classification.topic,
+        classification.style, classification.tone, classification.exemplaryQuote,
+        sourceCol, classification.strategicNotes, entry.modality
+      ]);
+      syncTaxonomy(ss, config, classification, entry.title, entry.docYear);
+      logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.autoAction);
+    } else {
+      out.queueRows.push([
+        entry.title, entry.url, entry.dedupKey, entry.docYear,
+        classification.audience, classification.topic, classification.style,
+        classification.tone, classification.exemplaryQuote, classification.strategicNotes,
+        classification.confidenceScore, 'PENDING_REVIEW', entry.modality
+      ]);
+      logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.queueAction);
+    }
+  } finally {
+    if (!entry.budget || !entry.budget.isTimeExpiring()) {
+      Utilities.sleep(config.RATE_LIMIT_DELAY_MS || 12500);
+    }
   }
 }
 
@@ -1599,55 +1662,63 @@ function scanSentEmails(ss, config, existingIds, options) {
 
   const out = { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
 
-  const listRes = Gmail.Users.Messages.list('me', {
-    q: 'in:sent',
-    maxResults: maxMessages,
-    fields: 'messages(id, threadId)'
-  });
-  const messages = (listRes && listRes.messages) || [];
+  let pageToken = null;
+  do {
+    if (budget && budget.isTimeExpiring()) break;
+    const listParams = {
+      q: 'in:sent',
+      maxResults: maxMessages,
+      fields: 'messages(id, threadId), nextPageToken'
+    };
+    if (pageToken) listParams.pageToken = pageToken;
+    const listRes = Gmail.Users.Messages.list('me', listParams);
+    const messages = (listRes && listRes.messages) || [];
+    pageToken = (listRes && listRes.nextPageToken) || null;
 
-  for (let i = 0; i < messages.length; i++) {
-    const msgId = messages[i].id;
-    const dedupKey = 'gmail:' + msgId;
-    if (!msgId || existingIds.has(dedupKey)) continue;
-    existingIds.add(dedupKey);
-    out.scanned++;
+    for (let i = 0; i < messages.length && out.scanned < maxMessages; i++) {
+      if (budget && budget.isTimeExpiring()) break;
+      const msgId = messages[i].id;
+      const dedupKey = 'gmail:' + msgId;
+      if (!msgId || existingIds.has(dedupKey)) continue;
+      existingIds.add(dedupKey);
+      out.scanned++;
 
-    const fullMsg = Gmail.Users.Messages.get('me', msgId, { format: 'full' });
-    const subject = getGmailHeader(fullMsg, 'Subject') || '(No Subject)';
-    const rawDate = getGmailHeader(fullMsg, 'Date');
-    const msgDate = rawDate ? new Date(rawDate) : new Date();
-    const docYear = isNaN(msgDate.getTime())
-      ? String(new Date().getFullYear())
-      : Utilities.formatDate(msgDate, Session.getScriptTimeZone(), 'yyyy');
-    const msgUrl = 'https://mail.google.com/mail/u/0/#all/' + msgId;
+      const fullMsg = Gmail.Users.Messages.get('me', msgId, { format: 'full' });
+      const subject = getGmailHeader(fullMsg, 'Subject') || '(No Subject)';
+      const rawDate = getGmailHeader(fullMsg, 'Date');
+      const msgDate = rawDate ? new Date(rawDate) : new Date();
+      const docYear = isNaN(msgDate.getTime())
+        ? String(new Date().getFullYear())
+        : Utilities.formatDate(msgDate, Session.getScriptTimeZone(), 'yyyy');
+      const msgUrl = 'https://mail.google.com/mail/u/0/#all/' + msgId;
 
-    if (isExcludedTitlePrefix(subject, config.EXCLUDED_TITLE_PREFIXES)) {
-      out.rejectedRows.push([
-        subject, todayStr, 'Wryen Meek / Automated System', 'Zero-Token Gatekeeper Filter',
-        'Self & Operations', 'Self-Referential Style Artifact / Calendar Auto-Reply',
-        'Structured Reference / Template', 'Functional & Objective',
-        'Excluded by title prefix (calendar auto-reply or self-referential artifact).',
-        msgUrl, 'Excluded [Modality:Email]'
-      ]);
-      continue;
+      if (isExcludedTitlePrefix(subject, config.EXCLUDED_TITLE_PREFIXES)) {
+        out.rejectedRows.push([
+          subject, todayStr, 'Wryen Meek / Automated System', 'Zero-Token Gatekeeper Filter',
+          'Self & Operations', 'Self-Referential Style Artifact / Calendar Auto-Reply',
+          'Structured Reference / Template', 'Functional & Objective',
+          'Excluded by title prefix (calendar auto-reply or self-referential artifact).',
+          msgUrl, 'Excluded [Modality:Email]'
+        ]);
+        continue;
+      }
+
+      const strippedBody = stripEmailBody(extractPlainTextFromGmailMessage(fullMsg));
+      evaluateAndRouteTextEntry(ss, config, {
+        title: subject,
+        url: msgUrl,
+        dedupKey,
+        docYear,
+        modality: 'Email',
+        text: strippedBody,
+        todayStr,
+        budget,
+        shortReasonPrefix: 'Post-strip',
+        autoAction: 'AUTO_INDEXED_EMAIL',
+        queueAction: 'QUEUED_EMAIL'
+      }, out);
     }
-
-    const strippedBody = stripEmailBody(extractPlainTextFromGmailMessage(fullMsg));
-    evaluateAndRouteTextEntry(ss, config, {
-      title: subject,
-      url: msgUrl,
-      dedupKey,
-      docYear,
-      modality: 'Email',
-      text: strippedBody,
-      todayStr,
-      budget,
-      shortReasonPrefix: 'Post-strip',
-      autoAction: 'AUTO_INDEXED_EMAIL',
-      queueAction: 'QUEUED_EMAIL'
-    }, out);
-  }
+  } while (pageToken && out.scanned < maxMessages);
 
   return out;
 }
@@ -1705,11 +1776,16 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     }, out);
   };
 
+  const shouldPreSkipCommentItem = (item) => {
+    if (item.author !== undefined && !isCurrentUserAuthor(item.author, config)) return true;
+    return (item.action || item.content !== undefined) && !String(item.content || '').trim();
+  };
+
   for (let i = 0; i < comments.length; i++) {
     let comment = comments[i];
     if (!comment || comment.deleted) continue;
     const commentKey = 'comment:' + fileId + ':' + comment.id;
-    if (comment.id && !existingIds.has(commentKey) && typeof Drive.Comments.get === 'function') {
+    if (!shouldPreSkipCommentItem(comment) && comment.id && !existingIds.has(commentKey) && typeof Drive.Comments.get === 'function') {
       try {
         const fetched = Drive.Comments.get(fileId, comment.id, {
           fields: 'id, content, deleted, author(me, emailAddress, displayName), createdTime, replies(id, action, content, deleted, author(me, emailAddress, displayName), createdTime)'
@@ -1726,6 +1802,8 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     for (let r = 0; r < replies.length; r++) {
       let reply = replies[r];
       if (!reply || reply.deleted) continue;
+      // Pre-filter non-user authors and empty content/resolve/reopen actions when present on list() output.
+      if (shouldPreSkipCommentItem(reply)) continue;
       const replyKey = 'comment:' + fileId + ':' + comment.id + ':' + reply.id;
       if (reply.id && !existingIds.has(replyKey) && Drive.Replies && typeof Drive.Replies.get === 'function') {
         try {
@@ -1738,7 +1816,6 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
         }
       }
       if (reply.deleted) continue;
-      // Empty resolve/reopen actions are skipped because replyContent is empty.
       const replyContent = String(reply.content || '').trim();
       if (!replyContent) continue;
       handleEntry(replyKey, 'Reply', replyContent, reply.author, reply.createdTime);
