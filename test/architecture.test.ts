@@ -732,4 +732,21 @@ describe("SparkCore Architecture Guardrails", () => {
     expect(match).not.toBeNull();
     expect(match![0]).not.toContain("GmailApp.getUserLabelByName(");
   });
+
+  test("24. Discontinuous Status Update Batching Guard: syncApprovedTagsFromSheet and applyApprovedTaxonomyMerges use getRangeList()", () => {
+    const driveTagging = fs.readFileSync(path.join(repoRoot, "projects/drive-tagging/Code.js"), "utf8");
+    const writingStyle = fs.readFileSync(path.join(repoRoot, "projects/writing-style-index/Code.js"), "utf8");
+
+    const syncTagsStart = driveTagging.indexOf("function syncApprovedTagsFromSheet(");
+    expect(syncTagsStart).toBeGreaterThan(-1);
+    const syncTagsBody = driveTagging.slice(syncTagsStart, driveTagging.indexOf("\nfunction ", syncTagsStart + 1));
+    expect(syncTagsBody).toContain("getRangeList(");
+    expect(syncTagsBody).not.toMatch(/getRange\([^)]*\)\.setValue\(/);
+
+    const mergeStart = writingStyle.indexOf("function applyApprovedTaxonomyMerges(");
+    expect(mergeStart).toBeGreaterThan(-1);
+    const mergeBody = writingStyle.slice(mergeStart, writingStyle.indexOf("\nfunction ", mergeStart + 1));
+    expect(mergeBody).toContain("getRangeList(");
+    expect(mergeBody).not.toMatch(/getRange\([^)]*\)\.setValue\(/);
+  });
 });
