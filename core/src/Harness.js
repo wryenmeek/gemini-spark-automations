@@ -805,8 +805,9 @@ var Harness = (function() {
   }
 
   function resolveControlPlaneSpreadsheetId_(options) {
-    if (options && typeof options.spreadsheetId === "string" && options.spreadsheetId.trim()) {
-      return options.spreadsheetId.trim();
+    if (options && typeof options.spreadsheetId === "string") {
+      const trimmed = options.spreadsheetId.trim();
+      if (trimmed) return trimmed;
     }
     const props = resolvePropertiesStore_(options);
     if (!props || typeof props.getProperty !== "function") {
@@ -936,7 +937,7 @@ var Harness = (function() {
       logWarn_("logRunTelemetry: neither options.sheetKit.batchAppendRows nor sheet.appendRow is available; skipping write.");
       return false;
     } catch (err) {
-      logWarn_("logRunTelemetry: write skipped (" + (entry && entry.status) + "): " + String(err && err.message ? err.message : err));
+      logWarn_("logRunTelemetry: write skipped (" + entry.status + "): " + String(err && err.message ? err.message : err));
       return false;
     }
   }
