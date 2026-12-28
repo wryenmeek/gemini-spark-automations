@@ -1,4 +1,4 @@
-"""QA verification suite for projects/gtd-state-machine/Code.gs."""
+"""QA verification suite for projects/gtd-state-machine/Code.js."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-GTD_CODE = REPO_ROOT / "projects" / "gtd-state-machine" / "Code.gs"
+GTD_CODE = REPO_ROOT / "projects" / "gtd-state-machine" / "Code.js"
 GTD_MANIFEST = REPO_ROOT / "projects" / "gtd-state-machine" / "appsscript.json"
 
 

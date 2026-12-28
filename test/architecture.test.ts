@@ -648,7 +648,7 @@ describe("SparkCore Architecture Guardrails", () => {
   });
 
   test("19. Execution Budget & PAUSED Gate Guard: gtd-state-machine audit runner enforces PAUSED and budget checks", () => {
-    const code = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.gs"), "utf8");
+    const code = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.js"), "utf8");
     const start = code.indexOf("function runWeeklyAudit_(policy)");
     expect(start).toBeGreaterThan(-1);
     const nextFn = code.indexOf("\nfunction ", start + 1);
@@ -666,7 +666,7 @@ describe("SparkCore Architecture Guardrails", () => {
   });
 
   test("20. Telemetry & Alert Wiring Guard: gtd-state-machine audit runner logs Run_Telemetry and raises task alerts", () => {
-    const code = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.gs"), "utf8");
+    const code = fs.readFileSync(path.join(repoRoot, "projects/gtd-state-machine/Code.js"), "utf8");
     const start = code.indexOf("function runWeeklyAudit_(policy)");
     expect(start).toBeGreaterThan(-1);
     const nextFn = code.indexOf("\nfunction ", start + 1);

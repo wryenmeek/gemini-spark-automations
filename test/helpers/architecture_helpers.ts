@@ -57,8 +57,8 @@ export function listProjectDirs(): ProjectDirInfo[] {
       return {
         name: entry.name,
         dir,
-        codePath: path.join(dir, "Code.gs"),
-        relCode: `projects/${entry.name}/Code.gs`,
+        codePath: path.join(dir, "Code.js"),
+        relCode: `projects/${entry.name}/Code.js`,
         manifestPath: path.join(dir, "appsscript.json"),
         relManifest: `projects/${entry.name}/appsscript.json`,
       };

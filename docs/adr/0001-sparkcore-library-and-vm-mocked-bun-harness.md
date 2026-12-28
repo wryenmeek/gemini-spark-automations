@@ -10,7 +10,7 @@ All five container-bound Google Apps Script pipelines share Gemini model fleet m
 ## Decision
 
 1. Package shared utilities as a standalone Apps Script library (`SparkCore` in `core/`) referenced by every production pipeline via `appsscript.json`.
-2. Test `core/src/*.js` and `projects/*/Code.gs` locally using `bun test` with Node `vm.runInContext` execution and mocked Google Workspace globals, paired with architectural parity tests (`test/architecture*.test.ts`).
+2. Test `core/src/*.js` and `projects/*/Code.js` locally using `bun test` with Node `vm.runInContext` execution and mocked Google Workspace globals, paired with architectural parity tests (`test/architecture*.test.ts`).
 
 ## Alternatives Considered
 

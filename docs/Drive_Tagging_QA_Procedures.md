@@ -14,7 +14,7 @@ This document outlines the Quality Assurance (QA) validation checks required to 
 
 ---
 
-## 2. Apps Script Code QA (`Code.gs`)
+## 2. Apps Script Code QA (`Code.js`)
 
 ### Validation Checklist
 - [ ] **Config & Credential Integrity**: Confirm `SPREADSHEET_ID`, `CONFIDENCE_THRESHOLD` (`0.90`), `BATCH_SIZE` (`10`), and `GEMINI_MODEL` (`gemini-2.5-flash`) are properly set, and `GEMINI_API_KEY` is stored in `Script Properties` (`PropertiesService.getScriptProperties()`).
@@ -29,7 +29,7 @@ This document outlines the Quality Assurance (QA) validation checks required to 
 ### Validation Checklist
 - [ ] **Folder Location**: Confirm all system reference documents reside inside the root folder [gemini-spark](https://drive.google.com/drive/folders/1XQyRsEx8gQl8idUv_UhfRMYxS9dIx0tk).
 - [ ] **Hyperlink Validity**: Verify that all markdown links to spreadsheets, Google Docs, and Drive folders are active and clickable.
-- [ ] **Cross-Document Consistency**: Confirm that parameters (`gemini-2.5-flash`, batch sizes, confidence thresholds, JSONL schema format) match across the decision rubric, `Code.gs`, and QA procedures.
+- [ ] **Cross-Document Consistency**: Confirm that parameters (`gemini-2.5-flash`, batch sizes, confidence thresholds, JSONL schema format) match across the decision rubric, `Code.js`, and QA procedures.
 
 ---
 
