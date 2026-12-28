@@ -342,24 +342,24 @@ function buildGtdLabelCache_() {
   return cache;
 }
 
+function getCachedGtdLabel_(name, labelCache) {
+  var hasCache = labelCache && typeof labelCache === 'object';
+  if (hasCache && Object.prototype.hasOwnProperty.call(labelCache, name)) {
+    return labelCache[name];
+  }
+  var label = GmailApp.getUserLabelByName(name);
+  if (hasCache) {
+    labelCache[name] = label;
+  }
+  return label;
+}
+
 /**
  * Applies one GTD/* label while removing any other GTD/* labels (Check 2 mutual exclusion),
  * preserving cross-pipeline labels such as references/pending and references/reviewed.
  */
 function applyExclusiveGtdLabel(thread, targetLabelName, labelCache) {
-  var hasCache = labelCache && typeof labelCache === 'object';
-  var getLabel = function(name) {
-    if (hasCache && Object.prototype.hasOwnProperty.call(labelCache, name)) {
-      return labelCache[name];
-    }
-    var label = GmailApp.getUserLabelByName(name);
-    if (hasCache) {
-      labelCache[name] = label;
-    }
-    return label;
-  };
-
-  var targetLabel = getLabel(targetLabelName);
+  var targetLabel = getCachedGtdLabel_(targetLabelName, labelCache);
   if (!targetLabel) {
     throw new Error('Missing GTD label: ' + targetLabelName);
   }
@@ -367,7 +367,7 @@ function applyExclusiveGtdLabel(thread, targetLabelName, labelCache) {
   for (var i = 0; i < GTD_CONFIG.GTD_LABELS.length; i++) {
     var candidateName = GTD_CONFIG.GTD_LABELS[i];
     if (candidateName !== targetLabelName) {
-      var otherLabel = getLabel(candidateName);
+      var otherLabel = getCachedGtdLabel_(candidateName, labelCache);
       if (otherLabel) {
         thread.removeLabel(otherLabel);
       }
@@ -502,9 +502,7 @@ function processInboxThread_(thread, rules, apiKey, configMap, preloadedMessages
     if (matchedRule.applyLabel) {
       applyExclusiveGtdLabel(thread, matchedRule.targetState, labelCache);
       if (matchedRule.notes.indexOf('Label_113') !== -1 || matchedRule.notes.indexOf('references/pending') !== -1) {
-        var pendingLabel = labelCache && Object.prototype.hasOwnProperty.call(labelCache, GTD_CONFIG.REF_LABELS.PENDING)
-          ? labelCache[GTD_CONFIG.REF_LABELS.PENDING]
-          : GmailApp.getUserLabelByName(GTD_CONFIG.REF_LABELS.PENDING);
+        var pendingLabel = getCachedGtdLabel_(GTD_CONFIG.REF_LABELS.PENDING, labelCache);
         if (pendingLabel) thread.addLabel(pendingLabel);
         ensureGtdTaskForThread(threadId, 'Reference Request: ' + subject, null, 'Matched ' + matchedRule.ruleId);
       }

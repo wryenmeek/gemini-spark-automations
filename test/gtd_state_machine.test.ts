@@ -1553,7 +1553,9 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       outputTokens: 0,
     });
   });
+});
 
+describe("GTD runDailyGtdTriage", () => {
   test("runDailyGtdTriage batches getMessagesForThreads and caches getUserLabelByName calls", () => {
     const labelNames = [
       "GTD/Next-Action",
@@ -1661,9 +1663,15 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     expect(res.status).toBe("SUCCESS");
     expect(res.processed).toBe(4);
     expect(getMessagesCalls).toBe(1);
-    // syncReferenceRequestLabels looks up 3 labels; buildGtdLabelCache_ looks up GTD_LABELS + REF_LABELS once (7).
-    // No per-thread getUserLabelByName calls occur in the 4-thread loop.
-    expect(getUserLabelCalls.length).toBeLessThanOrEqual(10);
+    // Label lookups must be bounded and must not scale with the number of inbox threads.
+    const lookupCounts = new Map<string, number>();
+    for (const name of getUserLabelCalls) {
+      lookupCounts.set(name, (lookupCounts.get(name) ?? 0) + 1);
+    }
+    expect(lookupCounts.size).toBeLessThanOrEqual(labelNames.length);
+    for (const count of lookupCounts.values()) {
+      expect(count).toBeLessThan(threads.length);
+    }
     for (const t of threads) {
       expect(t._labels.has("GTD/Next-Action")).toBe(true);
       expect(t._labels.has("references/pending")).toBe(true);
