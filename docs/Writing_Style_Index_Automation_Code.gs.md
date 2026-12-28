@@ -1235,18 +1235,7 @@ function remediateStyleIndexSheet(ss, config) {
     const seenIds = new Set();
     const duplicateRowIndices = [];
     for (let i = 2; i < rows.length; i++) {
-      const raw = String(rows[i][7] || '').trim();
-      if (!raw) continue;
-      let idKey = '';
-      const gmailUrlMatch = raw.match(/mail\.google\.com\/.*#all\/([-\w]+)/i);
-      if (gmailUrlMatch) {
-        idKey = 'gmail:' + gmailUrlMatch[1];
-      } else if (raw.indexOf('gmail:') === 0 || raw.indexOf('comment:') === 0) {
-        idKey = raw;
-      } else if (raw.startsWith('http')) {
-        const match = raw.match(/[-\w]{25,}/);
-        idKey = match ? match[0] : raw;
-      }
+      const idKey = normalizeCorpusEntryId(rows[i][7]);
       if (idKey) {
         if (seenIds.has(idKey)) {
           duplicateRowIndices.push(i + 1);
@@ -1367,6 +1356,16 @@ function appendRowsInBatch(sheet, rows) {
  * Extracts all processed Google Drive File IDs from URLs or raw ID cells across Master, Review_Queue, and Rejected tabs.
  * Delegates to SparkCore.SheetKit.getIndexedFileIds.
  */
+function normalizeCorpusEntryId(rawValue) {
+  const raw = String(rawValue || '').trim();
+  if (!raw) return '';
+  const gmailUrlMatch = raw.match(/mail\.google\.com\/.*#all\/([-\w]+)/i);
+  if (gmailUrlMatch) return 'gmail:' + gmailUrlMatch[1];
+  if (raw.indexOf('gmail:') === 0 || raw.indexOf('comment:') === 0) return raw;
+  const match = raw.match(/[-\w]{25,}/);
+  return match ? match[0] : raw;
+}
+
 function getIndexedFileIds(ss, config) {
   config = config || DEFAULT_CONFIG;
   const map = [
@@ -1380,20 +1379,8 @@ function getIndexedFileIds(ss, config) {
     if (sheet && sheet.getLastRow() > 1) {
       const vals = sheet.getRange(2, item.col, sheet.getLastRow() - 1, 1).getValues();
       vals.forEach(r => {
-        const raw = String(r[0] || '').trim();
-        if (!raw) return;
-        const gmailUrlMatch = raw.match(/mail\.google\.com\/.*#all\/([-\w]+)/i);
-        if (gmailUrlMatch) {
-          ids.add('gmail:' + gmailUrlMatch[1]);
-          return;
-        }
-        if (raw.indexOf('gmail:') === 0 || raw.indexOf('comment:') === 0) {
-          ids.add(raw);
-          return;
-        }
-        const match = raw.match(/[-\w]{25,}/);
-        if (match) ids.add(match[0]);
-        else ids.add(raw);
+        const idKey = normalizeCorpusEntryId(r[0]);
+        if (idKey) ids.add(idKey);
       });
     }
   });
@@ -1431,7 +1418,8 @@ function stripEmailBody(rawText) {
   }
 
   // 2. Truncate at reply-chain header ("On <date/person> wrote:", including wrapped 2-line form)
-  const replyMatch = /^[ \t]*On\b[\s\S]{0,200}?\bwrote:\s*$/m.exec(text);
+  // Require ',', '@', or a 4-digit year so ordinary prose ("On Tuesday she wrote:") is preserved.
+  const replyMatch = /^[ \t]*On\b(?=[\s\S]{0,200}(?:,|@|\b\d{4}\b))[\s\S]{0,200}?\bwrote:\s*$/m.exec(text);
   if (replyMatch) {
     text = text.slice(0, replyMatch.index);
   }
@@ -1537,7 +1525,14 @@ function evaluateAndRouteTextEntry(ss, config, entry, out) {
   }
 
   out.evaluated++;
-  const classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
+  let classification;
+  try {
+    classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
+  } catch (err) {
+    const kind = typeof classifyGeminiFailure === 'function' ? classifyGeminiFailure(err && err.message ? err.message : String(err)) : 'unknown';
+    Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + String(err && err.message ? err.message : err));
+    return;
+  }
   if (classification.isAiGenerated) {
     out.rejectedRows.push([
       entry.title, entry.todayStr, 'Gemini / GenAI Agent', 'AI-Generated / GenAI Artifact',
