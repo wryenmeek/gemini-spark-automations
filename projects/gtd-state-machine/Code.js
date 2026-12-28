@@ -182,6 +182,8 @@ function runDailyGtdTriage() {
     const staleRefs = findStalePendingReferences(GTD_CONFIG.STALE_DAYS);
 
     const threads = GmailApp.search('in:inbox -in:spam -in:trash', 0, GTD_CONFIG.BATCH_SIZE);
+    const messagesByThread = threads.length > 0 ? (GmailApp.getMessagesForThreads(threads) || []) : [];
+    const labelCache = threads.length > 0 ? buildGtdLabelCache_() : {};
     const executionRows = [];
     const transitionRows = [];
     const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
@@ -192,7 +194,7 @@ function runDailyGtdTriage() {
         break;
       }
       var thread = threads[i];
-      var result = processInboxThread_(thread, rules, apiKey, configMap);
+      var result = processInboxThread_(thread, rules, apiKey, configMap, messagesByThread[i], labelCache);
       if (result && result.executionRow) {
         executionRows.push(result.executionRow);
       }
@@ -315,11 +317,44 @@ function ensureGtdTaskForThread(threadId, title, dueIso, notes) {
 }
 
 /**
+ * Pre-fetches GTD/* and reference labels into a per-run lookup map
+ * to avoid repeated GmailApp.getUserLabelByName() calls inside loops.
+ */
+function buildGtdLabelCache_() {
+  var cache = {};
+  var i;
+  for (i = 0; i < GTD_CONFIG.GTD_LABELS.length; i++) {
+    var gtdName = GTD_CONFIG.GTD_LABELS[i];
+    cache[gtdName] = GmailApp.getUserLabelByName(gtdName);
+  }
+  var refKeys = Object.keys(GTD_CONFIG.REF_LABELS || {});
+  for (i = 0; i < refKeys.length; i++) {
+    var refName = GTD_CONFIG.REF_LABELS[refKeys[i]];
+    if (refName && !Object.prototype.hasOwnProperty.call(cache, refName)) {
+      cache[refName] = GmailApp.getUserLabelByName(refName);
+    }
+  }
+  return cache;
+}
+
+/**
  * Applies one GTD/* label while removing any other GTD/* labels (Check 2 mutual exclusion),
  * preserving cross-pipeline labels such as references/pending and references/reviewed.
  */
-function applyExclusiveGtdLabel(thread, targetLabelName) {
-  var targetLabel = GmailApp.getUserLabelByName(targetLabelName);
+function applyExclusiveGtdLabel(thread, targetLabelName, labelCache) {
+  var hasCache = labelCache && typeof labelCache === 'object';
+  var getLabel = function(name) {
+    if (hasCache && Object.prototype.hasOwnProperty.call(labelCache, name)) {
+      return labelCache[name];
+    }
+    var label = GmailApp.getUserLabelByName(name);
+    if (hasCache) {
+      labelCache[name] = label;
+    }
+    return label;
+  };
+
+  var targetLabel = getLabel(targetLabelName);
   if (!targetLabel) {
     throw new Error('Missing GTD label: ' + targetLabelName);
   }
@@ -327,7 +362,7 @@ function applyExclusiveGtdLabel(thread, targetLabelName) {
   for (var i = 0; i < GTD_CONFIG.GTD_LABELS.length; i++) {
     var candidateName = GTD_CONFIG.GTD_LABELS[i];
     if (candidateName !== targetLabelName) {
-      var otherLabel = GmailApp.getUserLabelByName(candidateName);
+      var otherLabel = getLabel(candidateName);
       if (otherLabel) {
         thread.removeLabel(otherLabel);
       }
@@ -449,8 +484,8 @@ function callGeminiDecisionsApi(emailText, apiKey) {
 /**
  * Processes a single inbox thread through Tier 1 -> Tier 2 Decisions API.
  */
-function processInboxThread_(thread, rules, apiKey, configMap) {
-  var messages = (GmailApp.getMessagesForThreads([thread])[0] || []);
+function processInboxThread_(thread, rules, apiKey, configMap, preloadedMessages, labelCache) {
+  var messages = preloadedMessages || (GmailApp.getMessagesForThreads([thread])[0] || []);
   var latest = messages[messages.length - 1];
   var threadId = thread.getId();
   var subject = latest.getSubject();
@@ -460,9 +495,11 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
   var matchedRule = matchSenderRule(latest, rules);
   if (matchedRule) {
     if (matchedRule.applyLabel) {
-      applyExclusiveGtdLabel(thread, matchedRule.targetState);
+      applyExclusiveGtdLabel(thread, matchedRule.targetState, labelCache);
       if (matchedRule.notes.indexOf('Label_113') !== -1 || matchedRule.notes.indexOf('references/pending') !== -1) {
-        var pendingLabel = GmailApp.getUserLabelByName(GTD_CONFIG.REF_LABELS.PENDING);
+        var pendingLabel = labelCache && Object.prototype.hasOwnProperty.call(labelCache, GTD_CONFIG.REF_LABELS.PENDING)
+          ? labelCache[GTD_CONFIG.REF_LABELS.PENDING]
+          : GmailApp.getUserLabelByName(GTD_CONFIG.REF_LABELS.PENDING);
         if (pendingLabel) thread.addLabel(pendingLabel);
         ensureGtdTaskForThread(threadId, 'Reference Request: ' + subject, null, 'Matched ' + matchedRule.ruleId);
       }
@@ -530,7 +567,7 @@ function processInboxThread_(thread, rules, apiKey, configMap) {
     }
   }
 
-  applyExclusiveGtdLabel(thread, targetState);
+  applyExclusiveGtdLabel(thread, targetState, labelCache);
   if (decision.requires_google_task || (fallback && fallback.requires_google_task)) {
     var taskTitle = (fallback && fallback.task_title) || subject;
     ensureGtdTaskForThread(threadId, taskTitle, null, 'From: ' + sender);
