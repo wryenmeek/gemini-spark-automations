@@ -161,7 +161,7 @@ def _col_index_to_a1(index: int) -> str:
     return result
 
 
-def _project_drive_docs(
+def _project_drive_docs(  # noqa: PLR0913, PLR0917
     manifest: dict[str, Any],
     root: Path,
     gateway: WorkspaceGateway,
@@ -355,7 +355,7 @@ def _sync_pipeline_registry(
             )
 
 
-def run_projection(
+def run_projection(  # noqa: PLR0913, PLR0917
     gateway: WorkspaceGateway,
     root: Path = REPO_ROOT,
     manifest: dict[str, Any] | None = None,
