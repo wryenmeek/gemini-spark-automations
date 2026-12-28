@@ -76,6 +76,16 @@ flowchart TD
   3. **150 DPI Single-Page Raster Fallback:** Intercepts high-DPI uncompressed bitmap foldouts and maps (>13.5 MB single page) and re-encodes them via PyMuPDF image insertion at 150 DPI, compressing 22 MB foldouts down to 1.5–4.0 MB.
   4. **Dynamic Drive Hierarchy Routing:** Discovers or creates a dedicated `Extracted_Chapters` subfolder in each source folder and uploads the generated sub-PDFs with 1.2s courteous delay and exponential backoff retry for quota safety.
 
+### E. Session-Level Token Budget Safeguards (`GeminiFleet`)
+* **The Principle:** Pair runtime execution budgets (`Harness.createExecutionBudget`) with optional session-level token caps so batch pipelines fail closed or stop gracefully before exhausting Gemini API quota.
+* **Unbounded Default:** `GeminiFleet` passively accumulates run-level token usage (including `thoughtsTokenCount` in output) via `SparkCore.getSessionTokenUsage()` with no cap enforced unless configured.
+* **Configuration Conventions** (coercion and usage fields live in `core/src/GeminiFleet.js`: `createTokenBudget` / `_normalizeTokenLimit`):
+  1. **Run-level cap:** Call `SparkCore.resetSessionTokenBudget(maxTokens)`. Gotcha for `PropertiesService` strings: `""`, `NaN`, or `null` stay unbounded, whereas `0` or negative immediately blocks.
+  2. **Isolated tracker:** Create a scoped budget with `const budget = SparkCore.createTokenBudget(maxTokens)` and pass `{ tokenBudget: budget }` in `callGeminiAPI` / `callDecisionsAPI` options. Passing `{ maxTokensPerSession }` or `{ maxTokens }` in call options does **not** create an isolated tracker or cap a single call's tokens; it sets or tightens (`Math.min`) the cumulative cap checked against `totalTokens` on the active tracker (the shared session tracker unless `tokenBudget` is also provided).
+  3. **Structured halt on exhaustion:** Once `totalTokens >= maxTokens`, no network request is issued:
+     - `callGeminiAPI`: returns `null` by default, invokes `options.onBudgetExceeded(info)` when provided, or throws an `Error` with `code: "TOKEN_BUDGET_EXCEEDED"` when `options.throwOnFailure` is `true`.
+     - `callDecisionsAPI`: returns `{ ok: false, reason: "TOKEN_BUDGET_EXCEEDED", usage }`.
+
 ---
 
 ## 3. Google Workspace Runtime Traps & Concrete Fixes

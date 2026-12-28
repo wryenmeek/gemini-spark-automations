@@ -55,6 +55,176 @@ var GeminiFleet = (function() {
   // Gemini Decisions API (`/v1beta/decisions`) model: classification answers with 0 output tokens.
   const DECISIONS_MODEL = "gemini-decision-1";
 
+  function _normalizeTokenCount(val) {
+    if (typeof val !== "number" || !isFinite(val) || val < 0) return 0;
+    return Math.floor(val);
+  }
+
+  function _normalizeTokenLimit(maxTokens) {
+    let raw = maxTokens;
+    if (raw && typeof raw === "object") {
+      raw = raw.maxTokens !== undefined ? raw.maxTokens : raw.maxTokensPerSession;
+    }
+    if (raw === undefined || raw === null || raw === Infinity) return null;
+    if (typeof raw === "string") {
+      if (raw.trim() === "") return null;
+      raw = Number(raw);
+    }
+    if (typeof raw !== "number" || isNaN(raw) || raw === Infinity) return null;
+    if (raw < 0) return 0;
+    return Math.floor(raw);
+  }
+
+  function _extractUsageCounts(usageMetadata) {
+    if (!usageMetadata || typeof usageMetadata !== "object") {
+      return { promptTokens: 0, outputTokens: 0, totalTokens: 0 };
+    }
+    const promptTokens = _normalizeTokenCount(
+      usageMetadata.promptTokenCount !== undefined
+        ? usageMetadata.promptTokenCount
+        : (usageMetadata.promptTokens !== undefined ? usageMetadata.promptTokens : usageMetadata.inputTokens)
+    );
+    const candidateTokens = _normalizeTokenCount(
+      usageMetadata.candidatesTokenCount !== undefined
+        ? usageMetadata.candidatesTokenCount
+        : (usageMetadata.outputTokenCount !== undefined ? usageMetadata.outputTokenCount : usageMetadata.outputTokens)
+    );
+    const thoughtsTokens = _normalizeTokenCount(usageMetadata.thoughtsTokenCount);
+    const outputTokens = candidateTokens + thoughtsTokens;
+    const rawTotal = usageMetadata.totalTokenCount !== undefined
+      ? usageMetadata.totalTokenCount
+      : usageMetadata.totalTokens;
+    const totalTokens = Math.max(_normalizeTokenCount(rawTotal), promptTokens + outputTokens);
+
+    return {
+      promptTokens: promptTokens,
+      outputTokens: outputTokens,
+      totalTokens: totalTokens
+    };
+  }
+
+  /**
+   * Creates an isolated token budget tracker for a batch run or agent session.
+   * Mirrors Harness.createExecutionBudget: pass null/undefined for unbounded tracking,
+   * or a non-negative token limit (number, numeric string, or { maxTokens / maxTokensPerSession }).
+   */
+  function createTokenBudget(maxTokens) {
+    let limit = _normalizeTokenLimit(maxTokens);
+    let promptTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
+    let callCount = 0;
+
+    function resolveEffectiveLimit(overrideLimit) {
+      if (overrideLimit === undefined) return limit;
+      const normalized = _normalizeTokenLimit(overrideLimit);
+      if (normalized === null) return limit;
+      if (limit === null) return normalized;
+      return Math.min(limit, normalized);
+    }
+
+    function getUsage(overrideLimit) {
+      const effectiveLimit = resolveEffectiveLimit(overrideLimit);
+      const exceeded = effectiveLimit !== null && totalTokens >= effectiveLimit;
+      return {
+        promptTokens: promptTokens,
+        outputTokens: outputTokens,
+        totalTokens: totalTokens,
+        callCount: callCount,
+        maxTokens: effectiveLimit,
+        remainingTokens: effectiveLimit === null ? null : Math.max(0, effectiveLimit - totalTokens),
+        exceeded: exceeded
+      };
+    }
+
+    return {
+      record: function(usageMetadata) {
+        const counts = _extractUsageCounts(usageMetadata);
+        promptTokens += counts.promptTokens;
+        outputTokens += counts.outputTokens;
+        totalTokens += counts.totalTokens;
+        callCount += 1;
+        return getUsage();
+      },
+      isExceeded: function(overrideLimit) {
+        const effectiveLimit = resolveEffectiveLimit(overrideLimit);
+        return effectiveLimit !== null && totalTokens >= effectiveLimit;
+      },
+      getUsage: getUsage,
+      setLimit: function(nextMaxTokens) {
+        limit = _normalizeTokenLimit(nextMaxTokens);
+        return getUsage();
+      },
+      reset: function(nextMaxTokens) {
+        promptTokens = 0;
+        outputTokens = 0;
+        totalTokens = 0;
+        callCount = 0;
+        if (arguments.length > 0) {
+          limit = _normalizeTokenLimit(nextMaxTokens);
+        }
+        return getUsage();
+      }
+    };
+  }
+
+  const sessionTokenBudget = createTokenBudget(null);
+
+  /**
+   * Returns a snapshot of cumulative token usage for the current GeminiFleet run.
+   */
+  function getSessionTokenUsage() {
+    return sessionTokenBudget.getUsage();
+  }
+
+  /**
+   * Resets cumulative session token counters to zero and sets an optional budget cap.
+   * Omit maxTokens (or pass null) to keep unbounded default behavior.
+   */
+  function resetSessionTokenBudget(maxTokens) {
+    return sessionTokenBudget.reset(arguments.length > 0 ? maxTokens : null);
+  }
+
+  function _resolveTokenBudget(options) {
+    if (
+      options &&
+      options.tokenBudget &&
+      typeof options.tokenBudget.isExceeded === "function" &&
+      typeof options.tokenBudget.record === "function" &&
+      typeof options.tokenBudget.getUsage === "function"
+    ) {
+      return options.tokenBudget;
+    }
+    return sessionTokenBudget;
+  }
+
+  function _getOverrideTokenLimit(options) {
+    if (!options) return undefined;
+    if (options.maxTokensPerSession !== undefined) return options.maxTokensPerSession;
+    if (options.maxTokens !== undefined) return options.maxTokens;
+    return undefined;
+  }
+
+  function _checkTokenBudgetExceeded(activeBudget, options) {
+    const overrideLimit = _getOverrideTokenLimit(options);
+    if (!activeBudget.isExceeded(overrideLimit)) return false;
+    const usage = activeBudget.getUsage(overrideLimit);
+    const reason = "Session token budget exceeded (" + usage.totalTokens + " / " + usage.maxTokens + " tokens used).";
+    if (typeof Logger !== "undefined") {
+      Logger.log("[TOKEN_BUDGET_EXCEEDED] " + reason + " Stopping further model calls.");
+    }
+    if (options && options.throwOnFailure) {
+      const err = new Error(reason);
+      err.code = "TOKEN_BUDGET_EXCEEDED";
+      err.usage = usage;
+      throw err;
+    }
+    if (options && typeof options.onBudgetExceeded === "function") {
+      options.onBudgetExceeded({ error: "TOKEN_BUDGET_EXCEEDED", reason: reason, usage: usage });
+    }
+    return true;
+  }
+
   /**
    * Distinguishes daily quota exhaustion (RPD) from per-minute transient limits (RPM).
    */
@@ -366,10 +536,15 @@ var GeminiFleet = (function() {
   }
 
   /**
-   * Calls the Gemini API with dynamic model ladder rotation, exponential backoff, and daily limit tracking.
+   * Calls the Gemini API with dynamic model ladder rotation, exponential backoff, daily limit tracking,
+   * and optional session-level token budget enforcement.
    */
   function callGeminiAPI(payload, apiKey, modelOrLadder, options) {
     options = options || {};
+    const activeBudget = _resolveTokenBudget(options);
+    const preflightStop = _checkTokenBudgetExceeded(activeBudget, options);
+    if (preflightStop) return null;
+
     const ladder = getDynamicModelLadder(apiKey, modelOrLadder);
     if (typeof Logger !== "undefined") {
       Logger.log("[MODEL_LADDER_ACTIVE] Running with active ladder (" + ladder.length + " models): [" + ladder.join(" -> ") + "]");
@@ -384,6 +559,9 @@ var GeminiFleet = (function() {
         }
         return null;
       }
+
+      const iterationStop = _checkTokenBudgetExceeded(activeBudget, options);
+      if (iterationStop) return null;
 
       const rawModel = ladder[i];
       const model = String(rawModel || "").replace(/^models\//, "");
@@ -477,6 +655,7 @@ var GeminiFleet = (function() {
         }
 
         const json = JSON.parse(responseText);
+        activeBudget.record(json && json.usageMetadata);
 
         // Fast-exit on safety, recitation, or blocklist blocks
         const candidate = json.candidates && json.candidates[0];
@@ -550,6 +729,10 @@ var GeminiFleet = (function() {
     const model = String(options.model || DECISIONS_MODEL).trim().replace(/^models\//, "");
     if (!apiKey) return { ok: false, reason: "NO_API_KEY" };
     if (!questions || typeof questions !== "object") return { ok: false, reason: "NO_QUESTIONS" };
+    const activeBudget = _resolveTokenBudget(options);
+    if (_checkTokenBudgetExceeded(activeBudget, Object.assign({}, options, { throwOnFailure: false }))) {
+      return { ok: false, reason: "TOKEN_BUDGET_EXCEEDED", usage: activeBudget.getUsage(_getOverrideTokenLimit(options)) };
+    }
     if (isModelDailyExhausted(model)) return { ok: false, reason: "DAILY_QUOTA_BANNED" };
     if (typeof UrlFetchApp === "undefined") return { ok: false, reason: "NO_URLFETCH" };
 
@@ -583,12 +766,14 @@ var GeminiFleet = (function() {
       if (!results || typeof results !== "object") {
         return { ok: false, reason: "MALFORMED_RESPONSE", status: code };
       }
+      const usageObj = json && json.usage && typeof json.usage === "object" ? json.usage : {};
+      activeBudget.record(usageObj);
       return {
         ok: true,
         model: model,
         latencyMs: Date.now() - start,
         results: results,
-        usage: json && json.usage && typeof json.usage === "object" ? json.usage : {}
+        usage: usageObj
       };
     } catch (e) {
       if (typeof Logger !== "undefined") {
@@ -635,7 +820,10 @@ var GeminiFleet = (function() {
     clearModelBans: clearModelBans,
     discoverAvailableModels: discoverAvailableModels,
     getDynamicModelLadder: getDynamicModelLadder,
-    callGeminiAPI: callGeminiAPI
+    callGeminiAPI: callGeminiAPI,
+    createTokenBudget: createTokenBudget,
+    getSessionTokenUsage: getSessionTokenUsage,
+    resetSessionTokenBudget: resetSessionTokenBudget
   };
 })();
 
