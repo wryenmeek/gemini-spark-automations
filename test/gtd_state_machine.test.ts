@@ -2,6 +2,15 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "fs";
 import * as path from "path";
 import * as vm from "vm";
+import {
+  createCacheServiceMock,
+  createGeminiCandidateResponse,
+  createHttpResponse,
+  createLoggerMock,
+  createPropertiesServiceMock,
+  createUrlFetchAppMock,
+  createUtilitiesMock,
+} from "./helpers/gas_mocks";
 
 const projectsDir = path.join(import.meta.dir, "..", "projects");
 const coreDir = path.join(import.meta.dir, "..", "core", "src");
@@ -21,29 +30,13 @@ for (const file of coreFiles) {
 
 function loadGtdContext(mocks: Record<string, any> = {}) {
   const code = fs.readFileSync(path.join(projectsDir, "gtd-state-machine", "Code.js"), "utf-8");
-  const logs: string[] = [];
+  const logger = createLoggerMock();
 
   const context: Record<string, any> = {
-    Logger: { log: (msg: string) => logs.push(msg) },
-    Utilities: {
-      formatDate: (d: Date, _tz: string, fmt: string) =>
-        fmt === "yyyy-MM-dd" ? d.toISOString().slice(0, 10) : d.toISOString().slice(0, 4),
-      sleep: () => {},
-    },
-    CacheService: {
-      getScriptCache: () => ({
-        get: () => null,
-        put: () => {},
-        remove: () => {},
-      }),
-    },
-    PropertiesService: {
-      getScriptProperties: () => ({
-        getProperty: (k: string) => (k === "GEMINI_API_KEY" ? "fake_key" : null),
-        setProperty: () => {},
-        deleteProperty: () => {},
-      }),
-    },
+    Logger: logger,
+    Utilities: createUtilitiesMock(),
+    CacheService: createCacheServiceMock(),
+    PropertiesService: createPropertiesServiceMock({ GEMINI_API_KEY: "fake_key" }),
     console,
     Date,
     Set,
@@ -67,7 +60,7 @@ function loadGtdContext(mocks: Record<string, any> = {}) {
     vm.runInContext(coreCodeMap[file]!, context);
   }
   vm.runInContext(code, context);
-  return { context, logs };
+  return { context, logs: logger.logs };
 }
 
 describe("GTD State Machine (projects/gtd-state-machine/Code.js)", () => {
@@ -1122,48 +1115,32 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
       const insertedEvents: any[] = [];
       let fleetFetchOpts: any = null;
       const { context } = loadGtdContext({
-        UrlFetchApp: {
-          fetch: (url: string, opts?: any) => {
-            if (url.includes("/v1beta/decisions")) {
-              return {
-                getResponseCode: () => 200,
-                getContentText: () => JSON.stringify({
-                  answers: {
-                    gtd_state: {
-                      type: "choice",
-                      choice: "next_action",
-                      confidence: 0.55,
-                      probabilities: { next_action: 0.55 },
-                    },
-                  },
-                }),
-              };
-            }
-            if (url.includes(":generateContent")) {
-              fleetFetchOpts = opts;
-              return {
-                getResponseCode: () => 200,
-                getContentText: () => JSON.stringify({
-                  candidates: [{
-                    content: {
-                      parts: [{
-                        text: JSON.stringify({
-                          gtd_state: "scheduled",
-                          requires_google_task: false,
-                          requires_calendar_event: true,
-                          event_title: "Kickoff Call",
-                          event_start: "2026-12-27T16:00:00Z",
-                          event_end: "2026-12-27T16:30:00Z",
-                        }),
-                      }],
-                    },
-                  }],
-                }),
-              };
-            }
-            return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ models: [] }) };
-          },
-        },
+        UrlFetchApp: createUrlFetchAppMock((url, opts) => {
+          if (url.includes("/v1beta/decisions")) {
+            return createHttpResponse(200, {
+              answers: {
+                gtd_state: {
+                  type: "choice",
+                  choice: "next_action",
+                  confidence: 0.55,
+                  probabilities: { next_action: 0.55 },
+                },
+              },
+            });
+          }
+          if (url.includes(":generateContent")) {
+            fleetFetchOpts = opts;
+            return createGeminiCandidateResponse({
+              gtd_state: "scheduled",
+              requires_google_task: false,
+              requires_calendar_event: true,
+              event_title: "Kickoff Call",
+              event_start: "2026-12-27T16:00:00Z",
+              event_end: "2026-12-27T16:30:00Z",
+            });
+          }
+          return createHttpResponse(200, { models: [] });
+        }),
         GmailApp: {
           getUserLabelByName: (name: string) => ({ getName: () => name }),
           createLabel: (name: string) => ({ getName: () => name }),
@@ -1446,41 +1423,35 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     let capturedOpts: any = null;
 
     const { context } = loadGtdContext({
-      UrlFetchApp: {
-        fetch: (url: string, opts: any) => {
-          capturedUrl = url;
-          capturedOpts = opts;
-          return {
-            getResponseCode: () => 200,
-            getContentText: () =>
-              JSON.stringify({
-                answers: {
-                  gtd_state: {
-                    type: "choice",
-                    choice: "done",
-                    confidence: 0.96,
-                    probabilities: { done: 0.96, someday: 0.03, next_action: 0.01 },
-                  },
-                  requires_calendar_event: {
-                    type: "noul",
-                    noul: 0.02,
-                    confidence: 0.98,
-                  },
-                  requires_google_task: {
-                    type: "noul",
-                    noul: 0.05,
-                    confidence: 0.95,
-                  },
-                },
-                usage: {
-                  total_input_tokens: 412,
-                  total_output_tokens: 0,
-                  total_tokens: 412,
-                },
-              }),
-          };
-        },
-      },
+      UrlFetchApp: createUrlFetchAppMock((url, opts) => {
+        capturedUrl = url;
+        capturedOpts = opts;
+        return createHttpResponse(200, {
+          answers: {
+            gtd_state: {
+              type: "choice",
+              choice: "done",
+              confidence: 0.96,
+              probabilities: { done: 0.96, someday: 0.03, next_action: 0.01 },
+            },
+            requires_calendar_event: {
+              type: "noul",
+              noul: 0.02,
+              confidence: 0.98,
+            },
+            requires_google_task: {
+              type: "noul",
+              noul: 0.05,
+              confidence: 0.95,
+            },
+          },
+          usage: {
+            total_input_tokens: 412,
+            total_output_tokens: 0,
+            total_tokens: 412,
+          },
+        });
+      }),
     });
 
     const res = context.callGeminiDecisionsApi("Subject: Monthly statement", "test_api_key");
@@ -1510,12 +1481,9 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
 
   test("callGeminiDecisionsApi throws descriptive error on non-200 response", () => {
     const { context } = loadGtdContext({
-      UrlFetchApp: {
-        fetch: () => ({
-          getResponseCode: () => 404,
-          getContentText: () => '{"error":{"code":404,"message":"Not Found"}}',
-        }),
-      },
+      UrlFetchApp: createUrlFetchAppMock(() =>
+        createHttpResponse(404, '{"error":{"code":404,"message":"Not Found"}}'),
+      ),
     });
 
     expect(() => context.callGeminiDecisionsApi("Test email", "test_api_key")).toThrow(
@@ -1524,30 +1492,15 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
   });
 
   test("callGeminiDecisionsApi handles daily quota 429 by banning model and skipping repeat fetch", () => {
-    let fetchCount = 0;
-    const cache = new Map<string, string>();
+    const urlFetchApp = createUrlFetchAppMock(() =>
+      createHttpResponse(
+        429,
+        '{"error":{"code":429,"message":"You exceeded your daily quota (GenerateRequestsPerDayPerProjectPerModel)"}}',
+      ),
+    );
     const { context } = loadGtdContext({
-      CacheService: {
-        getScriptCache: () => ({
-          get: (k: string) => cache.get(k) ?? null,
-          put: (k: string, v: string) => {
-            cache.set(k, v);
-          },
-          remove: (k: string) => {
-            cache.delete(k);
-          },
-        }),
-      },
-      UrlFetchApp: {
-        fetch: () => {
-          fetchCount++;
-          return {
-            getResponseCode: () => 429,
-            getContentText: () =>
-              '{"error":{"code":429,"message":"You exceeded your daily quota (GenerateRequestsPerDayPerProjectPerModel)"}}',
-          };
-        },
-      },
+      CacheService: createCacheServiceMock(),
+      UrlFetchApp: urlFetchApp,
     });
 
     expect(() => context.callGeminiDecisionsApi("First email", "test_api_key")).toThrow(
@@ -1556,7 +1509,7 @@ describe("GTD runWeeklySubscriptionAudit (Subscription_Audit)", () => {
     expect(() => context.callGeminiDecisionsApi("Second email", "test_api_key")).toThrow(
       "Decisions API failed [DAILY_QUOTA_BANNED]"
     );
-    expect(fetchCount).toBe(1);
+    expect(urlFetchApp.calls.length).toBe(1);
   });
 
   test("callGeminiDecisionsApi delegates to SparkCore.callDecisionsAPI and preserves noul thresholds", () => {

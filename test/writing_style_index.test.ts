@@ -2,6 +2,16 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "fs";
 import * as path from "path";
 import * as vm from "vm";
+import {
+  createCacheServiceMock,
+  createGeminiCandidateResponse,
+  createHttpResponse,
+  createLoggerMock,
+  createPropertiesServiceMock,
+  createSessionMock,
+  createUrlFetchAppMock,
+  createUtilitiesMock,
+} from "./helpers/gas_mocks";
 
 /**
  * Writing Style Index regression suite.
@@ -214,23 +224,17 @@ function classification(overrides: Record<string, any> = {}) {
 
 /** Gemini endpoint fake: answers per document title, or with an HTTP error status. */
 function geminiFake(byTitle: Record<string, any>, calls: string[] = []) {
-  return {
-    fetch: (_url: string, opts: any) => {
-      const body = JSON.parse(opts.payload);
-      const text: string = body.contents?.[0]?.parts?.[0]?.text || "";
-      const title = (text.match(/^Document Title: (.*)$/m) || [])[1] || "";
-      calls.push(title);
-      const answer = byTitle[title];
-      if (answer && typeof answer.status === "number") {
-        return { getResponseCode: () => answer.status, getContentText: () => answer.body || "" };
-      }
-      return {
-        getResponseCode: () => 200,
-        getContentText: () =>
-          JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(answer || classification()) }] } }] }),
-      };
-    },
-  };
+  return createUrlFetchAppMock((_url: string, opts?: Record<string, any>) => {
+    const body = JSON.parse(opts?.payload);
+    const text: string = body.contents?.[0]?.parts?.[0]?.text || "";
+    const title = (text.match(/^Document Title: (.*)$/m) || [])[1] || "";
+    calls.push(title);
+    const answer = byTitle[title];
+    if (answer && typeof answer.status === "number") {
+      return createHttpResponse(answer.status, answer.body || "");
+    }
+    return createGeminiCandidateResponse(answer || classification());
+  });
 }
 
 type TriggerEntry = { handler: string; afterMs?: number; deleted?: boolean };
@@ -246,16 +250,16 @@ interface LoadOptions {
 }
 
 function loadWritingStyle(opts: LoadOptions = {}) {
-  const logs: string[] = [];
-  const props: Record<string, string> = {
+  const logger = createLoggerMock();
+  const propertiesService = createPropertiesServiceMock({
     GEMINI_API_KEY: "fake_key",
     GEMINI_MODEL_LADDER: "gemini-test-flash",
     SHEET_REMEDIATED_V2_2: "true",
     // These tests cover full extraction; test/decision_prescreen.test.ts covers the Rule 1 pre-screen.
     RULE1_DECISIONS_PRESCREEN: "off",
     ...(opts.props || {}),
-  };
-  const cache: Record<string, string> = {};
+  });
+  const cacheService = createCacheServiceMock();
   const triggers: TriggerEntry[] = opts.triggers || [];
   const files = opts.files || [];
   const historical = opts.historicalFiles || [];
@@ -268,40 +272,11 @@ function loadWritingStyle(opts: LoadOptions = {}) {
   };
 
   const context: Record<string, any> = {
-    Logger: { log: (m: string) => logs.push(String(m)) },
-    Utilities: {
-      formatDate: (d: Date, _tz: string, fmt: string) =>
-        fmt === "yyyy" ? d.toISOString().slice(0, 4) : d.toISOString().slice(0, 10),
-      sleep: () => {},
-    },
-    CacheService: {
-      getScriptCache: () => ({
-        get: (k: string) => cache[k] ?? null,
-        put: (k: string, v: string) => {
-          cache[k] = v;
-        },
-        remove: (k: string) => {
-          delete cache[k];
-        },
-      }),
-    },
-    PropertiesService: {
-      getScriptProperties: () => ({
-        getProperty: (k: string) => (k in props ? props[k] : null),
-        setProperty: (k: string, v: string) => {
-          props[k] = String(v);
-        },
-        deleteProperty: (k: string) => {
-          delete props[k];
-        },
-        getProperties: () => ({ ...props }),
-      }),
-    },
-    Session: {
-      getScriptTimeZone: () => "UTC",
-      getActiveUser: () => ({ getEmail: () => OWNER }),
-      getEffectiveUser: () => ({ getEmail: () => OWNER }),
-    },
+    Logger: logger,
+    Utilities: createUtilitiesMock(),
+    CacheService: cacheService,
+    PropertiesService: propertiesService,
+    Session: createSessionMock({ timeZone: "UTC", email: OWNER }),
     MimeType: {
       GOOGLE_DOCS: "application/vnd.google-apps.document",
       GOOGLE_SLIDES: "application/vnd.google-apps.presentation",
@@ -381,7 +356,7 @@ function loadWritingStyle(opts: LoadOptions = {}) {
   vm.createContext(context);
   if (opts.withCore !== false) for (const src of coreSources) vm.runInContext(src, context);
   vm.runInContext(codeSource, context);
-  return { context, logs, props, triggers, searchQueries };
+  return { context, logs: logger.logs, props: propertiesService.store, triggers, searchQueries };
 }
 
 /** Reads the column contract that Code.js declares (vm `const` bindings are not context properties). */
@@ -1024,11 +999,11 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
         return clock;
       }
     }
-    const fetch = (url: string) => {
+    const urlFetchApp = createUrlFetchAppMock((url) => {
       clock += 300000; // first model burns the whole 240s budget, then fails
       expect(url).toContain("model-one");
-      return { getResponseCode: () => 500, getContentText: () => "Internal error" };
-    };
+      return createHttpResponse(500, "Internal error");
+    });
     const { context, props, logs } = loadWritingStyle({
       ss,
       historicalFiles: [
@@ -1037,7 +1012,7 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
       ],
       triggers,
       props: { GEMINI_MODEL_LADDER: "model-one,model-two" },
-      mocks: { Date: ClockDate, UrlFetchApp: { fetch } },
+      mocks: { Date: ClockDate, UrlFetchApp: urlFetchApp },
     });
     context.scanAndIndexWritingSamples();
     expect(logs.some((l) => l.startsWith("[HALT] Gemini quota exhausted"))).toBe(false);
@@ -1211,15 +1186,15 @@ describe("Writing Style Index — Phase 1 backfill cursor & continuation", () =>
 
   test("a network exception from UrlFetchApp is transient and never counts against the file", () => {
     let n = 0;
-    const fetch = (_url: string, opts: any) => {
+    const urlFetchApp = createUrlFetchAppMock((_url, opts) => {
       n++;
       if (n === 2) throw new Error("Exception: Address unavailable: https://generativelanguage.googleapis.com");
       return geminiFake({}).fetch(_url, opts);
-    };
+    });
     const { ss, triggers } = setup();
     const { context, props, logs } = loadWritingStyle({
       ss, files: essays("DELTA", 3), triggers, props: { LAST_RUN_TIMESTAMP: "2026-12-01T00:00:00.000Z" },
-      mocks: { UrlFetchApp: { fetch } },
+      mocks: { UrlFetchApp: urlFetchApp },
     });
     context.scanAndIndexWritingSamples();
     expect(props.CLASSIFICATION_FAILURES).toBeUndefined();
