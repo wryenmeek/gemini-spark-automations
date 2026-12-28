@@ -56,6 +56,10 @@ var GeminiFleet = (function() {
   const DECISIONS_MODEL = "gemini-decision-1";
   const DECISIONS_MODEL_V2 = "gemini-decision-2";
 
+  function _normalizeModelName(name) {
+    return String(name || "").trim().replace(/^models\//, "");
+  }
+
   function _normalizeTokenCount(val) {
     if (typeof val !== "number" || !isFinite(val) || val < 0) return 0;
     return Math.floor(val);
@@ -740,11 +744,11 @@ var GeminiFleet = (function() {
     }
     if (typeof UrlFetchApp === "undefined") return { ok: false, reason: "NO_URLFETCH" };
 
-    const primaryModel = String(options.model || DECISIONS_MODEL).trim().replace(/^models\//, "");
+    const primaryModel = _normalizeModelName(options.model || DECISIONS_MODEL);
     const rawFallback = options.fallbackModel !== undefined
       ? options.fallbackModel
       : (primaryModel === DECISIONS_MODEL_V2 ? DECISIONS_MODEL : null);
-    const fallbackModel = rawFallback ? String(rawFallback).trim().replace(/^models\//, "") : null;
+    const fallbackModel = rawFallback ? _normalizeModelName(rawFallback) : null;
     const candidates = fallbackModel && fallbackModel !== primaryModel
       ? [primaryModel, fallbackModel]
       : [primaryModel];

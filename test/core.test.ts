@@ -571,6 +571,98 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(context.GeminiFleet.isModelDailyExhausted("gemini-decision-2")).toBe(true);
       expect(context.GeminiFleet.isModelDailyExhausted("gemini-decision-1")).toBe(false);
     });
+
+    test("callDecisionsAPI skips a pre-banned primary model when a fallback is available", () => {
+      const requestedModels: string[] = [];
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: (_url: string, opts: { payload: string }) => {
+            requestedModels.push(JSON.parse(opts.payload).model);
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify({ answers: { q1: { choice: "yes", confidence: 0.9 } }, usage: {} }),
+            };
+          },
+        },
+      });
+
+      const questions = { q1: { type: "choice", options: [{ id: "yes" }, { id: "no" }] } };
+      context.GeminiFleet.markModelDailyExhausted("gemini-decision-2");
+
+      const res = context.GeminiFleet.callDecisionsAPI("input", questions, "test_key", {
+        model: "gemini-decision-2",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.model).toBe("gemini-decision-1");
+      expect(requestedModels).toEqual(["gemini-decision-1"]);
+    });
+
+    test("callDecisionsAPI disables fallback when options.fallbackModel is explicitly null", () => {
+      const requestedModels: string[] = [];
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: (_url: string, opts: { payload: string }) => {
+            requestedModels.push(JSON.parse(opts.payload).model);
+            return {
+              getResponseCode: () => 404,
+              getContentText: () => "Model not found",
+            };
+          },
+        },
+      });
+
+      const questions = { q1: { type: "choice", options: [{ id: "yes" }, { id: "no" }] } };
+      const res = context.GeminiFleet.callDecisionsAPI("input", questions, "test_key", {
+        model: "gemini-decision-2",
+        fallbackModel: null,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.reason).toBe("HTTP_404");
+      expect(requestedModels).toEqual(["gemini-decision-2"]);
+    });
+
+    test("callDecisionsAPI does not fall back on non-404/429 HTTP errors (e.g. 500)", () => {
+      const requestedModels: string[] = [];
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: (_url: string, opts: { payload: string }) => {
+            requestedModels.push(JSON.parse(opts.payload).model);
+            return {
+              getResponseCode: () => 500,
+              getContentText: () => "Internal server error",
+            };
+          },
+        },
+      });
+
+      const questions = { q1: { type: "choice", options: [{ id: "yes" }, { id: "no" }] } };
+      const res = context.GeminiFleet.callDecisionsAPI("input", questions, "test_key", {
+        model: "gemini-decision-2",
+      });
+      expect(res.ok).toBe(false);
+      expect(res.reason).toBe("HTTP_500");
+      expect(requestedModels).toEqual(["gemini-decision-2"]);
+    });
+
+    test("callDecisionsAPI does not fall back on EXCEPTION", () => {
+      const requestedModels: string[] = [];
+      const { context } = loadCoreContext({
+        UrlFetchApp: {
+          fetch: (_url: string, opts: { payload: string }) => {
+            requestedModels.push(JSON.parse(opts.payload).model);
+            throw new Error("network timeout");
+          },
+        },
+      });
+
+      const questions = { q1: { type: "choice", options: [{ id: "yes" }, { id: "no" }] } };
+      const res = context.GeminiFleet.callDecisionsAPI("input", questions, "test_key", {
+        model: "gemini-decision-2",
+      });
+      expect(res.ok).toBe(false);
+      expect(res.reason).toBe("EXCEPTION");
+      expect(requestedModels).toEqual(["gemini-decision-2"]);
+    });
   });
 
   // -------------------------------------------------------------

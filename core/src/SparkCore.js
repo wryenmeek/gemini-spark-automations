@@ -117,6 +117,11 @@ function isDiscoverableModelName(modelName) {
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
   return fleet.isDiscoverableModelName(modelName);
 }
+/**
+ * Calls the Gemini Decisions API (`/v1beta/decisions`) via GeminiFleet.
+ * Supports `options.model` (primary model override) and `options.fallbackModel`
+ * (secondary model on daily quota ban, daily quota error, HTTP 404, or HTTP 429).
+ */
 function callDecisionsAPI(input, questions, apiKey, options) {
   var fleet = getFleet_();
   if (!fleet) throw new ReferenceError("GeminiFleet subsystem is unavailable");
