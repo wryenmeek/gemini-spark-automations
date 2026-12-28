@@ -1074,7 +1074,13 @@ function runWeeklyAudit_(policy) {
  * GTD_Control_Plane -> Subscription_Audit for the Friday 4:00 PM Tier 2 chat report.
  */
 function runWeeklySubscriptionAudit() {
-  return SparkCore.Harness.withScriptLock(function() {
+  return SparkCore.Harness.withScriptLock(runWeeklySubscriptionAudit_, {
+    contextName: 'GTD State Machine runWeeklySubscriptionAudit',
+    fallbackValue: { status: 'LOCKED' }
+  });
+}
+
+function runWeeklySubscriptionAudit_() {
   return runWeeklyAudit_({
     title: 'Subscription audit',
     logTag: 'SUBSCRIPTION_AUDIT',
@@ -1219,10 +1225,6 @@ function runWeeklySubscriptionAudit() {
       };
     }
   });
-  }, {
-    contextName: 'GTD State Machine runWeeklySubscriptionAudit',
-    fallbackValue: { status: 'LOCKED' }
-  });
 }
 
 /**
@@ -1354,7 +1356,13 @@ function shouldResurfacePaidSignal_(existingEntry, signal, msgDateStr, resurface
  * safely via SparkCore.SheetKit.batchAppendRows.
  */
 function runWeeklyPaidSubscriptionAudit() {
-  return SparkCore.Harness.withScriptLock(function() {
+  return SparkCore.Harness.withScriptLock(runWeeklyPaidSubscriptionAudit_, {
+    contextName: 'GTD State Machine runWeeklyPaidSubscriptionAudit',
+    fallbackValue: { status: 'LOCKED' }
+  });
+}
+
+function runWeeklyPaidSubscriptionAudit_() {
   var resurfaceSet = new Set(GTD_CONFIG.PAID_SUBSCRIPTION_RESURFACE_SIGNALS);
 
   return runWeeklyAudit_({
@@ -1502,9 +1510,5 @@ function runWeeklyPaidSubscriptionAudit() {
           (budgetExpired ? '; stopped early at execution budget.' : '.')
       };
     }
-  });
-  }, {
-    contextName: 'GTD State Machine runWeeklyPaidSubscriptionAudit',
-    fallbackValue: { status: 'LOCKED' }
   });
 }

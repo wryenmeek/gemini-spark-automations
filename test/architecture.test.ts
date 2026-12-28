@@ -652,7 +652,12 @@ describe("SparkCore Architecture Guardrails", () => {
       expect(fnStart).toBeGreaterThan(-1);
       const fnNext = code.indexOf("\nfunction ", fnStart + 1);
       const fnBody = fnNext === -1 ? code.slice(fnStart) : code.slice(fnStart, fnNext);
-      expect(fnBody).toContain("runWeeklyAudit_(");
+      expect(fnBody).toContain(`SparkCore.Harness.withScriptLock(${fnName}_`);
+      const helperStart = code.indexOf(`function ${fnName}_()`);
+      expect(helperStart).toBeGreaterThan(-1);
+      const helperNext = code.indexOf("\nfunction ", helperStart + 1);
+      const helperBody = helperNext === -1 ? code.slice(helperStart) : code.slice(helperStart, helperNext);
+      expect(helperBody).toContain("runWeeklyAudit_(");
     }
   });
 

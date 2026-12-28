@@ -1906,7 +1906,9 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
     expect(attemptedUrls.length).toBe(attemptedCountBeforeRes2 + 1);
     expect(attemptedUrls[attemptedUrls.length - 1]).toContain("gemini-2.5-flash-lite:");
   });
+});
 
+describe("5. Shared Script Lock (SparkCore.Harness.withScriptLock)", () => {
   test("all 4 remaining pipelines skip cleanly when script lock is contended", () => {
     const contendedLock = {
       LockService: {
@@ -1939,5 +1941,8 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
     expect(gtd.context.runWeeklySubscriptionAudit()).toEqual({ status: "LOCKED" });
     expect(gtd.context.runWeeklyPaidSubscriptionAudit()).toEqual({ status: "LOCKED" });
     expect(gtd.logs.some((l: string) => l.includes("runDailyGtdTriage"))).toBe(true);
+    expect(gtd.logs.some((l: string) => l.includes("runWeeklyGtdAudit"))).toBe(true);
+    expect(gtd.logs.some((l: string) => l.includes("runWeeklySubscriptionAudit"))).toBe(true);
+    expect(gtd.logs.some((l: string) => l.includes("runWeeklyPaidSubscriptionAudit"))).toBe(true);
   });
 });
