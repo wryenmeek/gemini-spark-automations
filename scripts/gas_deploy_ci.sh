@@ -18,9 +18,9 @@
 #       Quality gate: succeed only when every check run and commit status on
 #       <head-sha> has passed (success, neutral or skipped). Fails at once on
 #       any failed, cancelled or timed-out check; waits while checks are still
-#       running, up to GATES_TIMEOUT seconds. The deploy job's own check run is
-#       ignored by name (GATES_IGNORE_CHECK). Needs REPO and gh with a token
-#       that can read checks and statuses.
+#       running, up to GATES_TIMEOUT seconds. Check runs named in
+#       GATES_IGNORE_CHECK are ignored. Needs REPO and gh with a token that can
+#       read checks and statuses.
 #   push <target>...
 #       Run `clasp push --force` for each target in order and append a status
 #       table to $GITHUB_STEP_SUMMARY. If SparkCore fails, consumer projects
@@ -32,8 +32,9 @@
 #   DEPLOY_MODE, DEPLOY_BASE, DEPLOY_HEAD  shown in the summary header only
 #   GH                gh binary for `gates` (default: gh)
 #   REPO              owner/name for `gates`
-#   GATES_IGNORE_CHECK  check run names to ignore in `gates`, one per line (the deploy
-#                       job itself and repository housekeeping jobs)
+#   GATES_IGNORE_CHECK  check run names to ignore in `gates`, one per line (every
+#                       job that runs `gates`, or they wait for each other, and
+#                       repository housekeeping jobs)
 #   GATES_TIMEOUT, GATES_INTERVAL  seconds to wait for running checks (600, 20)
 set -euo pipefail
 

@@ -17,7 +17,7 @@ Nothing is pushed unless every quality gate on the commit has passed. Before it 
 
 - Each must end as `success`, `neutral` or `skipped`. A `failure`, `cancelled`, `timed_out`, `action_required` or any other result stops the deploy.
 - Checks that are still running (for example another workflow, or a check from an app) are awaited for up to 10 minutes; if they have not finished by then, the deploy stops.
-- Three check runs are ignored by exact name: the deploy job itself, and the housekeeping jobs `update` (`update-pr-branches.yml`) and `triage` (`issue-triage.yml`), which also run on `main` but are not quality gates. If no checks were reported, or the API cannot be read, the deploy stops.
+- Four check runs are ignored by exact name: the deploy job itself, the Drive projection job (`project-drive.yml`), and the housekeeping jobs `update` (`update-pr-branches.yml`) and `triage` (`issue-triage.yml`), which also run on `main` but are not quality gates. The deploy and projection jobs both wait on these gates, so each must ignore the other; if you add another job that runs `scripts/gas_deploy_ci.sh gates`, add its name to `GATES_IGNORE_CHECK` in each of these workflows. If no checks were reported, or the API cannot be read, the deploy stops.
 
 This covers every job in **CI Pipeline** and any other workflow or app check added later, not only the run that triggered the deploy. Re-run the deploy after fixing or re-running a failed check. Only one deploy runs at a time (`concurrency: deploy-gas`); a queued deploy waits instead of cancelling the running one. GitHub keeps only one queued run per group, so a newer queued deploy (manual or after CI) replaces an older queued one. If a manual deploy you started disappears, start it again after the running deploy ends.
 
@@ -87,7 +87,7 @@ Rotate the secret whenever someone with access to it leaves, after any suspected
 
 ## Drive & Control Plane Projection Credentials (`DRIVE_SYNC_CREDENTIALS_JSON`)
 
-`.github/workflows/project-drive.yml` runs `scripts/project_drive_docs.py` after **CI Pipeline** passes on `main` (and on manual `workflow_dispatch`) to project Git docs and static `Pipeline_Registry` metadata into Google Drive and `Automation_Control_Plane`.
+`.github/workflows/project-drive.yml` runs `scripts/project_drive_docs.py` after **CI Pipeline** passes on `main` (and on manual `workflow_dispatch`) to project Git docs and static `Pipeline_Registry` metadata into Google Drive and `Automation_Control_Plane`. It uses the same [quality gates](#quality-gates) as the deploy, and does not wait for the deploy to finish.
 
 ### One-time setup
 
