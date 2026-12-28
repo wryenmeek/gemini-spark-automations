@@ -52,8 +52,9 @@ var GeminiFleet = (function() {
     return !EXCLUDED_KEYWORDS.some(function(keyword) { return lower.includes(keyword); });
   }
 
-  // Gemini Decisions API (`/v1beta/decisions`) model: classification answers with 0 output tokens.
+  // Gemini Decisions API (`/v1beta/decisions`) models: classification answers with 0 output tokens.
   const DECISIONS_MODEL = "gemini-decision-1";
+  const DECISIONS_MODEL_V2 = "gemini-decision-2";
 
   function _normalizeTokenCount(val) {
     if (typeof val !== "number" || !isFinite(val) || val < 0) return 0;
@@ -723,17 +724,14 @@ var GeminiFleet = (function() {
    * `answers` object, otherwise { ok: false, reason, status? } so callers can fall
    * back to their generative path. A daily-quota 429 bans the model until Pacific midnight
    * (shared with callGeminiAPI), and banned models are skipped without a network call.
+   *
+   * Optional `options.model` selects the primary Decisions model (defaults to `DECISIONS_MODEL`).
+   * Optional `options.fallbackModel` specifies a secondary model to try when the primary fails
+   * with a daily quota ban, daily quota error, HTTP 404, or HTTP 429; if omitted, requests
+   * targeting `"gemini-decision-2"` implicitly fall back to `DECISIONS_MODEL`.
    */
   function callDecisionsAPI(input, questions, apiKey, options) {
     options = options || {};
-    const primaryModel = String(options.model || DECISIONS_MODEL).trim().replace(/^models\//, "");
-    const rawFallback = options.fallbackModel !== undefined
-      ? options.fallbackModel
-      : (primaryModel === "gemini-decision-2" ? DECISIONS_MODEL : null);
-    const fallbackModel = rawFallback ? String(rawFallback).trim().replace(/^models\//, "") : null;
-    const candidates = fallbackModel && fallbackModel !== primaryModel
-      ? [primaryModel, fallbackModel]
-      : [primaryModel];
     if (!apiKey) return { ok: false, reason: "NO_API_KEY" };
     if (!questions || typeof questions !== "object") return { ok: false, reason: "NO_QUESTIONS" };
     const activeBudget = _resolveTokenBudget(options);
@@ -741,6 +739,15 @@ var GeminiFleet = (function() {
       return { ok: false, reason: "TOKEN_BUDGET_EXCEEDED", usage: activeBudget.getUsage(_getOverrideTokenLimit(options)) };
     }
     if (typeof UrlFetchApp === "undefined") return { ok: false, reason: "NO_URLFETCH" };
+
+    const primaryModel = String(options.model || DECISIONS_MODEL).trim().replace(/^models\//, "");
+    const rawFallback = options.fallbackModel !== undefined
+      ? options.fallbackModel
+      : (primaryModel === DECISIONS_MODEL_V2 ? DECISIONS_MODEL : null);
+    const fallbackModel = rawFallback ? String(rawFallback).trim().replace(/^models\//, "") : null;
+    const candidates = fallbackModel && fallbackModel !== primaryModel
+      ? [primaryModel, fallbackModel]
+      : [primaryModel];
 
     const url = "https://generativelanguage.googleapis.com/v1beta/decisions";
     const start = Date.now();
@@ -797,7 +804,6 @@ var GeminiFleet = (function() {
         return { ok: false, reason: "EXCEPTION" };
       }
     }
-    return { ok: false, reason: "DAILY_QUOTA_BANNED" };
   }
 
   /**
