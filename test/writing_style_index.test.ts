@@ -1991,4 +1991,59 @@ describe("Writing Style Index — Phase 3 Drive Comments/Replies & cross-modalit
     const remaining = master.getDataRange().getValues().slice(2);
     expect(remaining.length).toBe(1);
   });
+
+  test("ensureModalityHeaders migrates legacy Master Index and Review_Queue header cells to Modality", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const master = ss.sheet("Master Index");
+    const queue = ss.sheet("Review_Queue");
+
+    // Simulate legacy tabs missing the trailing Modality header
+    master.getRange(2, contract.MASTER_INDEX!.length, 1, 1).setValues([[""]]);
+    queue.getRange(1, contract.REVIEW_QUEUE!.length, 1, 1).setValues([[""]]);
+
+    const { context } = loadWritingStyle({ ss });
+    context.ensureModalityHeaders(ss, context.loadSystemConfig(ss));
+
+    expect(master.getRange(2, contract.MASTER_INDEX!.length, 1, 1).getValues()[0][0]).toBe("Modality");
+    expect(queue.getRange(1, contract.REVIEW_QUEUE!.length, 1, 1).getValues()[0][0]).toBe("Modality");
+  });
+
+  test("evaluateAndRouteTextEntry sleeps even when Gemini throws or classifies as AI-generated", () => {
+    const ss = new FakeSpreadsheet();
+    const sleeps: number[] = [];
+    const { context } = loadWritingStyle({ ss });
+    context.Utilities = {
+      sleep: (ms: number) => sleeps.push(ms),
+      formatDate: () => "2026-12-28",
+    };
+    context.classifySampleWithGemini = () => {
+      throw new Error("Simulated Gemini failure");
+    };
+    const config = context.loadSystemConfig(ss);
+    config.MIN_WORD_COUNT = 5;
+    config.RATE_LIMIT_DELAY_MS = 1234;
+    const out = { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
+    context.evaluateAndRouteTextEntry(
+      ss,
+      config,
+      {
+        title: "Sample",
+        text: "one two three four five six seven eight",
+        dedupKey: "gmail:test1",
+        url: "https://example.com/1",
+        docYear: "2026",
+        todayStr: "2026-12-28",
+        modality: "Email",
+        sourceLabel: "Email",
+        shortReasonPrefix: "Email",
+        autoAction: "AUTO_INDEXED_EMAIL",
+        queueAction: "QUEUED_EMAIL",
+      },
+      out,
+    );
+    expect(out.evaluated).toBe(1);
+    expect(sleeps).toEqual([1234]);
+  });
 });
