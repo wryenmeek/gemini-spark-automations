@@ -691,13 +691,7 @@ function runScanBatch() {
         if (!haltReason && (!budget || !budget.isTimeExpiring()) && typeof scanDriveCommentsForFile === 'function') {
           try {
             const commentRes = scanDriveCommentsForFile(ss, file, config, existingFileIds, { todayStr, budget });
-            if (commentRes) {
-              scannedCount += commentRes.scanned || 0;
-              geminiEvaluatedCount += commentRes.evaluated || 0;
-              if (commentRes.masterRows && commentRes.masterRows.length) masterRows.push(...commentRes.masterRows);
-              if (commentRes.queueRows && commentRes.queueRows.length) queueRows.push(...commentRes.queueRows);
-              if (commentRes.rejectedRows && commentRes.rejectedRows.length) rejectedRows.push(...commentRes.rejectedRows);
-            }
+            mergeScanResult(commentRes);
           } catch (commentErr) {
             Logger.log('[WARN] scanDriveCommentsForFile failed for ' + fileId + ': ' + ((commentErr && commentErr.message) || commentErr));
           }
@@ -752,6 +746,21 @@ function runScanBatch() {
 
   try {
     const deltaFiles = DriveApp.searchFiles(deltaQuery);
+    const mergeScanResult = (res) => {
+      if (!res) return;
+      scannedCount += res.scanned || 0;
+      geminiEvaluatedCount += res.evaluated || 0;
+      if (res.masterRows) {
+        for (let i = 0; i < res.masterRows.length; i++) masterRows.push(res.masterRows[i]);
+      }
+      if (res.queueRows) {
+        for (let i = 0; i < res.queueRows.length; i++) queueRows.push(res.queueRows[i]);
+      }
+      if (res.rejectedRows) {
+        for (let i = 0; i < res.rejectedRows.length; i++) rejectedRows.push(res.rejectedRows[i]);
+      }
+    };
+
     processFileIterator(deltaFiles);
     const deltaExhausted = !haltReason && !deltaFiles.hasNext();
     let historicalFiles = null;
@@ -768,13 +777,7 @@ function runScanBatch() {
           todayStr,
           budget
         });
-        if (emailRes) {
-          scannedCount += emailRes.scanned || 0;
-          geminiEvaluatedCount += emailRes.evaluated || 0;
-          if (emailRes.masterRows && emailRes.masterRows.length) masterRows.push(...emailRes.masterRows);
-          if (emailRes.queueRows && emailRes.queueRows.length) queueRows.push(...emailRes.queueRows);
-          if (emailRes.rejectedRows && emailRes.rejectedRows.length) rejectedRows.push(...emailRes.rejectedRows);
-        }
+        mergeScanResult(emailRes);
       } catch (emailErr) {
         Logger.log('[WARN] scanSentEmails failed: ' + ((emailErr && emailErr.message) || emailErr));
       }
@@ -1773,13 +1776,16 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
     }, out);
   };
 
+  const shouldPreSkipCommentItem = (item) => {
+    if (item.author !== undefined && !isCurrentUserAuthor(item.author, config)) return true;
+    return (item.action || item.content !== undefined) && !String(item.content || '').trim();
+  };
+
   for (let i = 0; i < comments.length; i++) {
     let comment = comments[i];
     if (!comment || comment.deleted) continue;
     const commentKey = 'comment:' + fileId + ':' + comment.id;
-    const hasKnownNonUserCommentAuthor = comment.author !== undefined && !isCurrentUserAuthor(comment.author, config);
-    const hasKnownEmptyCommentContent = comment.content !== undefined && !String(comment.content || '').trim();
-    if (!hasKnownNonUserCommentAuthor && !hasKnownEmptyCommentContent && comment.id && !existingIds.has(commentKey) && typeof Drive.Comments.get === 'function') {
+    if (!shouldPreSkipCommentItem(comment) && comment.id && !existingIds.has(commentKey) && typeof Drive.Comments.get === 'function') {
       try {
         const fetched = Drive.Comments.get(fileId, comment.id, {
           fields: 'id, content, deleted, author(me, emailAddress, displayName), createdTime, replies(id, action, content, deleted, author(me, emailAddress, displayName), createdTime)'
@@ -1797,8 +1803,7 @@ function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
       let reply = replies[r];
       if (!reply || reply.deleted) continue;
       // Pre-filter non-user authors and empty content/resolve/reopen actions when present on list() output.
-      if (reply.author !== undefined && !isCurrentUserAuthor(reply.author, config)) continue;
-      if ((reply.action || reply.content !== undefined) && !String(reply.content || '').trim()) continue;
+      if (shouldPreSkipCommentItem(reply)) continue;
       const replyKey = 'comment:' + fileId + ':' + comment.id + ':' + reply.id;
       if (reply.id && !existingIds.has(replyKey) && Drive.Replies && typeof Drive.Replies.get === 'function') {
         try {
