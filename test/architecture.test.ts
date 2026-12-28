@@ -669,6 +669,11 @@ describe("SparkCore Architecture Guardrails", () => {
     const body = nextFn === -1 ? code.slice(start) : code.slice(start, nextFn);
     expect(body).toContain("logRunTelemetry_");
     expect(body).toContain("createTaskAlert");
+    const telStart = code.indexOf("function logRunTelemetry_(entry)");
+    expect(telStart).toBeGreaterThan(-1);
+    const telNext = code.indexOf("\nfunction ", telStart + 1);
+    const telBody = telNext === -1 ? code.slice(telStart) : code.slice(telStart, telNext);
+    expect(telBody).toContain("SparkCore.Harness.logRunTelemetry(");
   });
 
   test("21. Structural-Assertion Locality Guard: runWeeklyAudit_ guardrail checks live solely in architecture.test.ts", () => {

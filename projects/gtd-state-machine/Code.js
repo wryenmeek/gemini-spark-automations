@@ -50,38 +50,30 @@ function isBudgetExpired_(budget) {
 }
 
 /**
- * Appends one run row to Automation_Control_Plane -> Run_Telemetry (spec Section 6.1):
- * Run Timestamp, Pipeline Name, Execution Engine, Run Status, Items Processed,
- * Items Queued / Flagged, Tokens / Model Used, Errors, Output Link, Run Summary.
+ * Appends one run row to Automation_Control_Plane -> Run_Telemetry via
+ * SparkCore.Harness.logRunTelemetry (which dynamically detects any leading spacer
+ * column before "Run Timestamp").
  * Never throws: if the control plane is unavailable, logs a [WARN] and returns false so
  * the calling run is not failed by a telemetry outage.
  */
 function logRunTelemetry_(entry) {
-  try {
-    var controlPlane = SpreadsheetApp.openById(GTD_CONFIG.AUTOMATION_CONTROL_PLANE_ID);
-    var sheet = controlPlane ? controlPlane.getSheetByName(GTD_CONFIG.RUN_TELEMETRY_TAB) : null;
-    if (!sheet) {
-      throw new Error('Missing tab: ' + GTD_CONFIG.RUN_TELEMETRY_TAB);
-    }
-    var row = [
-      entry.runTimestamp || new Date().toISOString(),
-      GTD_CONFIG.PIPELINE_NAME,
-      GTD_CONFIG.EXECUTION_ENGINE,
-      entry.status,
-      entry.itemsProcessed || 0,
-      entry.itemsQueued || 0,
-      entry.tokensModel || '0 / N/A',
-      entry.errors || '',
-      entry.outputLink || '',
-      entry.summary || ''
-    ];
-    SparkCore.SheetKit.batchAppendRows(sheet, [row]);
-    return true;
-  } catch (err) {
-    Logger.log('[WARN] Run_Telemetry write skipped (' + (entry && entry.status) + '): ' +
-      String(err && err.message ? err.message : err));
-    return false;
-  }
+  entry = entry || {};
+  return SparkCore.Harness.logRunTelemetry({
+    runTimestamp: entry.runTimestamp,
+    pipelineName: GTD_CONFIG.PIPELINE_NAME,
+    executionEngine: GTD_CONFIG.EXECUTION_ENGINE,
+    status: entry.status,
+    itemsProcessed: entry.itemsProcessed,
+    itemsQueued: entry.itemsQueued,
+    tokensModel: entry.tokensModel,
+    errors: entry.errors,
+    outputLink: entry.outputLink,
+    summary: entry.summary
+  }, {
+    spreadsheetId: GTD_CONFIG.AUTOMATION_CONTROL_PLANE_ID,
+    telemetryTab: GTD_CONFIG.RUN_TELEMETRY_TAB,
+    sheetKit: SparkCore.SheetKit
+  });
 }
 
 /**
