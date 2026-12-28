@@ -155,11 +155,13 @@ def test_projection_renders_modes_is_idempotent_and_preserves_human_status(
     )
 
     report1 = project_drive_docs.run_projection(
-        gateway=gateway,
-        root=tmp_path,
-        manifest=manifest,
-        contracts=contracts,
-        spreadsheet_id="cp-1",
+        gateway,
+        project_drive_docs.ProjectionOptions(
+            root=tmp_path,
+            manifest=manifest,
+            contracts=contracts,
+            spreadsheet_id="cp-1",
+        ),
     )
     assert report1.exit_code == 0
     assert {r.target: r.status for r in report1.results} == {
@@ -195,11 +197,13 @@ def test_projection_renders_modes_is_idempotent_and_preserves_human_status(
     gateway.sheet_writes.clear()
 
     report2 = project_drive_docs.run_projection(
-        gateway=gateway,
-        root=tmp_path,
-        manifest=manifest,
-        contracts=contracts,
-        spreadsheet_id="cp-1",
+        gateway,
+        project_drive_docs.ProjectionOptions(
+            root=tmp_path,
+            manifest=manifest,
+            contracts=contracts,
+            spreadsheet_id="cp-1",
+        ),
     )
     assert report2.exit_code == 0
     assert all(r.status == "unchanged" for r in report2.results)
@@ -216,12 +220,14 @@ def test_dry_run_performs_no_mutations_and_partial_failure_returns_nonzero(
     gateway = FakeWorkspaceGateway(fail_drive_ids={"drive-receipts"})
 
     report = project_drive_docs.run_projection(
-        gateway=gateway,
-        root=tmp_path,
-        manifest=manifest,
-        contracts=contracts,
-        target="docs",
-        dry_run=True,
+        gateway,
+        project_drive_docs.ProjectionOptions(
+            root=tmp_path,
+            manifest=manifest,
+            contracts=contracts,
+            target="docs",
+            dry_run=True,
+        ),
     )
     assert report.exit_code == 1
     assert report.failed_count == 1
@@ -250,8 +256,8 @@ def test_main_resolves_root_from_manifest_parent(
     )
     captured: dict[str, Path] = {}
 
-    def fake_run_projection(**kwargs):
-        captured["root"] = kwargs["root"]
+    def fake_run_projection(_gateway, options):
+        captured["root"] = options.root
         return project_drive_docs.ProjectionReport(dry_run=True)
 
     monkeypatch.setattr(project_drive_docs, "run_projection", fake_run_projection)

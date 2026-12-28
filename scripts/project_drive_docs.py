@@ -54,6 +54,18 @@ class TargetResult:
 
 
 @dataclass
+class ProjectionOptions:
+    """Bundled configuration for a Drive & Control Plane projection run."""
+
+    root: Path = REPO_ROOT
+    manifest: dict[str, Any] | None = None
+    contracts: dict[str, Any] | None = None
+    target: str = "all"
+    spreadsheet_id: str | None = None
+    dry_run: bool = False
+
+
+@dataclass
 class ProjectionReport:
     dry_run: bool = False
     results: list[TargetResult] = field(default_factory=list)
@@ -161,14 +173,15 @@ def _col_index_to_a1(index: int) -> str:
     return result
 
 
-def _project_drive_docs(  # noqa: PLR0913, PLR0917
-    manifest: dict[str, Any],
-    root: Path,
+def _project_drive_docs(
     gateway: WorkspaceGateway,
-    contracts: dict[str, Any],
-    dry_run: bool,
+    opts: ProjectionOptions,
     report: ProjectionReport,
 ) -> None:
+    manifest = opts.manifest or {}
+    contracts = opts.contracts
+    root = opts.root
+    dry_run = opts.dry_run
     pipelines_by_id = {p["id"]: p for p in manifest.get("pipelines", [])}
     for doc_entry in manifest.get("drive_docs", []):
         doc_id = doc_entry.get("id", "<unknown>")
@@ -355,41 +368,44 @@ def _sync_pipeline_registry(
             )
 
 
-def run_projection(  # noqa: PLR0913, PLR0917
+def run_projection(
     gateway: WorkspaceGateway,
-    root: Path = REPO_ROOT,
-    manifest: dict[str, Any] | None = None,
-    contracts: dict[str, Any] | None = None,
-    target: str = "all",
-    spreadsheet_id: str | None = None,
-    dry_run: bool = False,
+    options: ProjectionOptions | None = None,
 ) -> ProjectionReport:
     """Execute Drive doc projection and/or Control Plane Pipeline_Registry sync."""
-    loaded_manifest = manifest if manifest is not None else load_manifest(root / "pipeline_manifest.json")
-    loaded_contracts = contracts if contracts is not None else load_contracts()
-    report = ProjectionReport(dry_run=dry_run)
+    opts = options if options is not None else ProjectionOptions()
+    loaded_manifest = (
+        opts.manifest if opts.manifest is not None else load_manifest(opts.root / "pipeline_manifest.json")
+    )
+    loaded_contracts = opts.contracts if opts.contracts is not None else load_contracts()
+    resolved_opts = ProjectionOptions(
+        root=opts.root,
+        manifest=loaded_manifest,
+        contracts=loaded_contracts,
+        target=opts.target,
+        spreadsheet_id=opts.spreadsheet_id,
+        dry_run=opts.dry_run,
+    )
+    report = ProjectionReport(dry_run=resolved_opts.dry_run)
 
-    if target in ("all", "docs"):
-        _project_drive_docs(
-            manifest=loaded_manifest,
-            root=root,
-            gateway=gateway,
-            contracts=loaded_contracts,
-            dry_run=dry_run,
-            report=report,
-        )
+    if resolved_opts.target in ("all", "docs"):
+        _project_drive_docs(gateway, resolved_opts, report)
 
-    if target in ("all", "registry"):
+    if resolved_opts.target in ("all", "registry"):
         env_key = loaded_manifest.get("control_plane", {}).get(
             "spreadsheet_id_env", "CONTROL_PLANE_SHEET_ID"
         )
-        sid = spreadsheet_id if spreadsheet_id is not None else os.environ.get(env_key, "").strip()
+        sid = (
+            resolved_opts.spreadsheet_id
+            if resolved_opts.spreadsheet_id is not None
+            else os.environ.get(env_key, "").strip()
+        )
         if sid:
             _sync_pipeline_registry(
                 manifest=loaded_manifest,
                 gateway=gateway,
                 spreadsheet_id=sid,
-                dry_run=dry_run,
+                dry_run=resolved_opts.dry_run,
                 report=report,
             )
         else:
@@ -540,11 +556,13 @@ def main(argv: list[str] | None = None) -> int:
     manifest = load_manifest(args.manifest)
     gateway = GoogleApiGateway(creds)
     report = run_projection(
-        gateway=gateway,
-        root=args.manifest.resolve().parent,
-        manifest=manifest,
-        target=args.target,
-        dry_run=args.dry_run,
+        gateway,
+        ProjectionOptions(
+            root=args.manifest.resolve().parent,
+            manifest=manifest,
+            target=args.target,
+            dry_run=args.dry_run,
+        ),
     )
     summary_md = report.to_markdown()
     print(summary_md)
