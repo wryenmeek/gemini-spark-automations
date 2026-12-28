@@ -1,0 +1,259 @@
+{
+  "manifest_version": 1,
+  "repository": "wryenmeek/gemini-spark-automations",
+  "default_branch": "main",
+  "control_plane": {
+    "spreadsheet_id_env": "CONTROL_PLANE_SHEET_ID",
+    "registry_tab": "Pipeline_Registry",
+    "telemetry_tab": "Run_Telemetry",
+    "config_tab": "System_Config",
+    "human_owned_columns": [
+      "Status"
+    ]
+  },
+  "pipelines": [
+    {
+      "id": "receipts-ingestion",
+      "display_name": "Financial Receipts Ingestion",
+      "project_dir": "projects/receipts-ingestion",
+      "code_path": "projects/receipts-ingestion/Code.js",
+      "script_id": "1PzJn5MJCCE4K0UhZHqS9rboJUpjR7P5psLi1DjQxPpHmKKPAIuxQdkfJ",
+      "script_url": "https://script.google.com/d/1PzJn5MJCCE4K0UhZHqS9rboJUpjR7P5psLi1DjQxPpHmKKPAIuxQdkfJ/edit",
+      "target_resource": {
+        "name": "2026 Receipts Inventory",
+        "type": "sheet",
+        "id": "194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI",
+        "url": "https://docs.google.com/spreadsheets/d/194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI/edit"
+      },
+      "trigger_setup_fn": "setupDailyTrigger",
+      "schedule": "Daily (zero-token Gmail-to-Drive scan)",
+      "modalities": [
+        "gmail",
+        "drive",
+        "sheets"
+      ],
+      "sop_doc": "docs/Receipts_Ingestion_Automation_Code.gs.md",
+      "purpose_scope": "Zero-token Gmail-to-Drive financial receipts pipeline."
+    },
+    {
+      "id": "writing-style-index",
+      "display_name": "Writing Style Index",
+      "project_dir": "projects/writing-style-index",
+      "code_path": "projects/writing-style-index/Code.js",
+      "script_id": "1yuepYNbNxeZmYvy7LfmNeN6k1XgKgn-jWNA3nNkHlWgAXdEPfbIzDIwu",
+      "script_url": "https://script.google.com/d/1yuepYNbNxeZmYvy7LfmNeN6k1XgKgn-jWNA3nNkHlWgAXdEPfbIzDIwu/edit",
+      "target_resource": {
+        "name": "Writing Style & Tone Reference Index",
+        "type": "sheet",
+        "id": "1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8",
+        "url": "https://docs.google.com/spreadsheets/d/1HPY3pKrgzeJr1FMLiK_UNyNJcfPTanJoPRL3ikF_nA8/edit"
+      },
+      "trigger_setup_fn": "setupAllTriggers",
+      "schedule": "Scans every 4h; monthly taxonomy clustering",
+      "modalities": [
+        "drive",
+        "sheets",
+        "gemini"
+      ],
+      "sop_doc": "docs/Writing_Style_Index_Automation_Code.gs.md",
+      "purpose_scope": "Tone & prose analysis, rejection learning, and monthly taxonomy clustering."
+    },
+    {
+      "id": "drive-tagging",
+      "display_name": "Drive Tagging Automation",
+      "project_dir": "projects/drive-tagging",
+      "code_path": "projects/drive-tagging/Code.js",
+      "script_id": "1F2-pZJZ1jzfoNS7EgnQOYXOwii5YEU7rFOMKOWN52k2GQcWrBpPbp2-w",
+      "script_url": "https://script.google.com/d/1F2-pZJZ1jzfoNS7EgnQOYXOwii5YEU7rFOMKOWN52k2GQcWrBpPbp2-w/edit",
+      "target_resource": {
+        "name": "Drive Tagging Master Index",
+        "type": "sheet",
+        "id": "1XE78-Gae0a5DfkuC0lJcy62XjreqPIPovy8LuoAT3gA",
+        "url": "https://docs.google.com/spreadsheets/d/1XE78-Gae0a5DfkuC0lJcy62XjreqPIPovy8LuoAT3gA/edit"
+      },
+      "trigger_setup_fn": "setupTaggingTriggers",
+      "schedule": "Scans every 6h; sync every 2h",
+      "modalities": [
+        "drive",
+        "sheets",
+        "gemini"
+      ],
+      "sop_doc": "docs/Drive_Tagging_Automation_Code.gs.md",
+      "purpose_scope": "Direct-to-storage Schema v1 JSONL Drive classifier and tagger."
+    },
+    {
+      "id": "knowledge-graph-ingestion",
+      "display_name": "Knowledge Graph Ingestion",
+      "project_dir": "projects/knowledge-graph-ingestion",
+      "code_path": "projects/knowledge-graph-ingestion/Code.js",
+      "script_id": "1WLRQ7rZnz-LmtKmssiCyjrm8vL2ikG-KdPjTfiSI28TuB6F2XdP21kFZ",
+      "script_url": "https://script.google.com/d/1WLRQ7rZnz-LmtKmssiCyjrm8vL2ikG-KdPjTfiSI28TuB6F2XdP21kFZ/edit",
+      "target_resource": {
+        "name": "Seed Cypher Output Folder & Master Catalog",
+        "type": "folder",
+        "id": null,
+        "url": null
+      },
+      "trigger_setup_fn": "setupKGTriggers",
+      "schedule": "Interval crawler every 30m",
+      "modalities": [
+        "drive",
+        "gemini",
+        "pdf"
+      ],
+      "sop_doc": "docs/Knowledge_Graph_Automation_Code.gs.md",
+      "purpose_scope": "Cypher seed generator and multimodal document extractor."
+    },
+    {
+      "id": "gtd-state-machine",
+      "display_name": "GTD State Machine",
+      "project_dir": "projects/gtd-state-machine",
+      "code_path": "projects/gtd-state-machine/Code.js",
+      "script_id": "1b9Vw4tF1r1cD0S11xg4gNp7o6dfAJ4DTtBcU-RI1x6ZACeA_S0I5axUw",
+      "script_url": "https://script.google.com/d/1b9Vw4tF1r1cD0S11xg4gNp7o6dfAJ4DTtBcU-RI1x6ZACeA_S0I5axUw/edit",
+      "target_resource": {
+        "name": "GTD_Control_Plane",
+        "type": "sheet",
+        "id": "1g8rKl7G2ruW5NEHtD7gGEOy64dhs1nmcCyvO7q7v-Yk",
+        "url": "https://docs.google.com/spreadsheets/d/1g8rKl7G2ruW5NEHtD7gGEOy64dhs1nmcCyvO7q7v-Yk/edit"
+      },
+      "trigger_setup_fn": "setupGtdTriggers",
+      "schedule": "Daily 8:45 AM; Thu 4:00 PM paid sub audit; Fri 3:00 PM sub audit; Sun 6:00 PM weekly audit",
+      "modalities": [
+        "drive",
+        "sheets",
+        "gmail",
+        "tasks",
+        "decisions-api"
+      ],
+      "sop_doc": "docs/GTD_State_Machine_Automation_Code.gs.md",
+      "purpose_scope": "GTD state machine, Decisions API triage, and reference sync."
+    }
+  ],
+  "drive_docs": [
+    {
+      "id": "repo-readme",
+      "source_doc": "README.md",
+      "drive_file_id": null,
+      "mode": "full",
+      "metadata": {
+        "doc_type": "Governance_Index",
+        "tags": [
+          "gemini-spark",
+          "architecture",
+          "governance",
+          "master-index"
+        ],
+        "confidence": 1.0,
+        "tagged_by": "ci_projection"
+      }
+    },
+    {
+      "id": "gas-continuous-deployment",
+      "source_doc": "docs/GAS_Continuous_Deployment.md",
+      "drive_file_id": null,
+      "mode": "full",
+      "metadata": {
+        "doc_type": "Operational_SOP",
+        "tags": [
+          "gemini-spark",
+          "ci-cd",
+          "clasp",
+          "deployment"
+        ],
+        "confidence": 1.0,
+        "tagged_by": "ci_projection"
+      }
+    },
+    {
+      "id": "receipts-ingestion-mirror",
+      "source_doc": "docs/Receipts_Ingestion_Automation_Code.gs.md",
+      "drive_file_id": null,
+      "mode": "summary_pointer",
+      "pipeline_id": "receipts-ingestion",
+      "metadata": {
+        "doc_type": "Pipeline_Summary",
+        "tags": [
+          "gemini-spark",
+          "pipeline",
+          "receipts-ingestion",
+          "summary-pointer"
+        ],
+        "confidence": 1.0,
+        "tagged_by": "ci_projection"
+      }
+    },
+    {
+      "id": "writing-style-index-mirror",
+      "source_doc": "docs/Writing_Style_Index_Automation_Code.gs.md",
+      "drive_file_id": null,
+      "mode": "summary_pointer",
+      "pipeline_id": "writing-style-index",
+      "metadata": {
+        "doc_type": "Pipeline_Summary",
+        "tags": [
+          "gemini-spark",
+          "pipeline",
+          "writing-style-index",
+          "summary-pointer"
+        ],
+        "confidence": 1.0,
+        "tagged_by": "ci_projection"
+      }
+    },
+    {
+      "id": "drive-tagging-mirror",
+      "source_doc": "docs/Drive_Tagging_Automation_Code.gs.md",
+      "drive_file_id": null,
+      "mode": "summary_pointer",
+      "pipeline_id": "drive-tagging",
+      "metadata": {
+        "doc_type": "Pipeline_Summary",
+        "tags": [
+          "gemini-spark",
+          "pipeline",
+          "drive-tagging",
+          "summary-pointer"
+        ],
+        "confidence": 1.0,
+        "tagged_by": "ci_projection"
+      }
+    },
+    {
+      "id": "knowledge-graph-ingestion-mirror",
+      "source_doc": "docs/Knowledge_Graph_Automation_Code.gs.md",
+      "drive_file_id": null,
+      "mode": "summary_pointer",
+      "pipeline_id": "knowledge-graph-ingestion",
+      "metadata": {
+        "doc_type": "Pipeline_Summary",
+        "tags": [
+          "gemini-spark",
+          "pipeline",
+          "knowledge-graph-ingestion",
+          "summary-pointer"
+        ],
+        "confidence": 1.0,
+        "tagged_by": "ci_projection"
+      }
+    },
+    {
+      "id": "gtd-state-machine-mirror",
+      "source_doc": "docs/GTD_State_Machine_Automation_Code.gs.md",
+      "drive_file_id": null,
+      "mode": "summary_pointer",
+      "pipeline_id": "gtd-state-machine",
+      "metadata": {
+        "doc_type": "Pipeline_Summary",
+        "tags": [
+          "gemini-spark",
+          "pipeline",
+          "gtd-state-machine",
+          "summary-pointer"
+        ],
+        "confidence": 1.0,
+        "tagged_by": "ci_projection"
+      }
+    }
+  ]
+}

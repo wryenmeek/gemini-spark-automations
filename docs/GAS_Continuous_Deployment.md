@@ -84,3 +84,27 @@ clasp refreshes the short-lived access token on every run from the stored refres
 3. Optional, after a suspected leak: remove the old grant at <https://myaccount.google.com/permissions> before creating the new one.
 
 Rotate the secret whenever someone with access to it leaves, after any suspected exposure, and otherwise at least yearly.
+
+## Drive & Control Plane Projection Credentials (`DRIVE_SYNC_CREDENTIALS_JSON`)
+
+`.github/workflows/project-drive.yml` runs `scripts/project_drive_docs.py` after **CI Pipeline** passes on `main` (and on manual `workflow_dispatch`) to project Git docs and static `Pipeline_Registry` metadata into Google Drive and `Automation_Control_Plane`.
+
+### One-time setup
+
+1. Create a dedicated OAuth 2.0 refresh-token credential isolated from personal workstation sessions with least-privilege scopes:
+   - `https://www.googleapis.com/auth/drive` (required for in-place content and `description` updates on existing Drive files)
+   - `https://www.googleapis.com/auth/spreadsheets` (required for updating static metadata columns in `Pipeline_Registry`)
+   The JSON file must contain top-level `client_id`, `client_secret`, and `refresh_token` string fields (plus optional `token_uri`, defaulting to `https://oauth2.googleapis.com/token`).
+2. Store the JSON credential as the `DRIVE_SYNC_CREDENTIALS_JSON` repository secret (and store the target spreadsheet ID in `CONTROL_PLANE_SHEET_ID`):
+
+   ```bash
+   gh secret set DRIVE_SYNC_CREDENTIALS_JSON --repo wryenmeek/gemini-spark-automations < /path/to/drive-sync-creds.json
+   gh secret set CONTROL_PLANE_SHEET_ID --repo wryenmeek/gemini-spark-automations --body "<spreadsheet-id>"
+   ```
+
+3. Populate each entry's `drive_file_id` in `pipeline_manifest.json` once the target Drive files are provisioned (entries with `drive_file_id: null` are safely skipped until populated).
+4. Verify with a dry run: **Actions → Project Docs to Drive → Run workflow** with `dry_run: true`.
+
+### Token rotation
+
+If Drive or Sheets projection fails with `invalid_grant` or HTTP 401, revoke the old credential grant at <https://myaccount.google.com/permissions>, mint a replacement JSON credential, update `DRIVE_SYNC_CREDENTIALS_JSON`, and re-run the workflow. Rotate at least yearly or after any suspected exposure.

@@ -1,0 +1,129 @@
+name: Project Docs to Drive
+
+# One-way projection of Git governance docs and pipeline_manifest.json into
+# Google Drive and Automation_Control_Plane (Pipeline_Registry).
+#
+# - workflow_run: after "CI Pipeline" succeeds for a push to main, project the
+#   exact commit CI tested (workflow_run.head_sha).
+# - workflow_dispatch: manual sync or dry-run for all, docs, or registry.
+# - Nothing is projected unless every quality gate on the commit has passed
+#   (scripts/gas_deploy_ci.sh gates).
+#
+# Setup and token rotation: docs/GAS_Continuous_Deployment.md
+
+run-name: >-
+  ${{ github.event_name == 'workflow_run'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_branch == 'main'
+      && format('Project Drive @ {0}', github.event.workflow_run.head_sha)
+      || (github.event_name == 'workflow_dispatch'
+          && format('Project Drive (manual: {0}, dry_run={1})', inputs.target, inputs.dry_run)
+          || 'Project Drive (not deployable)') }}
+
+"on":
+  workflow_run:
+    workflows: ["CI Pipeline"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "What to project: all, docs, or registry"
+        type: choice
+        default: all
+        options:
+          - all
+          - docs
+          - registry
+      dry_run:
+        description: "Compute and log planned changes without mutating Workspace"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: project-drive
+  cancel-in-progress: false
+
+jobs:
+  project:
+    name: Project docs and Pipeline_Registry
+    if: >-
+      (github.event_name == 'workflow_run'
+        && github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_branch == 'main'
+        && github.event.workflow_run.head_repository.full_name == github.repository)
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      statuses: read
+    env:
+      HEAD_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+      REPO: ${{ github.repository }}
+      TARGET: ${{ inputs.target || 'all' }}
+      DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+    steps:
+      - name: Checkout the commit CI tested
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Require a passing CI run for this commit (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          passed="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&status=success&per_page=1" --jq '.total_count')"
+          if [ "${passed:-0}" -lt 1 ]; then
+            echo "::error::CI Pipeline has not passed for $HEAD_SHA. Wait for CI (or re-run it) before projecting."
+            exit 1
+          fi
+
+      - name: Require every quality gate on this commit to pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATES_IGNORE_CHECK: |-
+            Project docs and Pipeline_Registry
+            update
+            triage
+        run: bash scripts/gas_deploy_ci.sh gates "$HEAD_SHA"
+
+      - name: Validate DRIVE_SYNC_CREDENTIALS_JSON secret
+        env:
+          DRIVE_SYNC_CREDENTIALS_JSON: ${{ secrets.DRIVE_SYNC_CREDENTIALS_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DRIVE_SYNC_CREDENTIALS_JSON:-}" ]; then
+            echo "::error::Repository secret DRIVE_SYNC_CREDENTIALS_JSON is missing or empty."
+            exit 1
+          fi
+          printf '%s' "$DRIVE_SYNC_CREDENTIALS_JSON" | jq -r '.. | strings | select(length >= 8)' 2>/dev/null |
+            while IFS= read -r value; do echo "::add-mask::$value"; done
+          umask 077
+          printf '%s' "$DRIVE_SYNC_CREDENTIALS_JSON" >"$RUNNER_TEMP/drive-sync-creds.json"
+          chmod 600 "$RUNNER_TEMP/drive-sync-creds.json"
+
+      - name: Run Drive & Control Plane projection
+        env:
+          CONTROL_PLANE_SHEET_ID: ${{ secrets.CONTROL_PLANE_SHEET_ID }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/drive-sync-creds.json
+        run: |
+          set -euo pipefail
+          args=(--target "$TARGET")
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/project_drive_docs.py "${args[@]}"
+
+      - name: Remove Drive sync credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/drive-sync-creds.json"

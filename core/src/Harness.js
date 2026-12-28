@@ -895,8 +895,31 @@ var Harness = (function() {
     }
   }
 
+  function detectTelemetryHeaderOffset_(sheet) {
+    try {
+      if (!sheet || typeof sheet.getRange !== "function") return 0;
+      const lastCol = typeof sheet.getLastColumn === "function" ? sheet.getLastColumn() : 0;
+      const numCols = lastCol > 0 ? Math.min(lastCol, 20) : 12;
+      const headerRange = sheet.getRange(1, 1, 1, numCols);
+      if (!headerRange || typeof headerRange.getValues !== "function") return 0;
+      const values = headerRange.getValues();
+      const headerRow = Array.isArray(values) && Array.isArray(values[0]) ? values[0] : [];
+      for (let i = 0; i < headerRow.length; i++) {
+        if (String(headerRow[i] || "").trim().toLowerCase() === "run timestamp") {
+          return i;
+        }
+      }
+      return 0;
+    } catch (err) {
+      logWarn_("detectTelemetryHeaderOffset_: failed reading header row; defaulting to offset 0: " + String(err && err.message ? err.message : err));
+      return 0;
+    }
+  }
+
   /**
    * Appends a structured run log row to Automation_Control_Plane -> Run_Telemetry.
+   * Dynamically inspects the header row for "Run Timestamp" to align leading spacer
+   * columns (defaulting to column 1 / offset 0 if absent).
    * Uses options.sheetKit.batchAppendRows when supplied, falling back to sheet.appendRow.
    * Never throws: gracefully no-ops and returns false if Control Plane is unset or unreachable.
    *
@@ -918,7 +941,9 @@ var Harness = (function() {
         logWarn_("logRunTelemetry: missing tab '" + tabName + "'; skipping write.");
         return false;
       }
-      const row = [
+      const headerOffset = detectTelemetryHeaderOffset_(sheet);
+      const leadingPadding = headerOffset > 0 ? new Array(headerOffset).fill("") : [];
+      const row = leadingPadding.concat([
         entry.runTimestamp || new Date().toISOString(),
         entry.pipelineName || entry.pipelineId || "",
         entry.executionEngine || "Apps Script",
@@ -929,7 +954,7 @@ var Harness = (function() {
         entry.errors || "",
         entry.outputLink || "",
         entry.summary || ""
-      ];
+      ]);
       const sk = options.sheetKit || null;
       if (sk && typeof sk.batchAppendRows === "function") {
         sk.batchAppendRows(sheet, [row]);
