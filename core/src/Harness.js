@@ -910,7 +910,8 @@ var Harness = (function() {
         }
       }
       return 0;
-    } catch (_) {
+    } catch (err) {
+      logWarn_("detectTelemetryHeaderOffset_: failed reading header row; defaulting to offset 0: " + String(err && err.message ? err.message : err));
       return 0;
     }
   }

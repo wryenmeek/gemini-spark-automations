@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if SCRIPTS_DIR not in sys.path:
@@ -48,8 +48,8 @@ class WorkspaceGateway(Protocol):
 @dataclass
 class TargetResult:
     target: str
-    kind: str  # "drive_doc" | "pipeline_registry"
-    status: str  # "updated" | "unchanged" | "skipped" | "failed"
+    kind: Literal["drive_doc", "pipeline_registry"]
+    status: Literal["updated", "unchanged", "skipped", "failed"]
     detail: str = ""
 
 
@@ -541,7 +541,7 @@ def main(argv: list[str] | None = None) -> int:
     gateway = GoogleApiGateway(creds)
     report = run_projection(
         gateway=gateway,
-        root=REPO_ROOT,
+        root=args.manifest.resolve().parent,
         manifest=manifest,
         target=args.target,
         dry_run=args.dry_run,
