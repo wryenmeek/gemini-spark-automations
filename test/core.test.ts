@@ -3244,5 +3244,57 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(errCtx.SparkCore.logRunTelemetry({ status: "ERROR" })).toBe(false);
       expect(errLogs.some((l) => l.includes("[WARN]") && l.includes("Timed out"))).toBe(true);
     });
+
+    test("isPipelinePaused and logRunTelemetry fail open when PropertiesService throws", () => {
+      const logs: string[] = [];
+      const { context } = loadCoreContext({
+        Logger: { log: (m: string) => logs.push(m) },
+        PropertiesService: {
+          getScriptProperties: () => {
+            throw new Error("Properties quota exceeded");
+          },
+        },
+      });
+      expect(context.SparkCore.isPipelinePaused("Test-Pipeline")).toEqual({ paused: false });
+      expect(context.SparkCore.logRunTelemetry({ status: "SUCCESS" })).toBe(false);
+      expect(logs.filter((l) => l.includes("Properties quota exceeded")).length).toBe(2);
+    });
+
+    test("logRunTelemetry sanitizes formula-injection prefixes in appendRow fallback and skips missing tab", () => {
+      const appended: any[][] = [];
+      const mockSheet = { appendRow: (row: any[]) => appended.push(row) };
+      const { context } = loadCoreContext({
+        PropertiesService: { getScriptProperties: () => makeProps({ CONTROL_PLANE_SHEET_ID: "cp-id" }) },
+        SpreadsheetApp: {
+          openById: () => ({
+            getSheetByName: (name: string) => (name === "Run_Telemetry" ? mockSheet : null),
+          }),
+        },
+      });
+      const ok = context.Harness.logRunTelemetry({
+        runTimestamp: "2026-12-28T00:00:00.000Z",
+        pipelineName: "=cmd()",
+        status: "+OK",
+        errors: "-err",
+        summary: "@mention",
+      });
+      expect(ok).toBe(true);
+      expect(appended.length).toBe(1);
+      expect(appended[0]![1]).toBe("'=cmd()");
+      expect(appended[0]![3]).toBe("'+OK");
+      expect(appended[0]![7]).toBe("'-err");
+      expect(appended[0]![9]).toBe("'@mention");
+
+      const logs: string[] = [];
+      const { context: missingTabCtx } = loadCoreContext({
+        Logger: { log: (m: string) => logs.push(m) },
+        PropertiesService: { getScriptProperties: () => makeProps({ CONTROL_PLANE_SHEET_ID: "cp-id" }) },
+        SpreadsheetApp: {
+          openById: () => ({ getSheetByName: () => null }),
+        },
+      });
+      expect(missingTabCtx.Harness.logRunTelemetry({ status: "SUCCESS" })).toBe(false);
+      expect(logs.some((l) => l.includes("missing tab 'Run_Telemetry'"))).toBe(true);
+    });
   });
 });
