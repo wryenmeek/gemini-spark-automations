@@ -115,6 +115,7 @@ jobs:
       - name: Run Drive & Control Plane projection
         env:
           CONTROL_PLANE_SHEET_ID: ${{ secrets.CONTROL_PLANE_SHEET_ID }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/drive-sync-creds.json
         run: |
           set -euo pipefail
           args=(--target "$TARGET")

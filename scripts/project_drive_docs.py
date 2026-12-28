@@ -13,6 +13,8 @@ import argparse
 import json
 import os
 import sys
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -103,7 +105,7 @@ def build_schema_v1_description(
 
     tags = list(payload.get("tags", [])) if isinstance(payload.get("tags"), list) else []
     while True:
-        if "tags" in payload or tags:
+        if "tags" in payload:
             payload["tags"] = tags
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         if len(encoded) <= max_chars:
@@ -113,7 +115,7 @@ def build_schema_v1_description(
                 f"Metadata Schema v1 description exceeds {max_chars} chars "
                 f"even with 0 tags ({len(encoded)} chars)."
             )
-        tags = tags[:-1]
+        tags.pop()
 
 
 def render_summary_pointer(
@@ -297,8 +299,8 @@ def _sync_pipeline_registry(
 
     for row_idx in range(1, len(rows)):
         row = list(rows[row_idx])
-        while len(row) < len(headers):
-            row.append("")
+        if len(row) < len(headers):
+            row.extend([""] * (len(headers) - len(row)))
         key = str(row[name_col]).strip().lower() if name_col < len(row) else ""
         pipeline = pipelines_by_key.get(key)
         if not pipeline:
@@ -416,8 +418,6 @@ class GoogleApiGateway:
     def _get_token(self) -> str:
         if self._access_token:
             return self._access_token
-        import urllib.parse
-        import urllib.request
 
         token_uri = self._creds.get("token_uri", "https://oauth2.googleapis.com/token")
         data = urllib.parse.urlencode(
@@ -441,8 +441,6 @@ class GoogleApiGateway:
         body: bytes | None = None,
         content_type: str = "application/json",
     ) -> bytes:
-        import urllib.request
-
         headers = {"Authorization": f"Bearer {self._get_token()}"}
         if body is not None:
             headers["Content-Type"] = content_type
@@ -479,8 +477,6 @@ class GoogleApiGateway:
         )
 
     def read_sheet_range(self, spreadsheet_id: str, range_a1: str) -> list[list[str]]:
-        import urllib.parse
-
         encoded = urllib.parse.quote(range_a1, safe="")
         raw = self._request(
             f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{encoded}"
@@ -490,8 +486,6 @@ class GoogleApiGateway:
     def write_sheet_range(
         self, spreadsheet_id: str, range_a1: str, values: list[list[str]]
     ) -> None:
-        import urllib.parse
-
         encoded = urllib.parse.quote(range_a1, safe="")
         self._request(
             f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{encoded}?valueInputOption=RAW",
