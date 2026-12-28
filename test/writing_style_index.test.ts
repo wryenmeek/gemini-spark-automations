@@ -1939,4 +1939,56 @@ describe("Writing Style Index — Phase 3 Drive Comments/Replies & cross-modalit
     expect(master.length).toBe(1);
     expect(master[0]![col(contract, "MASTER_INDEX", "Modality") - 1]).toBe("Email");
   });
+
+  test("CLASSIFICATION_FAILURES round-trips >9KB multi-chunk payloads, clears cleanly, and migrates legacy JSON", () => {
+    const { context } = loadWritingStyle();
+    const scriptProps = context.PropertiesService.getScriptProperties();
+
+    // Legacy plain JSON migration path
+    scriptProps.setProperty("CLASSIFICATION_FAILURES", JSON.stringify({ legacy_doc: 2 }));
+    expect(context.loadClassificationFailures(scriptProps)).toEqual({ legacy_doc: 2 });
+
+    // >9KB multi-chunk payload round-trip
+    const large: Record<string, number> = {};
+    for (let i = 0; i < 320; i++) {
+      large[`FILE_${String(i).padStart(28, "0")}`] = 1;
+    }
+    expect(JSON.stringify(large).length).toBeGreaterThan(9000);
+    context.saveClassificationFailures(scriptProps, large);
+    expect(context.loadClassificationFailures(scriptProps)).toEqual(large);
+
+    // Clearing removes all chunks
+    context.saveClassificationFailures(scriptProps, {});
+    expect(context.loadClassificationFailures(scriptProps)).toEqual({});
+  });
+
+  test("stripEmailBody preserves ordinary prose containing 'On ... wrote:' without email-header markers", () => {
+    const { context } = loadWritingStyle();
+    const body = "On Tuesday we reviewed what she wrote:\nThe strategy looks solid and ready to ship.";
+    expect(context.stripEmailBody(body)).toBe(body);
+  });
+
+  test("remediateStyleIndexSheet deduplicates cross-modality Gmail URL and gmail: IDs", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const master = ss.sheet("Master Index");
+
+    const row1 = new Array(contract.MASTER_INDEX!.length).fill("");
+    row1[0] = "Email 1";
+    row1[1] = "2026";
+    row1[7] = "https://mail.google.com/mail/u/0/#all/18f1234567890abcd";
+    master.appendRow(row1);
+
+    const row2 = new Array(contract.MASTER_INDEX!.length).fill("");
+    row2[0] = "Email 1 dup";
+    row2[1] = "2026";
+    row2[7] = "gmail:18f1234567890abcd";
+    master.appendRow(row2);
+
+    const { context } = loadWritingStyle({ ss });
+    context.remediateStyleIndexSheet(ss, context.loadSystemConfig(ss));
+    const remaining = master.getDataRange().getValues().slice(2);
+    expect(remaining.length).toBe(1);
+  });
 });

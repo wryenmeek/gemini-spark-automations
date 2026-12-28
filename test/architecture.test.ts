@@ -767,4 +767,17 @@ describe("SparkCore Architecture Guardrails", () => {
       expect(code).toContain("SparkCore.Harness.withScriptLock(");
     }
   });
+
+  test("26. Writing Style Index ID Normalization Locality Guard: reuse normalizeCorpusEntryId", () => {
+    const code = fs.readFileSync(path.join(repoRoot, "projects", "writing-style-index", "Code.js"), "utf8");
+    const gmailRegexMatches = code.split("mail\\.google\\.com\\/.*#all\\/").length - 1;
+    expect(gmailRegexMatches).toBe(1);
+    expect(code).toContain("function normalizeCorpusEntryId(");
+    for (const fn of ["remediateStyleIndexSheet(", "getIndexedFileIds("]) {
+      const start = code.indexOf("function " + fn);
+      expect(start).toBeGreaterThan(-1);
+      const body = code.slice(start, code.indexOf("\nfunction ", start + 1));
+      expect(body).toContain("normalizeCorpusEntryId(");
+    }
+  });
 });
