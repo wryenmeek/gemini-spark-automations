@@ -745,10 +745,22 @@ function classifyGeminiFailure(errStr) {
 
 /**
  * Reads the per-file count of file-specific Gemini classification failures (CLASSIFICATION_FAILURES, JSON).
+ * Supports both chunked state (via SparkCore.readChunkedState) and legacy single-property JSON payloads.
  */
 function loadClassificationFailures(scriptProps) {
   try {
-    const parsed = JSON.parse(scriptProps.getProperty('CLASSIFICATION_FAILURES') || '{}');
+    if (typeof SparkCore !== 'undefined' && typeof SparkCore.readChunkedState === 'function') {
+      const reassembled = SparkCore.readChunkedState('CLASSIFICATION_FAILURES', {
+        properties: scriptProps,
+        defaultValue: null
+      });
+      if (reassembled && typeof reassembled === 'object' && !Array.isArray(reassembled)) {
+        return reassembled;
+      }
+    }
+    const raw = scriptProps.getProperty('CLASSIFICATION_FAILURES');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
     return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
   } catch (_e) {
     return {};
@@ -756,12 +768,21 @@ function loadClassificationFailures(scriptProps) {
 }
 
 /**
- * Persists the per-file failure counts, dropping the oldest entries if the JSON nears the 9 KB property limit.
+ * Persists the per-file failure counts using SparkCore chunked state when available so payloads
+ * beyond GAS's 9 KB per-property limit round-trip safely. Falls back to legacy trimming otherwise.
  */
 function saveClassificationFailures(scriptProps, failures) {
   const ids = Object.keys(failures || {});
   if (ids.length === 0) {
-    scriptProps.deleteProperty('CLASSIFICATION_FAILURES');
+    if (typeof SparkCore !== 'undefined' && typeof SparkCore.clearChunkedState === 'function') {
+      SparkCore.clearChunkedState('CLASSIFICATION_FAILURES', { properties: scriptProps });
+    } else {
+      scriptProps.deleteProperty('CLASSIFICATION_FAILURES');
+    }
+    return;
+  }
+  if (typeof SparkCore !== 'undefined' && typeof SparkCore.writeChunkedState === 'function') {
+    SparkCore.writeChunkedState('CLASSIFICATION_FAILURES', failures, { properties: scriptProps });
     return;
   }
   let kept = ids;
