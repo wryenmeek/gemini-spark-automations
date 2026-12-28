@@ -90,14 +90,14 @@ const SHEET_COLUMNS = {
   MASTER_INDEX: [
     'Document Title', 'Year/Date', 'Target Audience', 'Primary Topic',
     'Style Characteristics', 'Tone Markers', 'Key Excerpts / Quotes',
-    'Source URL', 'Strategic Notes'
+    'Source URL', 'Strategic Notes', 'Modality'
   ],
   REVIEW_QUEUE: [
     'Document Title', 'File URL', 'File ID', 'Year/Date',
     'AI Suggested Target Audience', 'AI Suggested Primary Topic',
     'AI Suggested Style Characteristics', 'AI Suggested Tone Markers',
     'AI Suggested Key Quotes', 'AI Suggested Strategic Notes',
-    'AI Confidence', 'Review Status'
+    'AI Confidence', 'Review Status', 'Modality'
   ],
   REJECTED_LOG: [
     'File Title', 'Date Assessed', 'Author / Generator', 'Rejection Category',
@@ -569,6 +569,7 @@ function runScanBatch() {
         const isSoleAuthor = !!authorship && authorship.status === AUTHORSHIP.SOLE;
         const docYear = Utilities.formatDate(file.getDateCreated(), Session.getScriptTimeZone(), 'yyyy');
 
+        const modality = getFileModality(file);
         if (isHighConfidence && isSoleAuthor) {
           try {
             tagAsHumanAuthored(file, classification);
@@ -584,7 +585,8 @@ function runScanBatch() {
             classification.tone,
             classification.exemplaryQuote,
             fileUrl,
-            classification.strategicNotes
+            classification.strategicNotes,
+            modality
           ]);
           syncTaxonomy(ss, config, classification, fileName, docYear);
           logEvalRecord(ss, config, file, classification, 'AUTO_INDEXED');
@@ -601,7 +603,8 @@ function runScanBatch() {
             classification.exemplaryQuote,
             classification.strategicNotes,
             classification.confidenceScore,
-            'PENDING_REVIEW'
+            'PENDING_REVIEW',
+            modality
           ]);
           logEvalRecord(ss, config, file, classification,
             authorship && authorship.status === AUTHORSHIP.CO_AUTHORED ? 'QUEUED_CO_AUTHORED' : 'QUEUED_FOR_REVIEW');
@@ -980,6 +983,7 @@ function syncApprovedReviewsFromQueue() {
         const url = row[1];
         const fileId = row[2];
         const year = normalizeYearOrDateCell(row[3]) || String(new Date().getFullYear());
+        const modality = String(row[12] || '').trim() || 'Doc';
         const classification = {
           audience: row[4],
           topic: row[5],
@@ -989,6 +993,7 @@ function syncApprovedReviewsFromQueue() {
           strategicNotes: row[9]
         };
 
+        const masterSource = modality === 'Comment' ? fileId : url;
         masterRows.push([
           title,
           year,
@@ -997,22 +1002,25 @@ function syncApprovedReviewsFromQueue() {
           classification.style,
           classification.tone,
           classification.exemplaryQuote,
-          url,
-          classification.strategicNotes
+          masterSource,
+          classification.strategicNotes,
+          modality
         ]);
 
-        try {
-          const approvedFile = DriveApp.getFileById(fileId);
-          const approvedOwner = approvedFile.getOwner() ? approvedFile.getOwner().getEmail() : '';
-          // Never stamp metadata onto a co-authored file someone else owns (canTagFile enforces it).
-          recordFileOwnership(approvedFile.getId(), approvedOwner.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase());
-          tagAsHumanAuthored(approvedFile, {
-            topic: classification.topic,
-            style: classification.style,
-            confidenceScore: Number(row[10] || 1)
-          });
-        } catch (_tagErr) {
-          Logger.log('[WARN] tagAsHumanAuthored failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+        if (modality !== 'Email' && modality !== 'Comment') {
+          try {
+            const approvedFile = DriveApp.getFileById(fileId);
+            const approvedOwner = approvedFile.getOwner() ? approvedFile.getOwner().getEmail() : '';
+            // Never stamp metadata onto a co-authored file someone else owns (canTagFile enforces it).
+            recordFileOwnership(approvedFile.getId(), approvedOwner.toLowerCase() === config.PRIMARY_USER_EMAIL.toLowerCase());
+            tagAsHumanAuthored(approvedFile, {
+              topic: classification.topic,
+              style: classification.style,
+              confidenceScore: Number(row[10] || 1)
+            });
+          } catch (_tagErr) {
+            Logger.log('[WARN] tagAsHumanAuthored failed for ' + fileId + ': ' + ((_tagErr && _tagErr.message) || _tagErr));
+          }
         }
 
         syncTaxonomy(ss, config, classification, title, year);
@@ -1148,46 +1156,52 @@ function remediateStyleIndexSheet(ss, config) {
   ss = ss || SpreadsheetApp.openById(DEFAULT_CONFIG.SPREADSHEET_ID);
   config = config || loadSystemConfig(ss);
 
-  // 1. Clean Master Index dates & deduplicate by File ID
+  // 1. Clean Master Index dates & deduplicate by modality-aware ID (Drive ID, gmail:<id>, comment:...)
   const masterSheet = ss.getSheetByName(config.SHEETS.MASTER_INDEX);
   if (masterSheet && masterSheet.getLastRow() > 2) {
-    if (typeof SparkCore !== "undefined" && SparkCore.normalizeDateColumn && SparkCore.deduplicateRowsByColumn) {
+    if (typeof SparkCore !== "undefined" && SparkCore.normalizeDateColumn) {
       SparkCore.normalizeDateColumn(masterSheet, 2, { startRow: 3, fullDate: false });
-      SparkCore.deduplicateRowsByColumn(masterSheet, 8, { startRow: 3, extractId: true });
     } else {
       const rows = masterSheet.getDataRange().getValues();
-      const seenIds = new Set();
-      const duplicateRowIndices = [];
       const yearVals = [];
       let yearsChanged = false;
-
       for (let i = 2; i < rows.length; i++) {
         const rawYear = rows[i][1];
         const cleanYear = normalizeYearOrDateCell(rawYear);
         yearVals.push([cleanYear]);
-        if (cleanYear !== String(rawYear)) {
-          yearsChanged = true;
-        }
-
-        const url = String(rows[i][7] || '').trim();
-        const match = url.match(/[-\w]{25,}/);
-        const idKey = match ? match[0] : url;
-        if (idKey && url.startsWith('http')) {
-          if (seenIds.has(idKey)) {
-            duplicateRowIndices.push(i + 1);
-          } else {
-            seenIds.add(idKey);
-          }
-        }
+        if (cleanYear !== String(rawYear)) yearsChanged = true;
       }
-
       if (yearsChanged && yearVals.length > 0) {
         masterSheet.getRange(3, 2, yearVals.length, 1).setValues(yearVals);
       }
+    }
 
-      for (let d = duplicateRowIndices.length - 1; d >= 0; d--) {
-        masterSheet.deleteRow(duplicateRowIndices[d]);
+    const rows = masterSheet.getDataRange().getValues();
+    const seenIds = new Set();
+    const duplicateRowIndices = [];
+    for (let i = 2; i < rows.length; i++) {
+      const raw = String(rows[i][7] || '').trim();
+      if (!raw) continue;
+      let idKey = '';
+      const gmailUrlMatch = raw.match(/mail\.google\.com\/.*#all\/([-\w]+)/i);
+      if (gmailUrlMatch) {
+        idKey = 'gmail:' + gmailUrlMatch[1];
+      } else if (raw.indexOf('gmail:') === 0 || raw.indexOf('comment:') === 0) {
+        idKey = raw;
+      } else if (raw.startsWith('http')) {
+        const match = raw.match(/[-\w]{25,}/);
+        idKey = match ? match[0] : raw;
       }
+      if (idKey) {
+        if (seenIds.has(idKey)) {
+          duplicateRowIndices.push(i + 1);
+        } else {
+          seenIds.add(idKey);
+        }
+      }
+    }
+    for (let d = duplicateRowIndices.length - 1; d >= 0; d--) {
+      masterSheet.deleteRow(duplicateRowIndices[d]);
     }
   }
 
@@ -1305,9 +1319,6 @@ function getIndexedFileIds(ss, config) {
     { name: config.SHEETS.REVIEW_QUEUE, col: 3 },
     { name: config.SHEETS.REJECTED_LOG, col: 10 }
   ];
-  if (typeof SparkCore !== "undefined" && SparkCore.getIndexedFileIds) {
-    return SparkCore.getIndexedFileIds(ss, map);
-  }
   const ids = new Set();
   map.forEach(item => {
     const sheet = ss.getSheetByName(item.name);
@@ -1316,6 +1327,15 @@ function getIndexedFileIds(ss, config) {
       vals.forEach(r => {
         const raw = String(r[0] || '').trim();
         if (!raw) return;
+        const gmailUrlMatch = raw.match(/mail\.google\.com\/.*#all\/([-\w]+)/i);
+        if (gmailUrlMatch) {
+          ids.add('gmail:' + gmailUrlMatch[1]);
+          return;
+        }
+        if (raw.indexOf('gmail:') === 0 || raw.indexOf('comment:') === 0) {
+          ids.add(raw);
+          return;
+        }
         const match = raw.match(/[-\w]{25,}/);
         if (match) ids.add(match[0]);
         else ids.add(raw);
@@ -1323,6 +1343,338 @@ function getIndexedFileIds(ss, config) {
     }
   });
   return ids;
+}
+
+/**
+ * Maps a Drive file MIME type to its Master Index / Review_Queue Modality value.
+ */
+function getFileModality(file) {
+  const mime = (file && typeof file.getMimeType === 'function') ? file.getMimeType() : '';
+  if (mime === (typeof MimeType !== 'undefined' && MimeType.GOOGLE_SLIDES) || mime === 'application/vnd.google-apps.presentation') {
+    return 'Slides';
+  }
+  return 'Doc';
+}
+
+/**
+ * Strips quoted reply chains, inline `>` quotes, forwarded blocks, `-- ` signatures,
+ * and mobile footers from a sent email body before MIN_WORD_COUNT and Gemini classification.
+ */
+function stripEmailBody(rawText) {
+  if (!rawText) return '';
+  let text = String(rawText).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  // 1. Truncate at forwarded message or original message headers
+  const blockMarkers = [
+    /^[ \t]*-{5,}\s*Forwarded message\s*-{5,}.*$/im,
+    /^[ \t]*-{5,}\s*Original Message\s*-{5,}.*$/im,
+    /^[ \t]*Begin forwarded message:\s*$/im
+  ];
+  for (let i = 0; i < blockMarkers.length; i++) {
+    const m = blockMarkers[i].exec(text);
+    if (m) text = text.slice(0, m.index);
+  }
+
+  // 2. Truncate at reply-chain header ("On <date/person> wrote:", including wrapped 2-line form)
+  const replyMatch = /^[ \t]*On\b[\s\S]{0,200}?\bwrote:\s*$/m.exec(text);
+  if (replyMatch) {
+    text = text.slice(0, replyMatch.index);
+  }
+
+  // 3. Truncate at standard signature delimiter ("-- " or "--" alone on a line)
+  const sigMatch = /^[ \t]*--[ \t]*$/m.exec(text);
+  if (sigMatch) {
+    text = text.slice(0, sigMatch.index);
+  }
+
+  // 4. Filter inline '>' quoted lines and mobile footers
+  const mobileFooterRe = /^[ \t]*(Sent from my (iPhone|iPad|iPod|Android|Galaxy|Pixel|BlackBerry|Mobile)|Sent from Mail for Windows|Sent from Outlook for (iOS|Android)|Get Outlook for (iOS|Android|Mac|Windows)|Sent via [^\n]+)[.\s]*$/i;
+  const lines = text.split('\n').filter(line => {
+    if (/^[ \t]*>/.test(line)) return false;
+    if (mobileFooterRe.test(line)) return false;
+    return true;
+  });
+
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Extracts a header value (case-insensitive) from a Gmail API message resource.
+ */
+function getGmailHeader(message, name) {
+  const headers = (message && message.payload && message.payload.headers) || [];
+  const target = String(name || '').toLowerCase();
+  for (let i = 0; i < headers.length; i++) {
+    if (String(headers[i].name || '').toLowerCase() === target) {
+      return String(headers[i].value || '');
+    }
+  }
+  return '';
+}
+
+/**
+ * Decodes a base64url string from Gmail API message payload parts into UTF-8 text.
+ */
+function decodeBase64Url(data) {
+  if (!data) return '';
+  if (typeof Utilities !== 'undefined' && Utilities.base64DecodeWebSafe) {
+    const bytes = Utilities.base64DecodeWebSafe(data);
+    return Utilities.newBlob(bytes).getDataAsString();
+  }
+  return String(data);
+}
+
+/**
+ * Walks a Gmail message payload recursively to extract plain text (falling back to stripped HTML).
+ */
+function extractPlainTextFromGmailMessage(message) {
+  if (!message || !message.payload) return '';
+  const plainParts = [];
+  const htmlParts = [];
+
+  const walk = (part) => {
+    if (!part) return;
+    const mime = String(part.mimeType || '').toLowerCase();
+    if (mime === 'text/plain' && part.body && part.body.data) {
+      plainParts.push(decodeBase64Url(part.body.data));
+    } else if (mime === 'text/html' && part.body && part.body.data) {
+      htmlParts.push(decodeBase64Url(part.body.data));
+    }
+    if (Array.isArray(part.parts)) {
+      part.parts.forEach(walk);
+    }
+  };
+
+  walk(message.payload);
+  if (plainParts.length > 0) return plainParts.join('\n\n');
+  if (htmlParts.length > 0) {
+    return htmlParts.join('\n\n')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+  return String(message.snippet || '');
+}
+
+/**
+ * Shared evaluation and routing helper for non-file text entries (Email, Comment/Reply).
+ * Enforces MIN_WORD_COUNT, calls Gemini, and routes into masterRows, queueRows, or rejectedRows.
+ */
+function evaluateAndRouteTextEntry(ss, config, entry, out) {
+  const text = String(entry.text || '').substring(0, config.MAX_TEXT_LENGTH || 8000);
+  const wordCount = countWords(text);
+  const sourceCol = entry.masterSource || entry.url;
+  const rejectedSource = entry.rejectedSource || entry.url;
+
+  if (wordCount < config.MIN_WORD_COUNT) {
+    out.rejectedRows.push([
+      entry.title, entry.todayStr, 'Wryen Meek (' + config.PRIMARY_USER_EMAIL + ')',
+      'Below Minimum Length / Non-Substantive', 'Self',
+      'Working Notes / Short Fragment', 'Short Fragment (< ' + config.MIN_WORD_COUNT + ' words)',
+      'Informal & Concise',
+      entry.shortReasonPrefix + ' word count (' + wordCount + ' words) below ' + config.MIN_WORD_COUNT + '-word threshold; fails Rule 3.',
+      rejectedSource, 'Excluded [Modality:' + entry.modality + ']'
+    ]);
+    return;
+  }
+
+  out.evaluated++;
+  const classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
+  if (classification.isAiGenerated) {
+    out.rejectedRows.push([
+      entry.title, entry.todayStr, 'Gemini / GenAI Agent', 'AI-Generated / GenAI Artifact',
+      classification.audience, classification.topic, classification.style, classification.tone,
+      classification.rejectionReason || 'Identified as GenAI-generated or automated output; fails Rule 1.',
+      rejectedSource, 'Excluded [Modality:' + entry.modality + ']'
+    ]);
+    return;
+  }
+
+  const isHighConfidence = classification.confidenceScore >= config.CONFIDENCE_THRESHOLD && !classification.hasAmbiguity;
+  if (isHighConfidence) {
+    out.masterRows.push([
+      entry.title, entry.docYear, classification.audience, classification.topic,
+      classification.style, classification.tone, classification.exemplaryQuote,
+      sourceCol, classification.strategicNotes, entry.modality
+    ]);
+    syncTaxonomy(ss, config, classification, entry.title, entry.docYear);
+    logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.autoAction);
+  } else {
+    out.queueRows.push([
+      entry.title, entry.url, entry.dedupKey, entry.docYear,
+      classification.audience, classification.topic, classification.style,
+      classification.tone, classification.exemplaryQuote, classification.strategicNotes,
+      classification.confidenceScore, 'PENDING_REVIEW', entry.modality
+    ]);
+    logEvalRecord(ss, config, { getName: () => entry.title, getId: () => entry.dedupKey }, classification, entry.queueAction);
+  }
+}
+
+/**
+ * Scans Gmail `in:sent` messages, strips reply chains/signatures/footers BEFORE MIN_WORD_COUNT,
+ * deduplicates using `gmail:<messageId>`, and routes entries with Modality = 'Email'.
+ */
+function scanSentEmails(ss, config, existingIds, options) {
+  if (typeof Gmail === 'undefined' || !Gmail.Users || !Gmail.Users.Messages) {
+    return { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
+  }
+  const opts = options || {};
+  const maxMessages = opts.maxMessages || config.BATCH_SIZE || 10;
+  const todayStr = opts.todayStr || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const budget = opts.budget || null;
+
+  const out = { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
+
+  const listRes = Gmail.Users.Messages.list('me', {
+    q: 'in:sent',
+    maxResults: maxMessages,
+    fields: 'messages(id, threadId)'
+  });
+  const messages = (listRes && listRes.messages) || [];
+
+  for (let i = 0; i < messages.length; i++) {
+    const msgId = messages[i].id;
+    const dedupKey = 'gmail:' + msgId;
+    if (!msgId || existingIds.has(dedupKey)) continue;
+    existingIds.add(dedupKey);
+    out.scanned++;
+
+    const fullMsg = Gmail.Users.Messages.get('me', msgId, { format: 'full' });
+    const subject = getGmailHeader(fullMsg, 'Subject') || '(No Subject)';
+    const rawDate = getGmailHeader(fullMsg, 'Date');
+    const msgDate = rawDate ? new Date(rawDate) : new Date();
+    const docYear = isNaN(msgDate.getTime())
+      ? String(new Date().getFullYear())
+      : Utilities.formatDate(msgDate, Session.getScriptTimeZone(), 'yyyy');
+    const msgUrl = 'https://mail.google.com/mail/u/0/#all/' + msgId;
+
+    if (isExcludedTitlePrefix(subject, config.EXCLUDED_TITLE_PREFIXES)) {
+      out.rejectedRows.push([
+        subject, todayStr, 'Wryen Meek / Automated System', 'Zero-Token Gatekeeper Filter',
+        'Self & Operations', 'Self-Referential Style Artifact / Calendar Auto-Reply',
+        'Structured Reference / Template', 'Functional & Objective',
+        'Excluded by title prefix (calendar auto-reply or self-referential artifact).',
+        msgUrl, 'Excluded [Modality:Email]'
+      ]);
+      continue;
+    }
+
+    const strippedBody = stripEmailBody(extractPlainTextFromGmailMessage(fullMsg));
+    evaluateAndRouteTextEntry(ss, config, {
+      title: subject,
+      url: msgUrl,
+      dedupKey,
+      docYear,
+      modality: 'Email',
+      text: strippedBody,
+      todayStr,
+      budget,
+      shortReasonPrefix: 'Post-strip',
+      autoAction: 'AUTO_INDEXED_EMAIL',
+      queueAction: 'QUEUED_EMAIL'
+    }, out);
+  }
+
+  return out;
+}
+
+/**
+ * Ingests Wryen-authored Drive comments and replies for one file using Drive.Comments.get / Drive.Replies.get.
+ * Skips empty resolve/reopen actions and deduplicates using `comment:<fileId>:<commentId>[:<replyId>]`.
+ */
+function scanDriveCommentsForFile(ss, file, config, existingIds, options) {
+  if (typeof Drive === 'undefined' || !Drive.Comments || !Drive.Comments.list) {
+    return { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
+  }
+  const opts = options || {};
+  const todayStr = opts.todayStr || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const budget = opts.budget || null;
+  const fileId = file.getId();
+  const fileName = file.getName();
+  const fileUrl = file.getUrl();
+
+  const out = { scanned: 0, evaluated: 0, masterRows: [], queueRows: [], rejectedRows: [] };
+
+  const res = Drive.Comments.list(fileId, {
+    pageSize: 100,
+    includeDeleted: false,
+    fields: 'comments(id, content, deleted, author(me, emailAddress, displayName), createdTime, replies(id, action, content, deleted, author(me, emailAddress, displayName), createdTime))'
+  });
+  const comments = (res && res.comments) || [];
+
+  const handleEntry = (entryId, entryType, rawContent, author, createdTime) => {
+    if (!isCurrentUserAuthor(author, config)) return;
+    const text = String(rawContent || '').trim();
+    if (!text || existingIds.has(entryId)) return;
+    existingIds.add(entryId);
+    out.scanned++;
+
+    const createdDate = createdTime ? new Date(createdTime) : new Date();
+    const docYear = isNaN(createdDate.getTime())
+      ? String(new Date().getFullYear())
+      : Utilities.formatDate(createdDate, Session.getScriptTimeZone(), 'yyyy');
+
+    evaluateAndRouteTextEntry(ss, config, {
+      title: fileName + ' [' + entryType + ']',
+      url: fileUrl,
+      masterSource: entryId,
+      rejectedSource: entryId,
+      dedupKey: entryId,
+      docYear,
+      modality: 'Comment',
+      text,
+      todayStr,
+      budget,
+      shortReasonPrefix: entryType,
+      autoAction: 'AUTO_INDEXED_COMMENT',
+      queueAction: 'QUEUED_COMMENT'
+    }, out);
+  };
+
+  for (let i = 0; i < comments.length; i++) {
+    let comment = comments[i];
+    if (!comment || comment.deleted) continue;
+    const commentKey = 'comment:' + fileId + ':' + comment.id;
+    if (comment.id && !existingIds.has(commentKey) && typeof Drive.Comments.get === 'function') {
+      try {
+        const fetched = Drive.Comments.get(fileId, comment.id, {
+          fields: 'id, content, deleted, author(me, emailAddress, displayName), createdTime, replies(id, action, content, deleted, author(me, emailAddress, displayName), createdTime)'
+        });
+        if (fetched) comment = fetched;
+      } catch (e) {
+        Logger.log('[COMMENTS] Drive.Comments.get failed for ' + fileId + '/' + comment.id + ': ' + e.toString());
+      }
+    }
+    if (comment.deleted) continue;
+    handleEntry(commentKey, 'Comment', comment.content, comment.author, comment.createdTime);
+
+    const replies = Array.isArray(comment.replies) ? comment.replies : [];
+    for (let r = 0; r < replies.length; r++) {
+      let reply = replies[r];
+      if (!reply || reply.deleted) continue;
+      const replyKey = 'comment:' + fileId + ':' + comment.id + ':' + reply.id;
+      if (reply.id && !existingIds.has(replyKey) && Drive.Replies && typeof Drive.Replies.get === 'function') {
+        try {
+          const fetchedReply = Drive.Replies.get(fileId, comment.id, reply.id, {
+            fields: 'id, action, content, deleted, author(me, emailAddress, displayName), createdTime'
+          });
+          if (fetchedReply) reply = fetchedReply;
+        } catch (e) {
+          Logger.log('[COMMENTS] Drive.Replies.get failed for ' + fileId + '/' + comment.id + '/' + reply.id + ': ' + e.toString());
+        }
+      }
+      if (reply.deleted) continue;
+      // Empty resolve/reopen actions are skipped because replyContent is empty.
+      const replyContent = String(reply.content || '').trim();
+      if (!replyContent) continue;
+      handleEntry(replyKey, 'Reply', replyContent, reply.author, reply.createdTime);
+    }
+  }
+
+  return out;
 }
 
 /**

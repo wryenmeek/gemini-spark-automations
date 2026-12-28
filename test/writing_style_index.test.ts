@@ -397,17 +397,18 @@ function dataRows(ss: FakeSpreadsheet, name: string, headerRows: number) {
 // ---------------------------------------------------------------------------
 
 describe("Writing Style Index — schema contract", () => {
-  test("SHEET_COLUMNS declares Master Index (9), Review_Queue (12), Rejected Files (11), Taxonomy_Proposals (4)", () => {
+  test("SHEET_COLUMNS declares Master Index (10), Review_Queue (13), Rejected Files (11), Taxonomy_Proposals (4)", () => {
     const { context } = loadWritingStyle();
     const contract = readContract(context);
     expect(contract.MASTER_INDEX).toEqual([
       "Document Title", "Year/Date", "Target Audience", "Primary Topic", "Style Characteristics",
-      "Tone Markers", "Key Excerpts / Quotes", "Source URL", "Strategic Notes",
+      "Tone Markers", "Key Excerpts / Quotes", "Source URL", "Strategic Notes", "Modality",
     ]);
     expect(contract.REVIEW_QUEUE).toEqual([
       "Document Title", "File URL", "File ID", "Year/Date", "AI Suggested Target Audience",
       "AI Suggested Primary Topic", "AI Suggested Style Characteristics", "AI Suggested Tone Markers",
       "AI Suggested Key Quotes", "AI Suggested Strategic Notes", "AI Confidence", "Review Status",
+      "Modality",
     ]);
     expect(contract.REJECTED_LOG).toEqual([
       "File Title", "Date Assessed", "Author / Generator", "Rejection Category", "Target Audience",
@@ -1690,5 +1691,248 @@ describe("Writing Style Index — reopened #8/#10 regression checks", () => {
     const authors = context.listRevisionAuthors("BIG_FILE");
     expect(pageCalls).toBe(10);
     expect(authors[authors.length - 1]).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #11 Phase 3: Multi-modality expansion (Gmail Sent & Drive Comments/Replies)
+// ---------------------------------------------------------------------------
+
+describe("Writing Style Index — Phase 3 email stripping & Gmail ingestion", () => {
+  test("stripEmailBody strips reply chains, inline quotes, forwarded blocks, signatures, and mobile footers", () => {
+    const { context } = loadWritingStyle();
+
+    const replyFixture = [
+      "Here is my direct feedback on the proposal.",
+      "",
+      "On Mon, Mar 10, 2025 at 9:15 AM Alice <alice@example.com> wrote:",
+      "> Thanks for sending this over.",
+      "> Let me know what you think.",
+    ].join("\n");
+    expect(context.stripEmailBody(replyFixture)).toBe("Here is my direct feedback on the proposal.");
+
+    const inlineFixture = [
+      "First paragraph of original prose.",
+      "> quoted line one",
+      "  > indented quote line two",
+      "Second paragraph of original prose.",
+    ].join("\n");
+    expect(context.stripEmailBody(inlineFixture)).toBe(
+      "First paragraph of original prose.\nSecond paragraph of original prose."
+    );
+
+    const forwardedFixture = [
+      "FYI — see the note below for context.",
+      "",
+      "---------- Forwarded message ---------",
+      "From: Bob <bob@example.com>",
+      "Subject: Old thread",
+      "Quoted forwarded body that must not be counted.",
+    ].join("\n");
+    expect(context.stripEmailBody(forwardedFixture)).toBe("FYI — see the note below for context.");
+
+    const sigAndFooterFixture = [
+      "Short closing note.",
+      "Sent from my iPhone",
+      "-- ",
+      "Wryen Meek",
+      "Game Designer & Writer",
+    ].join("\n");
+    expect(context.stripEmailBody(sigAndFooterFixture)).toBe("Short closing note.");
+  });
+
+  test("scanSentEmails enforces MIN_WORD_COUNT post-strip and routes Email modality rows", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+
+    const shortAfterStrip = [
+      "Only ten real words in my actual reply here today.",
+      "",
+      "On Tue, Jan 7, 2025 at 10:00 AM Bob <bob@example.com> wrote:",
+      "> " + words(200),
+    ].join("\n");
+    const longRealEmail = words(180) + "\n\n--\nWryen Meek\nSent from my iPhone";
+
+    const byId: Record<string, any> = {
+      msg_short: {
+        id: "msg_short",
+        payload: {
+          headers: [
+            { name: "Subject", value: "Quick Reply" },
+            { name: "Date", value: "2025-01-07T12:00:00Z" },
+          ],
+          mimeType: "text/plain",
+          body: { data: shortAfterStrip },
+        },
+      },
+      msg_long: {
+        id: "msg_long",
+        payload: {
+          headers: [
+            { name: "Subject", value: "Campaign Design Notes" },
+            { name: "Date", value: "2025-01-08T12:00:00Z" },
+          ],
+          mimeType: "text/plain",
+          body: { data: longRealEmail },
+        },
+      },
+    };
+    const calls: string[] = [];
+    const { context } = loadWritingStyle({
+      ss,
+      mocks: {
+        Utilities: {
+          ...createUtilitiesMock(),
+          base64DecodeWebSafe: (s: string) => s,
+          newBlob: (b: string) => ({ getDataAsString: () => b }),
+        },
+        Gmail: {
+          Users: {
+            Messages: {
+              list: () => ({ messages: [{ id: "msg_short" }, { id: "msg_long" }] }),
+              get: (_u: string, id: string) => byId[id],
+            },
+          },
+        },
+        UrlFetchApp: geminiFake({ "Campaign Design Notes": classification() }, calls),
+      },
+    });
+    const config = context.loadSystemConfig(ss);
+    const existingIds = context.getIndexedFileIds(ss, config);
+    const res = context.scanSentEmails(ss, config, existingIds);
+
+    expect(calls).toEqual(["Campaign Design Notes"]);
+    expect(res.rejectedRows.length).toBe(1);
+    expect(res.rejectedRows[0][0]).toBe("Quick Reply");
+    expect(res.rejectedRows[0][8]).toContain("Post-strip word count");
+    expect(res.masterRows.length).toBe(1);
+    expect(res.masterRows[0].length).toBe(contract.MASTER_INDEX!.length);
+    expect(res.masterRows[0][col(contract, "MASTER_INDEX", "Modality") - 1]).toBe("Email");
+  });
+});
+
+describe("Writing Style Index — Phase 3 Drive Comments/Replies & cross-modality dedup", () => {
+  test("scanDriveCommentsForFile calls Drive.Comments.get / Drive.Replies.get and skips empty resolve actions", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const fetchedComments: string[] = [];
+    const fetchedReplies: string[] = [];
+    const calls: string[] = [];
+
+    const file = makeFile({ id: "DOC_WITH_COMMENTS_000000000000", name: "Design Doc" });
+    const { context } = loadWritingStyle({
+      ss,
+      files: [file],
+      mocks: {
+        Drive: {
+          Comments: {
+            list: () => ({
+              comments: [{ id: "c1", replies: [{ id: "r_resolve" }, { id: "r_text" }] }],
+            }),
+            get: (_fid: string, cid: string) => {
+              fetchedComments.push(cid);
+              return {
+                id: cid,
+                content: words(170),
+                author: { emailAddress: OWNER, me: true },
+                createdTime: "2025-02-01T12:00:00Z",
+                replies: [{ id: "r_resolve" }, { id: "r_text" }],
+              };
+            },
+          },
+          Replies: {
+            get: (_fid: string, _cid: string, rid: string) => {
+              fetchedReplies.push(rid);
+              if (rid === "r_resolve") {
+                return { id: rid, action: "resolve", content: "", author: { emailAddress: OWNER, me: true } };
+              }
+              return {
+                id: rid,
+                action: "",
+                content: words(165),
+                author: { emailAddress: OWNER, me: true },
+                createdTime: "2025-02-02T12:00:00Z",
+              };
+            },
+          },
+        },
+        UrlFetchApp: geminiFake(
+          {
+            "Design Doc [Comment]": classification(),
+            "Design Doc [Reply]": classification({ confidenceScore: 0.6, hasAmbiguity: true }),
+          },
+          calls
+        ),
+      },
+    });
+    const config = context.loadSystemConfig(ss);
+    const existingIds = context.getIndexedFileIds(ss, config);
+    const res = context.scanDriveCommentsForFile(ss, file, config, existingIds);
+
+    expect(fetchedComments).toEqual(["c1"]);
+    expect(fetchedReplies).toEqual(["r_resolve", "r_text"]);
+    expect(calls).toEqual(["Design Doc [Comment]", "Design Doc [Reply]"]);
+    expect(res.masterRows.length).toBe(1);
+    expect(res.masterRows[0][col(contract, "MASTER_INDEX", "Modality") - 1]).toBe("Comment");
+    expect(res.queueRows.length).toBe(1);
+    expect(res.queueRows[0][col(contract, "REVIEW_QUEUE", "Modality") - 1]).toBe("Comment");
+    expect(res.queueRows[0][col(contract, "REVIEW_QUEUE", "File ID") - 1]).toBe(
+      "comment:DOC_WITH_COMMENTS_000000000000:c1:r_text"
+    );
+  });
+
+  test("getIndexedFileIds deduplicates Drive, Gmail, and Comment IDs without cross-modality collisions", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+
+    const mRow = new Array(contract.MASTER_INDEX!.length).fill("");
+    mRow[col(contract, "MASTER_INDEX", "Source URL") - 1] = "https://mail.google.com/mail/u/0/#all/18f1234567890abcd";
+    ss.sheet("Master Index").appendRow(mRow);
+
+    const qRow = new Array(contract.REVIEW_QUEUE!.length).fill("");
+    qRow[col(contract, "REVIEW_QUEUE", "File ID") - 1] = "comment:DOC_000000000000000000000:c1:r2";
+    ss.sheet("Review_Queue").appendRow(qRow);
+
+    const rRow = new Array(contract.REJECTED_LOG!.length).fill("");
+    rRow[col(contract, "REJECTED_LOG", "File ID / URL") - 1] = "gmail:18f9999999999ffff";
+    ss.sheet("Rejected Files").appendRow(rRow);
+
+    const ids: Set<string> = boot.context.getIndexedFileIds(ss, boot.context.loadSystemConfig(ss));
+    expect(ids.has("gmail:18f1234567890abcd")).toBe(true);
+    expect(ids.has("comment:DOC_000000000000000000000:c1:r2")).toBe(true);
+    expect(ids.has("DOC_000000000000000000000")).toBe(false);
+    expect(ids.has("gmail:18f9999999999ffff")).toBe(true);
+  });
+
+  test("syncApprovedReviewsFromQueue preserves Email modality and skips DriveApp.getFileById", () => {
+    const boot = loadWritingStyle({ ss: new FakeSpreadsheet() });
+    const contract = readContract(boot.context);
+    const ss = seededSpreadsheet(contract);
+    const qRow = new Array(contract.REVIEW_QUEUE!.length).fill("");
+    qRow[0] = "Sent Strategy Email";
+    qRow[1] = "https://mail.google.com/mail/u/0/#all/18f0000000001";
+    qRow[2] = "gmail:18f0000000001";
+    qRow[3] = "2025";
+    qRow[11] = "APPROVED";
+    qRow[12] = "Email";
+    ss.sheet("Review_Queue").appendRow(qRow);
+
+    const { context } = loadWritingStyle({
+      ss,
+      mocks: {
+        DriveApp: {
+          getFileById: () => {
+            throw new Error("should not call DriveApp.getFileById for Email modality");
+          },
+        },
+      },
+    });
+    context.syncApprovedReviewsFromQueue();
+    const master = dataRows(ss, "Master Index", 2);
+    expect(master.length).toBe(1);
+    expect(master[0]![col(contract, "MASTER_INDEX", "Modality") - 1]).toBe("Email");
   });
 });
