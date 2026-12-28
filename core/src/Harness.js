@@ -463,6 +463,7 @@ var Harness = (function() {
     options = options || {};
     const timeoutMs = typeof options.timeoutMs === "number" ? options.timeoutMs : DEFAULT_LOCK_TIMEOUT_MS;
     const contextName = options.contextName || "Script";
+    // Unlocked execution is intentional when LockService is absent (e.g., GAS test contexts).
     const lock = options.lock !== undefined
       ? options.lock
       : ((typeof LockService !== "undefined" && typeof LockService.getScriptLock === "function")
