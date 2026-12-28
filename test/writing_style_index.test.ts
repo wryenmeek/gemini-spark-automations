@@ -2006,8 +2006,8 @@ describe("Writing Style Index — Phase 3 Drive Comments/Replies & cross-modalit
     const { context } = loadWritingStyle({ ss });
     context.ensureModalityHeaders(ss, context.loadSystemConfig(ss));
 
-    expect(master.getRange(2, contract.MASTER_INDEX!.length, 1, 1).getValues()[0][0]).toBe("Modality");
-    expect(queue.getRange(1, contract.REVIEW_QUEUE!.length, 1, 1).getValues()[0][0]).toBe("Modality");
+    expect(master.getRange(2, contract.MASTER_INDEX!.length, 1, 1).getValues()[0]?.[0]).toBe("Modality");
+    expect(queue.getRange(1, contract.REVIEW_QUEUE!.length, 1, 1).getValues()[0]?.[0]).toBe("Modality");
   });
 
   test("evaluateAndRouteTextEntry sleeps even when Gemini throws or classifies as AI-generated", () => {
