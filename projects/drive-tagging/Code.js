@@ -189,6 +189,10 @@ function syncApprovedTagsFromSheet() {
   if (!queueSheet || queueSheet.getLastRow() < 2) return;
   const data = queueSheet.getDataRange().getValues();
   const existingTaxonomy = new Set(getCanonicalTaxonomy(taxonomySheet).map(t => t.toLowerCase()));
+  const completedA1 = [];
+  const rejectedA1 = [];
+  const newTaxonomyRows = [];
+  const newEvalRows = [];
 
   for (let i = 1; i < data.length; i++) {
     const row = data[i];
@@ -217,16 +221,16 @@ function syncApprovedTagsFromSheet() {
         };
 
         file.setDescription(JSON.stringify(jsonlPayload));
-        queueSheet.getRange(i + 1, 12).setValue('COMPLETED');
+        completedA1.push('L' + (i + 1));
 
         // Add any newly approved tags to Tag_Taxonomy_Master
         finalTagsArray.forEach(tag => {
           if (!existingTaxonomy.has(tag.toLowerCase())) {
-            SparkCore.SheetKit.batchAppendRows(taxonomySheet, [[
+            newTaxonomyRows.push([
               tag,
               'Approved Extension',
               'Added via Review_Queue approval'
-            ]]);
+            ]);
             existingTaxonomy.add(tag.toLowerCase());
           }
         });
@@ -234,7 +238,7 @@ function syncApprovedTagsFromSheet() {
         // Log to Evals_and_Corrections_Log if human modified the AI suggestions
         const aiSuggestedTags = String(row[4] || '').trim();
         if (humanAction === 'Approved with Corrections' || aiSuggestedTags !== finalTagsString || row[3] !== finalDocType) {
-          SparkCore.SheetKit.batchAppendRows(evalsSheet, [[
+          newEvalRows.push([
             fileId,
             row[0],
             String(row[10] || ''),
@@ -242,14 +246,27 @@ function syncApprovedTagsFromSheet() {
             JSON.stringify({ doc_type: finalDocType, tags: finalTagsArray }),
             humanAction === 'Approved with Corrections' ? 'Correction' : 'Tag Refinement',
             new Date()
-          ]]);
+          ]);
         }
       } catch (err) {
         Logger.log('Error syncing file ' + fileId + ': ' + err.toString());
       }
     } else if (status === 'PENDING_REVIEW' && humanAction === 'Rejected') {
-      queueSheet.getRange(i + 1, 12).setValue('REJECTED');
+      rejectedA1.push('L' + (i + 1));
     }
+  }
+
+  if (completedA1.length > 0) {
+    queueSheet.getRangeList(completedA1).setValue('COMPLETED');
+  }
+  if (rejectedA1.length > 0) {
+    queueSheet.getRangeList(rejectedA1).setValue('REJECTED');
+  }
+  if (newTaxonomyRows.length > 0 && taxonomySheet) {
+    SparkCore.SheetKit.batchAppendRows(taxonomySheet, newTaxonomyRows);
+  }
+  if (newEvalRows.length > 0 && evalsSheet) {
+    SparkCore.SheetKit.batchAppendRows(evalsSheet, newEvalRows);
   }
 }
 

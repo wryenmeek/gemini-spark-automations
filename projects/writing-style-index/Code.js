@@ -967,6 +967,11 @@ function syncApprovedReviewsFromQueue() {
 
   if (reviewSheet && reviewSheet.getLastRow() > 1) {
     const data = reviewSheet.getDataRange().getValues();
+    const masterRows = [];
+    const evalRows = [];
+    const indexedA1 = [];
+    const rejectedA1 = [];
+
     for (let i = 1; i < data.length; i++) {
       const row = data[i];
       const status = String(row[11] || '').trim().toUpperCase();
@@ -984,7 +989,7 @@ function syncApprovedReviewsFromQueue() {
           strategicNotes: row[9]
         };
 
-        appendRowsInBatch(masterSheet, [[
+        masterRows.push([
           title,
           year,
           classification.audience,
@@ -994,7 +999,7 @@ function syncApprovedReviewsFromQueue() {
           classification.exemplaryQuote,
           url,
           classification.strategicNotes
-        ]]);
+        ]);
 
         try {
           const approvedFile = DriveApp.getFileById(fileId);
@@ -1011,18 +1016,27 @@ function syncApprovedReviewsFromQueue() {
         }
 
         syncTaxonomy(ss, config, classification, title, year);
-        reviewSheet.getRange(i + 1, 12).setValue('INDEXED');
-
-        const evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
-        if (evalSheet) {
-          appendRowsInBatch(evalSheet, [[new Date(), title, fileId, '', JSON.stringify(classification), 'HUMAN_APPROVED']]);
-        }
+        indexedA1.push('L' + (i + 1));
+        evalRows.push([new Date(), title, fileId, '', JSON.stringify(classification), 'HUMAN_APPROVED']);
       } else if (status === 'REJECTED') {
-        reviewSheet.getRange(i + 1, 12).setValue('REJECTED_ARCHIVED');
-        const evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
-        if (evalSheet) {
-          appendRowsInBatch(evalSheet, [[new Date(), row[0], row[2], '', JSON.stringify({ status: 'REJECTED' }), 'HUMAN_REJECTED']]);
-        }
+        rejectedA1.push('L' + (i + 1));
+        evalRows.push([new Date(), row[0], row[2], '', JSON.stringify({ status: 'REJECTED' }), 'HUMAN_REJECTED']);
+      }
+    }
+
+    if (masterRows.length > 0 && masterSheet) {
+      appendRowsInBatch(masterSheet, masterRows);
+    }
+    if (indexedA1.length > 0) {
+      reviewSheet.getRangeList(indexedA1).setValue('INDEXED');
+    }
+    if (rejectedA1.length > 0) {
+      reviewSheet.getRangeList(rejectedA1).setValue('REJECTED_ARCHIVED');
+    }
+    if (evalRows.length > 0) {
+      const evalSheet = ss.getSheetByName(config.SHEETS.EVALS_LOG);
+      if (evalSheet) {
+        appendRowsInBatch(evalSheet, evalRows);
       }
     }
   }
@@ -1047,6 +1061,9 @@ function applyApprovedTaxonomyMerges(ss, config) {
   };
 
   const propData = proposalsSheet.getDataRange().getValues();
+  const consolidatedA1 = [];
+  const pendingTaxAppends = {};
+
   for (let i = 1; i < propData.length; i++) {
     const category = String(propData[i][0] || '').trim();
     const canonicalTerm = String(propData[i][1] || '').trim();
@@ -1092,15 +1109,32 @@ function applyApprovedTaxonomyMerges(ss, config) {
         }
       }
       if (!canonicalExists) {
-        if (category === config.SHEETS.AUDIENCES) {
-          appendRowsInBatch(taxSheet, [[canonicalTerm, 'Consolidated canonical audience category.', 'Merged via Taxonomy_Proposals']]);
-        } else {
-          appendRowsInBatch(taxSheet, [[canonicalTerm, 'Consolidated canonical taxonomy term.']]);
+        if (!pendingTaxAppends[category]) {
+          pendingTaxAppends[category] = { sheet: taxSheet, rows: [], queuedTerms: new Set() };
+        }
+        const canonicalLower = canonicalTerm.toLowerCase();
+        if (!pendingTaxAppends[category].queuedTerms.has(canonicalLower)) {
+          pendingTaxAppends[category].queuedTerms.add(canonicalLower);
+          if (category === config.SHEETS.AUDIENCES) {
+            pendingTaxAppends[category].rows.push([canonicalTerm, 'Consolidated canonical audience category.', 'Merged via Taxonomy_Proposals']);
+          } else {
+            pendingTaxAppends[category].rows.push([canonicalTerm, 'Consolidated canonical taxonomy term.']);
+          }
         }
       }
     }
 
-    proposalsSheet.getRange(i + 1, 4).setValue('CONSOLIDATED');
+    consolidatedA1.push('D' + (i + 1));
+  }
+
+  Object.keys(pendingTaxAppends).forEach(category => {
+    const entry = pendingTaxAppends[category];
+    if (entry.rows.length > 0) {
+      appendRowsInBatch(entry.sheet, entry.rows);
+    }
+  });
+  if (consolidatedA1.length > 0) {
+    proposalsSheet.getRangeList(consolidatedA1).setValue('CONSOLIDATED');
   }
 }
 
@@ -1124,12 +1158,15 @@ function remediateStyleIndexSheet(ss, config) {
       const rows = masterSheet.getDataRange().getValues();
       const seenIds = new Set();
       const duplicateRowIndices = [];
+      const yearVals = [];
+      let yearsChanged = false;
 
       for (let i = 2; i < rows.length; i++) {
         const rawYear = rows[i][1];
         const cleanYear = normalizeYearOrDateCell(rawYear);
+        yearVals.push([cleanYear]);
         if (cleanYear !== String(rawYear)) {
-          masterSheet.getRange(i + 1, 2).setValue(cleanYear);
+          yearsChanged = true;
         }
 
         const url = String(rows[i][7] || '').trim();
@@ -1142,6 +1179,10 @@ function remediateStyleIndexSheet(ss, config) {
             seenIds.add(idKey);
           }
         }
+      }
+
+      if (yearsChanged && yearVals.length > 0) {
+        masterSheet.getRange(3, 2, yearVals.length, 1).setValues(yearVals);
       }
 
       for (let d = duplicateRowIndices.length - 1; d >= 0; d--) {

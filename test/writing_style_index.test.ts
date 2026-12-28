@@ -62,6 +62,24 @@ class FakeSheet {
   getDataRange() {
     return this.getRange(1, 1, Math.max(1, this.getLastRow()), Math.max(1, this.getLastColumn()));
   }
+  getRangeList(a1List: string[]) {
+    const sheet = this;
+    return {
+      setValue: (v: any) => {
+        a1List.forEach((a1) => {
+          const m = /^([A-Z]+)(\d+)$/i.exec(a1);
+          if (!m) return;
+          const colStr = m[1]!.toUpperCase();
+          let colIdx = 0;
+          for (let i = 0; i < colStr.length; i++) {
+            colIdx = colIdx * 26 + (colStr.charCodeAt(i) - 64);
+          }
+          const rowIdx = Number(m[2]);
+          sheet.getRange(rowIdx, colIdx, 1, 1).setValue(v);
+        });
+      },
+    };
+  }
   getRange(row: number, col: number, numRows = 1, numCols = 1) {
     const sheet = this;
     const range = {
@@ -418,15 +436,20 @@ describe("Writing Style Index — schema contract", () => {
     expect(src).toContain(`{ name: config.SHEETS.MASTER_INDEX, col: ${col(contract, "MASTER_INDEX", "Source URL")} }`);
     expect(src).toContain(`{ name: config.SHEETS.REVIEW_QUEUE, col: ${col(contract, "REVIEW_QUEUE", "File ID")} }`);
     expect(src).toContain(`{ name: config.SHEETS.REJECTED_LOG, col: ${col(contract, "REJECTED_LOG", "File ID / URL")} }`);
-    // Review Status data validation + status writes
+    // Review Status data validation + status writes (batched via getRangeList)
     const statusCol = col(contract, "REVIEW_QUEUE", "Review Status");
+    const statusColLetter = String.fromCharCode(64 + statusCol);
     expect(src).toContain(`queueSheet.getRange(2, ${statusCol}, 999, 1).setDataValidation(statusRule)`);
-    expect(src).toContain(`reviewSheet.getRange(i + 1, ${statusCol}).setValue('INDEXED')`);
-    expect(src).toContain(`reviewSheet.getRange(i + 1, ${statusCol}).setValue('REJECTED_ARCHIVED')`);
-    // Taxonomy_Proposals Status column
+    expect(src).toContain(`indexedA1.push('${statusColLetter}' + (i + 1))`);
+    expect(src).toContain(`reviewSheet.getRangeList(indexedA1).setValue('INDEXED')`);
+    expect(src).toContain(`rejectedA1.push('${statusColLetter}' + (i + 1))`);
+    expect(src).toContain(`reviewSheet.getRangeList(rejectedA1).setValue('REJECTED_ARCHIVED')`);
+    // Taxonomy_Proposals Status column (batched via getRangeList)
     const proposalStatus = col(contract, "TAXONOMY_PROPOSALS", "Status");
+    const proposalStatusLetter = String.fromCharCode(64 + proposalStatus);
     expect(src).toContain(`proposalsSheet.getRange(2, ${proposalStatus}, 999, 1).setDataValidation(proposalRule)`);
-    expect(src).toContain(`proposalsSheet.getRange(i + 1, ${proposalStatus}).setValue('CONSOLIDATED')`);
+    expect(src).toContain(`consolidatedA1.push('${proposalStatusLetter}' + (i + 1))`);
+    expect(src).toContain(`proposalsSheet.getRangeList(consolidatedA1).setValue('CONSOLIDATED')`);
     // Rejected Files Notes column carries the [FolderID:...] marker used by auto-discovery
     expect(src).toContain(`rejectedSheet.getRange(2, ${col(contract, "REJECTED_LOG", "Notes")}, rejectedSheet.getLastRow() - 1, 1)`);
     // Taxonomy merge rewrites the Master Index taxonomy columns

@@ -802,6 +802,8 @@ describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
     let masterAudienceVals = [["TTRPG Players"], ["TTRPG Campaign Players"]];
     let deletedTaxRow = 0;
     let proposalStatus = "";
+    let proposalGetRangeListCalls = 0;
+    let proposalBatchedA1s: string[] = [];
 
     const mockSS = {
       getSheetByName: (name: string) => {
@@ -813,6 +815,13 @@ describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
                 ["Category", "Proposed Consolidated Term", "Terms to Merge", "Status"],
                 ["Audiences", "TTRPG Players & Game Masters", "TTRPG Players, TTRPG Campaign Players", "APPROVED"],
               ],
+            }),
+            getRangeList: (a1s: string[]) => ({
+              setValue: (v: string) => {
+                proposalGetRangeListCalls++;
+                proposalBatchedA1s = a1s;
+                if (a1s.length > 0) proposalStatus = v;
+              },
             }),
             getRange: () => ({
               setValue: (v: string) => {
@@ -858,6 +867,80 @@ describe("2. Writing Style & Tone Reference Index (Code.js)", () => {
     ]);
     expect(deletedTaxRow).toBe(3);
     expect(proposalStatus).toBe("CONSOLIDATED");
+    expect(proposalGetRangeListCalls).toBe(1);
+    expect(proposalBatchedA1s).toEqual(["D2"]);
+  });
+
+  test("syncApprovedTagsFromSheet batches status updates and appends once per target sheet", () => {
+    const getRangeListCalls: { a1s: string[]; value: string }[] = [];
+    const batchAppendCalls: { sheet: string; rows: any[][] }[] = [];
+    const fileDescriptions: Record<string, string> = {};
+
+    const queueSheet = {
+      name: "Review_Queue",
+      getLastRow: () => 4,
+      getDataRange: () => ({
+        getValues: () => [
+          ["Name", "URL", "FileId", "AI DocType", "AI Existing", "AI New", "Conf", "Action", "Final DocType", "Final Tags", "Reasoning", "Status"],
+          ["Doc1", "u1", "f1", "Note", "alpha", "beta", 0.9, "Approved with Corrections", "Note", "alpha, beta, gamma", "r1", "PENDING_REVIEW"],
+          ["Doc2", "u2", "f2", "Guide", "delta", "", 0.9, "Approved", "Guide", "delta, epsilon", "r2", "PENDING_REVIEW"],
+          ["Doc3", "u3", "f3", "Draft", "", "", 0.5, "Rejected", "Draft", "", "r3", "PENDING_REVIEW"],
+        ],
+      }),
+      getRangeList: (a1s: string[]) => ({
+        setValue: (value: string) => {
+          getRangeListCalls.push({ a1s, value });
+        },
+      }),
+    };
+    const taxonomySheet = {
+      name: "Tag_Taxonomy_Master",
+      getLastRow: () => 2,
+      getDataRange: () => ({
+        getValues: () => [["Tag"], ["alpha"]],
+      }),
+    };
+    const evalsSheet = {
+      name: "Evals_and_Corrections_Log",
+      getLastRow: () => 1,
+    };
+
+    const { context } = loadGasContext("drive-tagging", {
+      SpreadsheetApp: {
+        openById: () => ({
+          getSheetByName: (name: string) => {
+            if (name === "Review_Queue") return queueSheet;
+            if (name === "Tag_Taxonomy_Master") return taxonomySheet;
+            if (name === "Evals_and_Corrections_Log") return evalsSheet;
+            return null;
+          },
+        }),
+      },
+      DriveApp: {
+        getFileById: (id: string) => ({
+          setDescription: (desc: string) => {
+            fileDescriptions[id] = desc;
+          },
+        }),
+      },
+    });
+    context.SparkCore.SheetKit.batchAppendRows = (sheet: any, rows: any[][]) => {
+      batchAppendCalls.push({ sheet: sheet.name, rows });
+    };
+
+    context.syncApprovedTagsFromSheet();
+
+    expect(Object.keys(fileDescriptions)).toEqual(["f1", "f2"]);
+    expect(getRangeListCalls).toEqual([
+      { a1s: ["L2", "L3"], value: "COMPLETED" },
+      { a1s: ["L4"], value: "REJECTED" },
+    ]);
+    const taxCalls = batchAppendCalls.filter((c) => c.sheet === "Tag_Taxonomy_Master");
+    expect(taxCalls.length).toBe(1);
+    expect(taxCalls[0]!.rows.length).toBe(4); // beta, gamma, delta, epsilon
+    const evalCalls = batchAppendCalls.filter((c) => c.sheet === "Evals_and_Corrections_Log");
+    expect(evalCalls.length).toBe(1);
+    expect(evalCalls[0]!.rows.length).toBe(2); // Doc1 (Correction) + Doc2 (Tag Refinement)
   });
 
   test("classifySampleWithGemini cascades through dynamic model ladder on HTTP 429 quota exhaustion", () => {
