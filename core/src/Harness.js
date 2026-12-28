@@ -14,6 +14,10 @@ var Harness = (function() {
   const DEFAULT_STATE_CHUNK_BYTES = 8000; // Safely under GAS PropertiesService 9KB per-property limit
   const CHUNKED_STATE_VERSION = 1;
   const CHUNK_KEY_SUFFIX = "__chunk_";
+  const CONTROL_PLANE_SHEET_ID_KEY = "CONTROL_PLANE_SHEET_ID";
+  const CONTROL_PLANE_CONFIG_TAB = "System_Config";
+  const CONTROL_PLANE_TELEMETRY_TAB = "Run_Telemetry";
+  const CONTROL_PLANE_STATE_KEY = "SYSTEM_STATE_MACHINE";
 
   function logWarn_(msg) {
     if (typeof Logger !== "undefined" && typeof Logger.log === "function") {
@@ -800,6 +804,155 @@ var Harness = (function() {
     return false;
   }
 
+  function resolveControlPlaneSpreadsheetId_(options) {
+    if (options && typeof options.spreadsheetId === "string") {
+      const trimmed = options.spreadsheetId.trim();
+      if (trimmed) return trimmed;
+    }
+    try {
+      const props = resolvePropertiesStore_(options);
+      if (!props || typeof props.getProperty !== "function") {
+        return "";
+      }
+      const raw = props.getProperty(CONTROL_PLANE_SHEET_ID_KEY);
+      return typeof raw === "string" ? raw.trim() : "";
+    } catch (err) {
+      logWarn_("resolveControlPlaneSpreadsheetId_: PropertiesService read failed: " + String(err && err.message ? err.message : err));
+      return "";
+    }
+  }
+
+  function resolveControlPlaneSpreadsheet_(options, callerName) {
+    const spreadsheetId = resolveControlPlaneSpreadsheetId_(options);
+    if (!spreadsheetId) {
+      logWarn_(callerName + ": " + CONTROL_PLANE_SHEET_ID_KEY + " is unset; skipping Control Plane access.");
+      return null;
+    }
+    if (typeof SpreadsheetApp === "undefined" || typeof SpreadsheetApp.openById !== "function") {
+      logWarn_(callerName + ": SpreadsheetApp.openById is unavailable; skipping Control Plane access.");
+      return null;
+    }
+    try {
+      const ss = SpreadsheetApp.openById(spreadsheetId);
+      if (!ss) {
+        logWarn_(callerName + ": Control Plane spreadsheet '" + spreadsheetId + "' returned null.");
+        return null;
+      }
+      return ss;
+    } catch (err) {
+      logWarn_(callerName + ": failed to open Control Plane spreadsheet '" + spreadsheetId + "': " + String(err && err.message ? err.message : err));
+      return null;
+    }
+  }
+
+  /**
+   * Checks Automation_Control_Plane -> System_Config for SYSTEM_STATE_MACHINE.
+   * Fails open (returns { paused: false }) if CONTROL_PLANE_SHEET_ID is unset,
+   * SpreadsheetApp is unavailable, or the spreadsheet/tab cannot be read.
+   *
+   * @param {string} [pipelineId] - Optional pipeline identifier for logging context
+   * @param {Object} [options] - { spreadsheetId?: string, properties?: Properties, configTab?: string }
+   * @returns {{ paused: boolean, reason?: string }}
+   */
+  function isPipelinePaused(pipelineId, options) {
+    options = options || {};
+    const label = pipelineId ? ("isPipelinePaused(" + pipelineId + ")") : "isPipelinePaused";
+    const ss = resolveControlPlaneSpreadsheet_(options, label);
+    if (!ss) {
+      return { paused: false };
+    }
+    try {
+      const tabName = options.configTab || CONTROL_PLANE_CONFIG_TAB;
+      const sheet = typeof ss.getSheetByName === "function" ? ss.getSheetByName(tabName) : null;
+      if (!sheet) {
+        logWarn_(label + ": missing tab '" + tabName + "'; failing open.");
+        return { paused: false };
+      }
+      const dataRange = typeof sheet.getDataRange === "function" ? sheet.getDataRange() : null;
+      const rows = dataRange && typeof dataRange.getValues === "function" ? dataRange.getValues() : [];
+      if (!Array.isArray(rows)) {
+        return { paused: false };
+      }
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!Array.isArray(row) || row.length < 2) continue;
+        const key = String(row[0] || "").trim().toUpperCase();
+        if (key === CONTROL_PLANE_STATE_KEY) {
+          const state = String(row[1] || "").trim().toUpperCase();
+          if (state === "PAUSED") {
+            const reason = row.length >= 3 && row[2] !== null && row[2] !== undefined
+              ? String(row[2]).trim()
+              : "";
+            return reason ? { paused: true, reason: reason } : { paused: true };
+          }
+          return { paused: false };
+        }
+      }
+      return { paused: false };
+    } catch (err) {
+      logWarn_(label + ": failed reading " + CONTROL_PLANE_STATE_KEY + "; failing open: " + String(err && err.message ? err.message : err));
+      return { paused: false };
+    }
+  }
+
+  /**
+   * Appends a structured run log row to Automation_Control_Plane -> Run_Telemetry.
+   * Uses options.sheetKit.batchAppendRows when supplied, falling back to sheet.appendRow.
+   * Never throws: gracefully no-ops and returns false if Control Plane is unset or unreachable.
+   *
+   * @param {Object} entry - Telemetry fields { runTimestamp, pipelineName, pipelineId, executionEngine, status, itemsProcessed, itemsQueued, tokensModel, errors, outputLink, summary }
+   * @param {Object} [options] - { spreadsheetId?: string, properties?: Properties, telemetryTab?: string, sheetKit?: Object }
+   * @returns {boolean} True if row was appended, false otherwise
+   */
+  function logRunTelemetry(entry, options) {
+    options = options || {};
+    entry = entry || {};
+    const ss = resolveControlPlaneSpreadsheet_(options, "logRunTelemetry");
+    if (!ss) {
+      return false;
+    }
+    try {
+      const tabName = options.telemetryTab || CONTROL_PLANE_TELEMETRY_TAB;
+      const sheet = typeof ss.getSheetByName === "function" ? ss.getSheetByName(tabName) : null;
+      if (!sheet) {
+        logWarn_("logRunTelemetry: missing tab '" + tabName + "'; skipping write.");
+        return false;
+      }
+      const row = [
+        entry.runTimestamp || new Date().toISOString(),
+        entry.pipelineName || entry.pipelineId || "",
+        entry.executionEngine || "Apps Script",
+        entry.status || "",
+        entry.itemsProcessed || 0,
+        entry.itemsQueued || 0,
+        entry.tokensModel || "0 / N/A",
+        entry.errors || "",
+        entry.outputLink || "",
+        entry.summary || ""
+      ];
+      const sk = options.sheetKit || null;
+      if (sk && typeof sk.batchAppendRows === "function") {
+        sk.batchAppendRows(sheet, [row]);
+        return true;
+      }
+      if (typeof sheet.appendRow === "function") {
+        const sanitizedRow = row.map(function (cell) {
+          if (typeof cell === "string" && /^[=+\-@\t\r]/.test(cell)) {
+            return "'" + cell;
+          }
+          return cell;
+        });
+        sheet.appendRow(sanitizedRow);
+        return true;
+      }
+      logWarn_("logRunTelemetry: neither options.sheetKit.batchAppendRows nor sheet.appendRow is available; skipping write.");
+      return false;
+    } catch (err) {
+      logWarn_("logRunTelemetry: write skipped (" + entry.status + "): " + String(err && err.message ? err.message : err));
+      return false;
+    }
+  }
+
   return {
     DEFAULT_MAX_RUNTIME_MS: DEFAULT_MAX_RUNTIME_MS,
     DEFAULT_LOCK_TIMEOUT_MS: DEFAULT_LOCK_TIMEOUT_MS,
@@ -817,7 +970,9 @@ var Harness = (function() {
     installWeeklyTrigger: installWeeklyTrigger,
     createTaskAlert: createTaskAlert,
     upsertAlertTask: upsertAlertTask,
-    sendEmailDigest: sendEmailDigest
+    sendEmailDigest: sendEmailDigest,
+    isPipelinePaused: isPipelinePaused,
+    logRunTelemetry: logRunTelemetry
   };
 })();
 

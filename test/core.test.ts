@@ -3060,4 +3060,189 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(logs.some((l: string) => l.includes("[LOCKED]") && l.includes("AdapterContended"))).toBe(true);
     });
   });
+
+  describe("Control Plane (isPipelinePaused & logRunTelemetry)", () => {
+    function makeProps(map: Record<string, string>) {
+      return {
+        getProperty: (k: string) => (Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null),
+      };
+    }
+
+    test("isPipelinePaused returns { paused: false } when SYSTEM_STATE_MACHINE is ACTIVE", () => {
+      const logs: string[] = [];
+      const { context } = loadCoreContext({
+        Logger: { log: (m: string) => logs.push(m) },
+        PropertiesService: { getScriptProperties: () => makeProps({ CONTROL_PLANE_SHEET_ID: "cp-123" }) },
+        SpreadsheetApp: {
+          openById: (id: string) => {
+            expect(id).toBe("cp-123");
+            return {
+              getSheetByName: (name: string) =>
+                name === "System_Config"
+                  ? {
+                      getDataRange: () => ({
+                        getValues: () => [
+                          ["Key", "Value", "Reason"],
+                          ["SYSTEM_STATE_MACHINE", "ACTIVE", ""],
+                        ],
+                      }),
+                    }
+                  : null,
+            };
+          },
+        },
+      });
+
+      expect(context.SparkCore.isPipelinePaused("my-pipeline")).toEqual({ paused: false });
+      expect(logs.length).toBe(0);
+    });
+
+    test("isPipelinePaused returns { paused: true, reason } when SYSTEM_STATE_MACHINE is PAUSED", () => {
+      const { context } = loadCoreContext({
+        PropertiesService: { getScriptProperties: () => makeProps({ CONTROL_PLANE_SHEET_ID: "cp-123" }) },
+        SpreadsheetApp: {
+          openById: () => ({
+            getSheetByName: (name: string) =>
+              name === "System_Config"
+                ? {
+                    getDataRange: () => ({
+                      getValues: () => [["SYSTEM_STATE_MACHINE", "PAUSED", "Maintenance window"]],
+                    }),
+                  }
+                : null,
+          }),
+        },
+      });
+
+      expect(context.SparkCore.Harness.isPipelinePaused("my-pipeline")).toEqual({
+        paused: true,
+        reason: "Maintenance window",
+      });
+    });
+
+    test("isPipelinePaused returns { paused: true } without reason when reason cell is empty", () => {
+      const { context } = loadCoreContext({
+        SpreadsheetApp: {
+          openById: (id: string) => {
+            expect(id).toBe("override-id");
+            return {
+              getSheetByName: () => ({
+                getDataRange: () => ({
+                  getValues: () => [["SYSTEM_STATE_MACHINE", "paused"]],
+                }),
+              }),
+            };
+          },
+        },
+      });
+
+      expect(context.SparkCore.isPipelinePaused("p1", { spreadsheetId: "override-id" })).toEqual({
+        paused: true,
+      });
+    });
+
+    test("isPipelinePaused fails open when CONTROL_PLANE_SHEET_ID is unset", () => {
+      const logs: string[] = [];
+      const { context } = loadCoreContext({
+        Logger: { log: (m: string) => logs.push(m) },
+        PropertiesService: { getScriptProperties: () => makeProps({}) },
+      });
+
+      expect(context.SparkCore.isPipelinePaused("p1")).toEqual({ paused: false });
+      expect(logs.some((l) => l.includes("[WARN]") && l.includes("CONTROL_PLANE_SHEET_ID"))).toBe(true);
+    });
+
+    test("isPipelinePaused fails open when Control Plane spreadsheet is unreachable", () => {
+      const logs: string[] = [];
+      const { context } = loadCoreContext({
+        Logger: { log: (m: string) => logs.push(m) },
+        PropertiesService: { getScriptProperties: () => makeProps({ CONTROL_PLANE_SHEET_ID: "bad-id" }) },
+        SpreadsheetApp: {
+          openById: () => {
+            throw new Error("Permission denied");
+          },
+        },
+      });
+
+      expect(context.SparkCore.isPipelinePaused("p1")).toEqual({ paused: false });
+      expect(logs.some((l) => l.includes("[WARN]") && l.includes("Permission denied"))).toBe(true);
+    });
+
+    test("logRunTelemetry appends a 10-column row to Run_Telemetry via SheetKit.batchAppendRows", () => {
+      const appended: any[][] = [];
+      const fakeSheet = {
+        name: "Run_Telemetry",
+        getLastRow: () => 1,
+        getMaxRows: () => 100,
+        getRange: (_r: number, _c: number, _nr: number, _nc: number) => ({
+          setValues: (vals: any[][]) => {
+            appended.push(...vals);
+          },
+        }),
+      };
+      const { context } = loadCoreContext({
+        PropertiesService: { getScriptProperties: () => makeProps({ CONTROL_PLANE_SHEET_ID: "cp-123" }) },
+        SpreadsheetApp: {
+          openById: (id: string) => {
+            expect(id).toBe("cp-123");
+            return {
+              getSheetByName: (name: string) => (name === "Run_Telemetry" ? fakeSheet : null),
+            };
+          },
+        },
+      });
+
+      const ok = context.SparkCore.logRunTelemetry({
+        runTimestamp: "2026-12-28T00:00:00.000Z",
+        pipelineName: "Test-Pipeline",
+        executionEngine: "Apps Script",
+        status: "SUCCESS",
+        itemsProcessed: 12,
+        itemsQueued: 3,
+        tokensModel: "1500 / gemini-2.5-flash",
+        errors: "",
+        outputLink: "https://example.com",
+        summary: "Processed 12 items",
+      });
+
+      expect(ok).toBe(true);
+      expect(appended).toEqual([
+        [
+          "2026-12-28T00:00:00.000Z",
+          "Test-Pipeline",
+          "Apps Script",
+          "SUCCESS",
+          12,
+          3,
+          "1500 / gemini-2.5-flash",
+          "",
+          "https://example.com",
+          "Processed 12 items",
+        ],
+      ]);
+    });
+
+    test("logRunTelemetry no-ops and returns false when CONTROL_PLANE_SHEET_ID is unset or unreachable", () => {
+      const logs: string[] = [];
+      const { context: unsetCtx } = loadCoreContext({
+        Logger: { log: (m: string) => logs.push(m) },
+        PropertiesService: { getScriptProperties: () => makeProps({}) },
+      });
+      expect(unsetCtx.SparkCore.logRunTelemetry({ status: "SUCCESS" })).toBe(false);
+      expect(logs.some((l) => l.includes("[WARN]") && l.includes("CONTROL_PLANE_SHEET_ID"))).toBe(true);
+
+      const errLogs: string[] = [];
+      const { context: errCtx } = loadCoreContext({
+        Logger: { log: (m: string) => errLogs.push(m) },
+        PropertiesService: { getScriptProperties: () => makeProps({ CONTROL_PLANE_SHEET_ID: "bad-id" }) },
+        SpreadsheetApp: {
+          openById: () => {
+            throw new Error("Timed out");
+          },
+        },
+      });
+      expect(errCtx.SparkCore.logRunTelemetry({ status: "ERROR" })).toBe(false);
+      expect(errLogs.some((l) => l.includes("[WARN]") && l.includes("Timed out"))).toBe(true);
+    });
+  });
 });

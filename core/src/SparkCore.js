@@ -350,6 +350,21 @@ function sendEmailDigest(options) {
   if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
   return harness.sendEmailDigest(options);
 }
+function isPipelinePaused(pipelineId, options) {
+  var harness = getHarness_();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.isPipelinePaused(pipelineId, options);
+}
+function logRunTelemetry(entry, options) {
+  var harness = getHarness_();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  var opts = options ? Object.assign({}, options) : {};
+  if (!opts.sheetKit) {
+    var sk = getSheetKit_();
+    if (sk) opts.sheetKit = sk;
+  }
+  return harness.logRunTelemetry(entry, opts);
+}
 
 // =========================================================================
 // UNIFIED FACADE OBJECT (Node / Bun / CommonJS / Legacy GAS Compatibility)
@@ -428,7 +443,9 @@ var SparkCore = (function() {
     installWeeklyTrigger: installWeeklyTrigger,
     createTaskAlert: createTaskAlert,
     upsertAlertTask: upsertAlertTask,
-    sendEmailDigest: sendEmailDigest
+    sendEmailDigest: sendEmailDigest,
+    isPipelinePaused: isPipelinePaused,
+    logRunTelemetry: logRunTelemetry
   };
 
   // Modular Subsystem Property Getters
