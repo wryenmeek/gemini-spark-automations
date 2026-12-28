@@ -52,8 +52,13 @@ var GeminiFleet = (function() {
     return !EXCLUDED_KEYWORDS.some(function(keyword) { return lower.includes(keyword); });
   }
 
-  // Gemini Decisions API (`/v1beta/decisions`) model: classification answers with 0 output tokens.
+  // Gemini Decisions API (`/v1beta/decisions`) models: classification answers with 0 output tokens.
   const DECISIONS_MODEL = "gemini-decision-1";
+  const DECISIONS_MODEL_V2 = "gemini-decision-2";
+
+  function _normalizeModelName(name) {
+    return String(name || "").trim().replace(/^models\//, "");
+  }
 
   function _normalizeTokenCount(val) {
     if (typeof val !== "number" || !isFinite(val) || val < 0) return 0;
@@ -723,63 +728,85 @@ var GeminiFleet = (function() {
    * `answers` object, otherwise { ok: false, reason, status? } so callers can fall
    * back to their generative path. A daily-quota 429 bans the model until Pacific midnight
    * (shared with callGeminiAPI), and banned models are skipped without a network call.
+   *
+   * Optional `options.model` selects the primary Decisions model (defaults to `DECISIONS_MODEL`).
+   * Optional `options.fallbackModel` specifies a secondary model to try when the primary fails
+   * with a daily quota ban, daily quota error, HTTP 404, or HTTP 429; if omitted, requests
+   * targeting `"gemini-decision-2"` implicitly fall back to `DECISIONS_MODEL`.
    */
   function callDecisionsAPI(input, questions, apiKey, options) {
     options = options || {};
-    const model = String(options.model || DECISIONS_MODEL).trim().replace(/^models\//, "");
     if (!apiKey) return { ok: false, reason: "NO_API_KEY" };
     if (!questions || typeof questions !== "object") return { ok: false, reason: "NO_QUESTIONS" };
     const activeBudget = _resolveTokenBudget(options);
     if (_checkTokenBudgetExceeded(activeBudget, Object.assign({}, options, { throwOnFailure: false }))) {
       return { ok: false, reason: "TOKEN_BUDGET_EXCEEDED", usage: activeBudget.getUsage(_getOverrideTokenLimit(options)) };
     }
-    if (isModelDailyExhausted(model)) return { ok: false, reason: "DAILY_QUOTA_BANNED" };
     if (typeof UrlFetchApp === "undefined") return { ok: false, reason: "NO_URLFETCH" };
+
+    const primaryModel = _normalizeModelName(options.model || DECISIONS_MODEL);
+    const rawFallback = options.fallbackModel !== undefined
+      ? options.fallbackModel
+      : (primaryModel === DECISIONS_MODEL_V2 ? DECISIONS_MODEL : null);
+    const fallbackModel = rawFallback ? _normalizeModelName(rawFallback) : null;
+    const candidates = fallbackModel && fallbackModel !== primaryModel
+      ? [primaryModel, fallbackModel]
+      : [primaryModel];
 
     const url = "https://generativelanguage.googleapis.com/v1beta/decisions";
     const start = Date.now();
-    try {
-      const payload = JSON.stringify({ model: model, input: input, questions: questions });
-      const response = UrlFetchApp.fetch(url, {
-        method: "post",
-        contentType: "application/json",
-        headers: {
-          "x-goog-api-key": apiKey
-        },
-        payload: payload,
-        muteHttpExceptions: true
-      });
-      const code = response.getResponseCode();
-      const text = response.getContentText();
-      if (isDailyQuotaError(code, text)) {
-        markModelDailyExhausted(model);
-        return { ok: false, reason: "DAILY_QUOTA", status: code };
+    for (let i = 0; i < candidates.length; i++) {
+      const model = candidates[i];
+      const hasFallback = i < candidates.length - 1;
+      if (isModelDailyExhausted(model)) {
+        if (hasFallback) continue;
+        return { ok: false, reason: "DAILY_QUOTA_BANNED" };
       }
-      if (code !== 200) {
-        if (typeof Logger !== "undefined") {
-          Logger.log('[DECISIONS] "' + model + '" returned HTTP ' + code + ": " + String(text || "").substring(0, 300));
+      try {
+        const payload = JSON.stringify({ model: model, input: input, questions: questions });
+        const response = UrlFetchApp.fetch(url, {
+          method: "post",
+          contentType: "application/json",
+          headers: {
+            "x-goog-api-key": apiKey
+          },
+          payload: payload,
+          muteHttpExceptions: true
+        });
+        const code = response.getResponseCode();
+        const text = response.getContentText();
+        if (isDailyQuotaError(code, text)) {
+          markModelDailyExhausted(model);
+          if (hasFallback) continue;
+          return { ok: false, reason: "DAILY_QUOTA", status: code };
         }
-        return { ok: false, reason: "HTTP_" + code, status: code };
+        if (code !== 200) {
+          if (typeof Logger !== "undefined") {
+            Logger.log('[DECISIONS] "' + model + '" returned HTTP ' + code + ": " + String(text || "").substring(0, 300));
+          }
+          if ((code === 404 || code === 429) && hasFallback) continue;
+          return { ok: false, reason: "HTTP_" + code, status: code };
+        }
+        const json = JSON.parse(text);
+        const results = json && json.answers;
+        if (!results || typeof results !== "object") {
+          return { ok: false, reason: "MALFORMED_RESPONSE", status: code };
+        }
+        const usageObj = json && json.usage && typeof json.usage === "object" ? json.usage : {};
+        activeBudget.record(usageObj);
+        return {
+          ok: true,
+          model: model,
+          latencyMs: Date.now() - start,
+          results: results,
+          usage: usageObj
+        };
+      } catch (e) {
+        if (typeof Logger !== "undefined") {
+          Logger.log('[DECISIONS] Exception calling "' + model + '": ' + e.toString());
+        }
+        return { ok: false, reason: "EXCEPTION" };
       }
-      const json = JSON.parse(text);
-      const results = json && json.answers;
-      if (!results || typeof results !== "object") {
-        return { ok: false, reason: "MALFORMED_RESPONSE", status: code };
-      }
-      const usageObj = json && json.usage && typeof json.usage === "object" ? json.usage : {};
-      activeBudget.record(usageObj);
-      return {
-        ok: true,
-        model: model,
-        latencyMs: Date.now() - start,
-        results: results,
-        usage: usageObj
-      };
-    } catch (e) {
-      if (typeof Logger !== "undefined") {
-        Logger.log('[DECISIONS] Exception calling "' + model + '": ' + e.toString());
-      }
-      return { ok: false, reason: "EXCEPTION" };
     }
   }
 
