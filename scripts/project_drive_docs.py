@@ -375,7 +375,9 @@ def run_projection(
     """Execute Drive doc projection and/or Control Plane Pipeline_Registry sync."""
     opts = options if options is not None else ProjectionOptions()
     loaded_manifest = (
-        opts.manifest if opts.manifest is not None else load_manifest(opts.root / "pipeline_manifest.json")
+        opts.manifest
+        if opts.manifest is not None
+        else load_manifest(opts.root / "pipeline_manifest.json")
     )
     loaded_contracts = opts.contracts if opts.contracts is not None else load_contracts()
     resolved_opts = ProjectionOptions(

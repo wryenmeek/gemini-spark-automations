@@ -148,8 +148,22 @@ def test_projection_renders_modes_is_idempotent_and_preserves_human_status(
     gateway = FakeWorkspaceGateway(
         sheets={
             ("cp-1", "Pipeline_Registry"): [
-                ["Pipeline Name", "Status", "Script Link", "Schedule", "SOP Link", "Purpose / Scope"],
-                ["Financial Receipts Ingestion", "Paused", "old-url", "old-sched", "old-sop", "old-purpose"],
+                [
+                    "Pipeline Name",
+                    "Status",
+                    "Script Link",
+                    "Schedule",
+                    "SOP Link",
+                    "Purpose / Scope",
+                ],
+                [
+                    "Financial Receipts Ingestion",
+                    "Paused",
+                    "old-url",
+                    "old-sched",
+                    "old-sop",
+                    "old-purpose",
+                ],
             ]
         }
     )
@@ -174,7 +188,10 @@ def test_projection_renders_modes_is_idempotent_and_preserves_human_status(
     assert gateway.drive_files["drive-readme"]["content"] == "# Master Index\n"
     # Summary pointer includes GitHub permalink and script ID
     summary = gateway.drive_files["drive-receipts"]["content"]
-    assert "https://github.com/wryenmeek/gemini-spark-automations/blob/main/projects/receipts-ingestion/Code.js" in summary
+    assert (
+        "https://github.com/wryenmeek/gemini-spark-automations/blob/main/projects/receipts-ingestion/Code.js"
+        in summary
+    )
     assert "script-123" in summary
 
     # Metadata Schema v1 stamped on both Drive docs
