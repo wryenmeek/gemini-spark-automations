@@ -2949,5 +2949,115 @@ describe("SparkCore — Shared Library Test Suite", () => {
       expect(context.SparkCore.readChunkedState("ATOMIC_STATE", { properties: flakyProps })).toEqual(recovery);
       expect(Object.keys(store).sort()).toEqual(["ATOMIC_STATE", "ATOMIC_STATE__chunk_g3_0"]);
     });
+
+    test("withScriptLock acquires, runs, and releases lock on success and error", () => {
+      let tryLockTimeout = -1;
+      let releaseCount = 0;
+      const { context } = loadCoreContext({
+        LockService: {
+          getScriptLock: () => ({
+            tryLock: (ms: number) => {
+              tryLockTimeout = ms;
+              return true;
+            },
+            releaseLock: () => {
+              releaseCount++;
+            },
+          }),
+        },
+      });
+
+      const value = context.SparkCore.withScriptLock(() => "ok", {
+        timeoutMs: 2500,
+        contextName: "TestJob",
+      });
+      expect(value).toBe("ok");
+      expect(tryLockTimeout).toBe(2500);
+      expect(releaseCount).toBe(1);
+
+      expect(() =>
+        context.SparkCore.Harness.withScriptLock(() => {
+          throw new Error("boom");
+        }, { contextName: "FailingJob" }),
+      ).toThrow(/boom/);
+      expect(releaseCount).toBe(2);
+    });
+
+    test("withScriptLock skips and logs on contention without throwing", () => {
+      let ran = false;
+      let releaseCount = 0;
+      const { context, logs } = loadCoreContext({
+        LockService: {
+          getScriptLock: () => ({
+            tryLock: () => false,
+            releaseLock: () => {
+              releaseCount++;
+            },
+          }),
+        },
+      });
+
+      const result = context.SparkCore.Harness.withScriptLock(
+        () => {
+          ran = true;
+          return "should-not-run";
+        },
+        { contextName: "ContendedJob", fallbackValue: { status: "LOCKED" } },
+      );
+
+      expect(ran).toBe(false);
+      expect(releaseCount).toBe(0);
+      expect(result).toEqual({ status: "LOCKED" });
+      expect(logs.some((l: string) => l.includes("[LOCKED]") && l.includes("ContendedJob"))).toBe(true);
+    });
+
+    test("withScriptLock uses options.lock adapter seam directly when provided", () => {
+      let globalGetScriptLockCalled = false;
+      let tryLockTimeout = -1;
+      let releaseCount = 0;
+      const { context, logs } = loadCoreContext({
+        LockService: {
+          getScriptLock: () => {
+            globalGetScriptLockCalled = true;
+            throw new Error("global LockService should not be used when options.lock is provided");
+          },
+        },
+      });
+
+      const fakeLock = {
+        tryLock: (ms: number) => {
+          tryLockTimeout = ms;
+          return true;
+        },
+        releaseLock: () => {
+          releaseCount++;
+        },
+      };
+
+      const value = context.SparkCore.Harness.withScriptLock(() => "via-adapter", {
+        lock: fakeLock,
+        timeoutMs: 1234,
+        contextName: "AdapterJob",
+      });
+      expect(value).toBe("via-adapter");
+      expect(globalGetScriptLockCalled).toBe(false);
+      expect(tryLockTimeout).toBe(1234);
+      expect(releaseCount).toBe(1);
+
+      const contendedLock = {
+        tryLock: () => false,
+        releaseLock: () => {
+          releaseCount++;
+        },
+      };
+      const skipped = context.SparkCore.Harness.withScriptLock(() => "nope", {
+        lock: contendedLock,
+        contextName: "AdapterContended",
+        fallbackValue: { status: "LOCKED" },
+      });
+      expect(skipped).toEqual({ status: "LOCKED" });
+      expect(releaseCount).toBe(1);
+      expect(logs.some((l: string) => l.includes("[LOCKED]") && l.includes("AdapterContended"))).toBe(true);
+    });
   });
 });

@@ -111,6 +111,13 @@ function setupGtdTriggers() {
  * Weekly self-review audit entry point (Sunday 6:00 PM).
  */
 function runWeeklyGtdAudit() {
+  return SparkCore.Harness.withScriptLock(runWeeklyGtdAudit_, {
+    contextName: 'GTD State Machine runWeeklyGtdAudit',
+    fallbackValue: { status: 'LOCKED' }
+  });
+}
+
+function runWeeklyGtdAudit_() {
   const ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
   const configMap = readSystemConfig_(ss);
   const staleRefs = findStalePendingReferences(GTD_CONFIG.STALE_DAYS);
@@ -167,6 +174,13 @@ function testGtdDryRun() {
  * Main daily entry point (8:45 AM).
  */
 function runDailyGtdTriage() {
+  return SparkCore.Harness.withScriptLock(runDailyGtdTriage_, {
+    contextName: 'GTD State Machine runDailyGtdTriage',
+    fallbackValue: { status: 'LOCKED' }
+  });
+}
+
+function runDailyGtdTriage_() {
   const budget = SparkCore.Harness.createExecutionBudget(GTD_CONFIG.MAX_RUN_TIME_MS);
   const ss = SpreadsheetApp.openById(GTD_CONFIG.CONTROL_PLANE_ID);
 
@@ -1060,6 +1074,13 @@ function runWeeklyAudit_(policy) {
  * GTD_Control_Plane -> Subscription_Audit for the Friday 4:00 PM Tier 2 chat report.
  */
 function runWeeklySubscriptionAudit() {
+  return SparkCore.Harness.withScriptLock(runWeeklySubscriptionAudit_, {
+    contextName: 'GTD State Machine runWeeklySubscriptionAudit',
+    fallbackValue: { status: 'LOCKED' }
+  });
+}
+
+function runWeeklySubscriptionAudit_() {
   return runWeeklyAudit_({
     title: 'Subscription audit',
     logTag: 'SUBSCRIPTION_AUDIT',
@@ -1335,6 +1356,13 @@ function shouldResurfacePaidSignal_(existingEntry, signal, msgDateStr, resurface
  * safely via SparkCore.SheetKit.batchAppendRows.
  */
 function runWeeklyPaidSubscriptionAudit() {
+  return SparkCore.Harness.withScriptLock(runWeeklyPaidSubscriptionAudit_, {
+    contextName: 'GTD State Machine runWeeklyPaidSubscriptionAudit',
+    fallbackValue: { status: 'LOCKED' }
+  });
+}
+
+function runWeeklyPaidSubscriptionAudit_() {
   var resurfaceSet = new Set(GTD_CONFIG.PAID_SUBSCRIPTION_RESURFACE_SIGNALS);
 
   return runWeeklyAudit_({

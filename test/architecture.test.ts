@@ -652,7 +652,12 @@ describe("SparkCore Architecture Guardrails", () => {
       expect(fnStart).toBeGreaterThan(-1);
       const fnNext = code.indexOf("\nfunction ", fnStart + 1);
       const fnBody = fnNext === -1 ? code.slice(fnStart) : code.slice(fnStart, fnNext);
-      expect(fnBody).toContain("runWeeklyAudit_(");
+      expect(fnBody).toContain(`SparkCore.Harness.withScriptLock(${fnName}_`);
+      const helperStart = code.indexOf(`function ${fnName}_()`);
+      expect(helperStart).toBeGreaterThan(-1);
+      const helperNext = code.indexOf("\nfunction ", helperStart + 1);
+      const helperBody = helperNext === -1 ? code.slice(helperStart) : code.slice(helperStart, helperNext);
+      expect(helperBody).toContain("runWeeklyAudit_(");
     }
   });
 
@@ -737,7 +742,7 @@ describe("SparkCore Architecture Guardrails", () => {
     const driveTagging = fs.readFileSync(path.join(repoRoot, "projects/drive-tagging/Code.js"), "utf8");
     const writingStyle = fs.readFileSync(path.join(repoRoot, "projects/writing-style-index/Code.js"), "utf8");
 
-    const syncTagsStart = driveTagging.indexOf("function syncApprovedTagsFromSheet(");
+    const syncTagsStart = driveTagging.indexOf("function syncApprovedTagsFromSheet_(");
     expect(syncTagsStart).toBeGreaterThan(-1);
     const syncTagsBody = driveTagging.slice(syncTagsStart, driveTagging.indexOf("\nfunction ", syncTagsStart + 1));
     expect(syncTagsBody).toContain("getRangeList(");
@@ -748,5 +753,18 @@ describe("SparkCore Architecture Guardrails", () => {
     const mergeBody = writingStyle.slice(mergeStart, writingStyle.indexOf("\nfunction ", mergeStart + 1));
     expect(mergeBody).toContain("getRangeList(");
     expect(mergeBody).not.toMatch(/getRange\([^)]*\)\.setValue\(/);
+  });
+
+  test("25. Script Lock Guard: mutating pipelines use SparkCore.Harness.withScriptLock", () => {
+    const guardedPipelines = [
+      "drive-tagging",
+      "knowledge-graph-ingestion",
+      "receipts-ingestion",
+      "gtd-state-machine",
+    ];
+    for (const pipeline of guardedPipelines) {
+      const code = fs.readFileSync(path.join(repoRoot, "projects", pipeline, "Code.js"), "utf8");
+      expect(code).toContain("SparkCore.Harness.withScriptLock(");
+    }
   });
 });

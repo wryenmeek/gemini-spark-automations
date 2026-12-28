@@ -310,6 +310,11 @@ function safeExecute(contextName, fn, fallbackValue, options) {
   if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
   return harness.safeExecute(contextName, fn, fallbackValue, options);
 }
+function withScriptLock(fn, options) {
+  var harness = getHarness_();
+  if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
+  return harness.withScriptLock(fn, options);
+}
 function clearTriggers(handlerNames) {
   var harness = getHarness_();
   if (!harness) throw new ReferenceError("Harness subsystem is unavailable");
@@ -416,6 +421,7 @@ var SparkCore = (function() {
     clearChunkedState: clearChunkedState,
     dispatchError: dispatchError,
     safeExecute: safeExecute,
+    withScriptLock: withScriptLock,
     clearTriggers: clearTriggers,
     installDailyTrigger: installDailyTrigger,
     installIntervalTrigger: installIntervalTrigger,

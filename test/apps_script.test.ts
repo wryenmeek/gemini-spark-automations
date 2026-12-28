@@ -1907,3 +1907,42 @@ describe("4. Semantic Knowledge Graph Ingestion (Code.js)", () => {
     expect(attemptedUrls[attemptedUrls.length - 1]).toContain("gemini-2.5-flash-lite:");
   });
 });
+
+describe("5. Shared Script Lock (SparkCore.Harness.withScriptLock)", () => {
+  test("all 4 remaining pipelines skip cleanly when script lock is contended", () => {
+    const contendedLock = {
+      LockService: {
+        getScriptLock: () => ({
+          tryLock: () => false,
+          releaseLock: () => {
+            throw new Error("releaseLock must not be called when lock was not acquired");
+          },
+        }),
+      },
+    };
+
+    const driveTagging = loadGasContext("drive-tagging", contendedLock);
+    expect(driveTagging.context.scanAndTagDriveFiles()).toBeUndefined();
+    expect(driveTagging.context.syncApprovedTagsFromSheet()).toBeUndefined();
+    expect(driveTagging.logs.some((l: string) => l.includes("scanAndTagDriveFiles"))).toBe(true);
+    expect(driveTagging.logs.some((l: string) => l.includes("syncApprovedTagsFromSheet"))).toBe(true);
+
+    const kg = loadGasContext("knowledge-graph-ingestion", contendedLock);
+    expect(kg.context.runIngestionPipeline()).toEqual({ status: "LOCKED" });
+    expect(kg.logs.some((l: string) => l.includes("runIngestionPipeline"))).toBe(true);
+
+    const receipts = loadGasContext("receipts-ingestion", contendedLock);
+    expect(receipts.context.runDailyReceiptIngestion()).toBeUndefined();
+    expect(receipts.logs.some((l: string) => l.includes("runDailyReceiptIngestion"))).toBe(true);
+
+    const gtd = loadGasContext("gtd-state-machine", contendedLock);
+    expect(gtd.context.runDailyGtdTriage()).toEqual({ status: "LOCKED" });
+    expect(gtd.context.runWeeklyGtdAudit()).toEqual({ status: "LOCKED" });
+    expect(gtd.context.runWeeklySubscriptionAudit()).toEqual({ status: "LOCKED" });
+    expect(gtd.context.runWeeklyPaidSubscriptionAudit()).toEqual({ status: "LOCKED" });
+    expect(gtd.logs.some((l: string) => l.includes("runDailyGtdTriage"))).toBe(true);
+    expect(gtd.logs.some((l: string) => l.includes("runWeeklyGtdAudit"))).toBe(true);
+    expect(gtd.logs.some((l: string) => l.includes("runWeeklySubscriptionAudit"))).toBe(true);
+    expect(gtd.logs.some((l: string) => l.includes("runWeeklyPaidSubscriptionAudit"))).toBe(true);
+  });
+});

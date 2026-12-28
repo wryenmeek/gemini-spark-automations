@@ -166,6 +166,13 @@ function doGet(e) {
  * Main Trigger Function: Run on a 10-minute time-driven trigger or manual invocation.
  */
 function runIngestionPipeline() {
+  return SparkCore.Harness.withScriptLock(runIngestionPipeline_, {
+    contextName: 'Knowledge Graph Ingestion runIngestionPipeline',
+    fallbackValue: { status: 'LOCKED' }
+  });
+}
+
+function runIngestionPipeline_() {
   Logger.log(">>> [Knowledge Graph] Starting Autonomous Ingestion Run...");
   const config = getKGConfig();
 
