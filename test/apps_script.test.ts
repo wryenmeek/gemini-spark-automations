@@ -240,6 +240,86 @@ describe("1. Financial Receipts Ingestion (Code.js)", () => {
     expect(wmRes.amount).toBe(369.94);
     expect(wmRes.orderId).toBe("Order #2000155-98099099");
     expect(wmRes.paymentMethod).toBe("Card ending in 5763");
+
+    // 6. GitHub, Inc.
+    const ghMsg = {
+      getFrom: () => "GitHub <noreply@github.com>",
+      getSubject: () => "Your GitHub receipt",
+      getPlainBody: () =>
+        "GitHub, Inc.\nGitHub Pro - year (Dec 28, 2026 - May 9, 2027)\nSubtotal: $17.49 USD\nTax: $1.05 USD\nTotal: $18.54 USD\nVisa 4*** **** **** 9224\nTransaction ID: ch_3UriYyJFr6CCHwIi0U5i8kUi",
+      getDate: () => new Date("2026-12-28T18:22:36Z"),
+    };
+    const ghRes = context.extractReceiptMetadata(ghMsg);
+    expect(ghRes.disqualified).toBe(false);
+    expect(ghRes.merchant).toBe("GitHub, Inc.");
+    expect(ghRes.category).toBe("Professional / Developer Tools & Subscriptions");
+    expect(ghRes.amount).toBe(18.54);
+    expect(ghRes.orderId).toBe("ch_3UriYyJFr6CCHwIi0U5i8kUi");
+    expect(ghRes.paymentMethod).toBe("Card ending in 9224");
+
+    // 6b. GitHub fallback orderId: valid qualified ID matches, prose words do not
+    const ghFallbackRes = context.extractReceiptMetadata({
+      getFrom: () => "billing@github.com",
+      getSubject: () => "GitHub invoice",
+      getPlainBody: () => "Receipt #GH-2026-01\nTotal: $10.00 USD\nCard 4147 **** **** 5763",
+      getDate: () => new Date("2026-12-28T18:22:36Z"),
+    });
+    expect(ghFallbackRes.orderId).toBe("GH-2026-01");
+    expect(ghFallbackRes.paymentMethod).toBe("Card ending in 5763");
+
+    const ghProseRes = context.extractReceiptMetadata({
+      getFrom: () => "noreply@github.com",
+      getSubject: () => "GitHub receipt",
+      getPlainBody: () => "Your receipt is below.\nOrder summary attached.\nTotal: $4.00 USD",
+      getDate: () => new Date("2026-12-28T18:22:36Z"),
+    });
+    expect(ghProseRes.orderId).toBe("");
+
+    // 7. AllPaid / Greenville County Probate Court (columnar layout with service fee and larger footer amount)
+    const apMsg = {
+      getFrom: () => "AllPaid <no-reply@allpaid.com>",
+      getSubject: () => "MARRIAGE LICENSE Payment Confirmation",
+      getPlainBody: () =>
+        "GREENVILLE COUNTY PROBATE COURT\nTRANSACTION REFERENCE #: 53122790\nCARD #: xxxx-xxxx-xxxx-5763\nPAYMENT INFORMATION\nAPPROVAL #:\nPAYMENT AMOUNT:\nSERVICE FEE:\nTOTAL AMOUNT:\n\n02431D\n$50.00\n$2.50\n$52.50\nATTENTION CARDHOLDER:\nRefunds up to $999.00 are processed within 10 business days.",
+      getDate: () => new Date("2026-12-30T09:04:14Z"),
+    };
+    const apRes = context.extractReceiptMetadata(apMsg);
+    expect(apRes.disqualified).toBe(false);
+    expect(apRes.merchant).toBe("AllPaid / Greenville County Probate Court");
+    expect(apRes.category).toBe("Taxes & Government Fees / Marriage License");
+    expect(apRes.amount).toBe(52.5);
+    expect(apRes.orderId).toBe("Ref #53122790");
+    expect(apRes.paymentMethod).toBe("Card ending in 5763");
+
+    // 7b. AllPaid inline TOTAL AMOUNT & generic non-Greenville fallback with alphanumeric ref
+    const apGenericRes = context.extractReceiptMetadata({
+      getFrom: () => "no-reply@allpaid.com",
+      getSubject: () => "Court Fee Confirmation",
+      getPlainBody: () =>
+        "MUNICIPAL COURT\nTRANSACTION REFERENCE #: AB-12345\nPAYMENT AMOUNT: $50.00\nSERVICE FEE: $2.50\nTOTAL AMOUNT: $52.50",
+      getDate: () => new Date("2026-12-30T09:04:14Z"),
+    });
+    expect(apGenericRes.merchant).toBe("AllPaid");
+    expect(apGenericRes.category).toBe("Taxes & Government Fees");
+    expect(apGenericRes.amount).toBe(52.5);
+    expect(apGenericRes.orderId).toBe("Ref #AB-12345");
+
+    // 7c. Lookalike sender domains must not match GitHub or AllPaid rules
+    const spoofGh = context.extractReceiptMetadata({
+      getFrom: () => "billing@github.com.attacker.com",
+      getSubject: () => "Fake receipt",
+      getPlainBody: () => "Total: $10.00",
+      getDate: () => new Date("2026-12-30T09:04:14Z"),
+    });
+    expect(spoofGh.merchant).toBe("Unknown Merchant");
+
+    const spoofAp = context.extractReceiptMetadata({
+      getFrom: () => "noreply@allpaid.com.evil.net",
+      getSubject: () => "Fake payment",
+      getPlainBody: () => "Total: $10.00",
+      getDate: () => new Date("2026-12-30T09:04:14Z"),
+    });
+    expect(spoofAp.merchant).toBe("Unknown Merchant");
   });
 
   test("extractReceiptMetadata accepts 1-decimal and whole-dollar totals without matching Subtotal as TOTAL", () => {
