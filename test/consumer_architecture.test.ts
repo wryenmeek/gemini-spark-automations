@@ -355,4 +355,40 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
       expect(sheetKitIdx, `${relPath} must check SparkCore.SheetKit.batchAppendRows before SparkCore.batchAppendRows`).toBeLessThan(fallbackIdx);
     }
   });
+
+  test("15. Sender-Domain Anchoring Ratchet: receipts-ingestion does not add new unanchored sender substring checks", () => {
+    const raw = fs.readFileSync(path.join(repoRoot, "projects", "receipts-ingestion", "Code.js"), "utf8");
+    const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    const matches = stripped.match(/\b(?:from|fromLower|sender)(?:\.toLowerCase\(\))?\.(?:includes|indexOf|match)\s*\(/g) || [];
+    // Grandfathered baseline is 26 occurrences across 24 lines; lower this cap as legacy vendor checks migrate to hasSenderDomain_.
+    expect(matches.length).toBeLessThanOrEqual(26);
+  });
+
+  test("16. Receipts SOP Section 5 Vendor Parity Guard: every vendor rule in Code.js is documented in SOP Section 5", () => {
+    const code = fs.readFileSync(path.join(repoRoot, "projects", "receipts-ingestion", "Code.js"), "utf8");
+    const sop = fs.readFileSync(path.join(repoRoot, "docs", "Financial_Receipts_Label_Refinement_Procedure.md"), "utf8");
+    const sec5Header = "## 5. Active Filter Master Registry";
+    const sec5Idx = sop.indexOf(sec5Header);
+    expect(sec5Idx).toBeGreaterThan(-1);
+    const nextHeadingIdx = sop.indexOf("\n## ", sec5Idx + sec5Header.length);
+    const sec5 = sop.slice(sec5Idx, nextHeadingIdx >= 0 ? nextHeadingIdx : undefined).toLowerCase();
+
+    const nonDomainSubTokens = new Set(["digital-no-reply", "payments-noreply", "eleven labs"]);
+    const discoveredVendors = new Set<string>();
+    for (const m of code.matchAll(/\bhasSenderDomain_\(\s*from\s*,\s*['"]([^'"]+)['"]\s*\)/g)) {
+      discoveredVendors.add(m[1]!.toLowerCase());
+    }
+    for (const m of code.matchAll(/\bfrom\.includes\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      const token = m[1]!.toLowerCase();
+      if (!nonDomainSubTokens.has(token)) discoveredVendors.add(token);
+    }
+    expect(discoveredVendors.size).toBeGreaterThanOrEqual(20);
+
+    const missing = [...discoveredVendors].filter((v) => {
+      const escaped = v.replace(/\./g, "\\.");
+      const boundaryRe = new RegExp(`(?:^|[@:.\\s(])${escaped}(?:[\\s)|."]|$)`);
+      return !boundaryRe.test(sec5);
+    });
+    expect(missing).toEqual([]);
+  });
 });
