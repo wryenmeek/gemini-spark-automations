@@ -280,6 +280,15 @@ describe("1. Financial Receipts Ingestion (Code.js)", () => {
     expect(ghPunctRes.merchant).toBe("GitHub, Inc.");
     expect(ghPunctRes.orderId).toBe("12345");
 
+    const ghColonEndRes = context.extractReceiptMetadata({
+      getFrom: () => "billing@github.com",
+      getSubject: () => "GitHub invoice",
+      getPlainBody: () => "Receipt #12345: GitHub Pro\nTotal: $10.00 USD",
+      getDate: () => new Date("2026-12-28T18:22:36Z"),
+    });
+    expect(ghColonEndRes.merchant).toBe("GitHub, Inc.");
+    expect(ghColonEndRes.orderId).toBe("12345");
+
     const ghColonHashRes = context.extractReceiptMetadata({
       getFrom: () => "billing@github.com",
       getSubject: () => "GitHub invoice",
@@ -338,14 +347,22 @@ describe("1. Financial Receipts Ingestion (Code.js)", () => {
     expect(apGenericRes.amount).toBe(52.5);
     expect(apGenericRes.orderId).toBe("Ref #AB-12345");
 
-    // Filler words like NUMBER or ID must not be captured as the reference ID
-    const apFillerRes = context.extractReceiptMetadata({
-      getFrom: () => "no-reply@allpaid.com",
-      getSubject: () => "Payment Confirmation",
-      getPlainBody: () => "TRANSACTION REFERENCE NUMBER: ABC-123\nTOTAL AMOUNT: $25.00",
-      getDate: () => new Date("2026-12-30T09:04:14Z"),
-    });
-    expect(apFillerRes.orderId).toBe("Ref #ABC-123");
+    // Filler words like NUMBER, NO., or ID must not be captured as the reference ID
+    for (const refLine of [
+      "TRANSACTION REFERENCE NUMBER: ABC-123",
+      "TRANSACTION REFERENCE NO.: ABC-123",
+      "TRANSACTION REFERENCE NO. ABC-123",
+      "TRANSACTION REFERENCE NO.#ABC-123",
+      "TRANSACTION REFERENCE ID: ABC-123",
+    ]) {
+      const apFillerRes = context.extractReceiptMetadata({
+        getFrom: () => "no-reply@allpaid.com",
+        getSubject: () => "Payment Confirmation",
+        getPlainBody: () => `${refLine}\nTOTAL AMOUNT: $25.00`,
+        getDate: () => new Date("2026-12-30T09:04:14Z"),
+      });
+      expect(apFillerRes.orderId, `failed on: ${refLine}`).toBe("Ref #ABC-123");
+    }
 
     // Columnar fallback without PAYMENT INFORMATION or footer markers ignores earlier amounts
     const apNoHeaderRes = context.extractReceiptMetadata({

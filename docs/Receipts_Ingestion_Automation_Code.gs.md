@@ -438,7 +438,7 @@ function extractReceiptMetadata(msg) {
     category = 'Professional / Developer Tools & Subscriptions';
     const ghMatch =
       body.match(/\b(ch_[A-Za-z0-9]+)\b/) ||
-      body.match(/(?:Receipt|Invoice|Order)\s*(?:(?:#|Number|ID)[:#\s]*|:\s*#?\s*)(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]*)(?=\s|$|[.,;)])/i);
+      body.match(/(?:Receipt|Invoice|Order)\s*(?:(?:#|Number|ID)[:#\s]*|:\s*#?\s*)(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]*)(?=\s|$|[.,;:)])/i);
     orderId = ghMatch ? ghMatch[1] : '';
     description = subject || 'GitHub subscription receipt';
   } else if (hasSenderDomain_(from, 'allpaid.com')) {
@@ -449,7 +449,7 @@ function extractReceiptMetadata(msg) {
     category = subjectLower.includes('marriage license')
       ? 'Taxes & Government Fees / Marriage License'
       : 'Taxes & Government Fees';
-    const refMatch = body.match(/TRANSACTION REFERENCE\s*(?:(?:NUMBER|NO\.?|ID)\b)?\s*#?[:\s]*(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]*)/i);
+    const refMatch = body.match(/TRANSACTION REFERENCE\s*(?:NUMBER\b|NO(?:\.|\b)|ID\b)?\s*#?[:\s]*(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]*)/i);
     orderId = refMatch ? 'Ref #' + refMatch[1] : '';
     // AllPaid emails often use a columnar layout where TOTAL AMOUNT appears after
     // PAYMENT AMOUNT and SERVICE FEE, so prefer explicit inline Total Amount or the
