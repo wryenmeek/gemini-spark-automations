@@ -702,6 +702,7 @@ function runScanBatch() {
     }
   }
 
+  let scanPhase = 'delta search';
   try {
     const deltaFiles = DriveApp.searchFiles(deltaQuery);
     const mergeScanResult = (res) => {
@@ -722,14 +723,18 @@ function runScanBatch() {
       }
     };
 
+    scanPhase = 'delta iterate';
     processFileIterator(deltaFiles);
     const deltaExhausted = !haltReason && !deltaFiles.hasNext();
     let historicalFiles = null;
     if (deltaExhausted && geminiEvaluatedCount < config.BATCH_SIZE && scannedCount < zeroTokenScanLimit) {
+      scanPhase = 'historical search';
       historicalFiles = openBackfillIterator(scriptProps, historicalQuery);
+      scanPhase = 'historical iterate';
       processFileIterator(historicalFiles);
     }
 
+    scanPhase = 'comments';
     const commentBudgetRemaining = Math.max(0, config.BATCH_SIZE - geminiEvaluatedCount);
     if (!haltReason && (!budget || !budget.isTimeExpiring()) && commentBudgetRemaining > 0 && typeof scanDriveCommentsForFile === 'function') {
       for (let cf = 0; cf < filesForComments.length; cf++) {
@@ -744,11 +749,12 @@ function runScanBatch() {
           });
           mergeScanResult(commentRes);
         } catch (commentErr) {
-          Logger.log('[WARN] scanDriveCommentsForFile failed for ' + cFile.getId() + ': ' + ((commentErr && commentErr.message) || commentErr));
+          Logger.log('[WARN] scanDriveCommentsForFile failed for ' + cFile.getId() + ': ' + formatError(commentErr));
         }
       }
     }
 
+    scanPhase = 'email';
     const emailBudgetRemaining = Math.max(0, config.BATCH_SIZE - geminiEvaluatedCount);
     if (!haltReason && (!budget || !budget.isTimeExpiring()) && emailBudgetRemaining > 0 && typeof scanSentEmails === 'function') {
       try {
@@ -759,22 +765,27 @@ function runScanBatch() {
         });
         mergeScanResult(emailRes);
       } catch (emailErr) {
-        Logger.log('[WARN] scanSentEmails failed: ' + ((emailErr && emailErr.message) || emailErr));
+        Logger.log('[WARN] scanSentEmails failed: ' + formatError(emailErr));
       }
     }
 
     if (rejectedRows.length > 0) {
+      scanPhase = 'sheet write (rejected)';
       appendRowsInBatch(ss.getSheetByName(config.SHEETS.REJECTED_LOG), rejectedRows);
     }
     if (masterRows.length > 0) {
+      scanPhase = 'sheet write (master)';
       appendRowsInBatch(ss.getSheetByName(config.SHEETS.MASTER_INDEX), masterRows);
     }
     if (queueRows.length > 0) {
+      scanPhase = 'sheet write (queue)';
       appendRowsInBatch(ss.getSheetByName(config.SHEETS.REVIEW_QUEUE), queueRows);
     }
+    scanPhase = 'save classification failures';
     saveClassificationFailures(scriptProps, classificationFailures);
 
     // Cursors advance only after this batch's rows are written, and never past a quota failure.
+    scanPhase = 'cursor update';
     if (deltaExhausted) {
       scriptProps.setProperty('LAST_RUN_TIMESTAMP', now.toISOString());
     }
@@ -785,6 +796,7 @@ function runScanBatch() {
       ? (keepBackfillCursor ? true : saveBackfillCursor(scriptProps, historicalFiles))
       : hasPendingBackfillToken;
     const madeProgress = rejectedRows.length + masterRows.length + queueRows.length > 0;
+    scanPhase = 'trigger scheduling';
     if (haltReason === 'quota') {
       clearBackfillContinuationTriggers();
       Logger.log('[HALT] Gemini quota exhausted; continuation chain stopped. Cursors kept for the next scheduled run.');
@@ -800,7 +812,7 @@ function runScanBatch() {
       `Completed scanAndIndexWritingSamples. Scanned: ${scannedCount}, GeminiEvaluated: ${geminiEvaluatedCount}, Master: ${masterRows.length}, Queued: ${queueRows.length}, Rejected: ${rejectedRows.length}`
     );
   } catch (err) {
-    handleScriptError(ss, config, 'Drive search pipeline failed', err);
+    handleScriptError(ss, config, 'Drive search pipeline failed: ' + scanPhase, err);
   }
 }
 
@@ -855,6 +867,7 @@ function loadClassificationFailures(scriptProps) {
     const parsed = JSON.parse(raw);
     return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
   } catch (_e) {
+    Logger.log('[WARN] loadClassificationFailures failed, resetting retry counts: ' + formatError(_e));
     return {};
   }
 }
@@ -1588,7 +1601,7 @@ function evaluateAndRouteTextEntry(ss, config, entry, out) {
     classification = classifySampleWithGemini(text, entry.title, config, entry.budget);
   } catch (err) {
     const kind = typeof classifyGeminiFailure === 'function' ? classifyGeminiFailure(err && err.message ? err.message : String(err)) : 'unknown';
-    Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + String(err && err.message ? err.message : err));
+    Logger.log('[WARN] evaluateAndRouteTextEntry skipped "' + entry.title + '" (' + kind + '): ' + formatError(err));
     if (kind === 'auth' || kind === 'quota' || kind === 'transient') {
       out.haltReason = (kind !== 'auth' && entry.budget && entry.budget.isTimeExpiring()) ? 'budget' : kind;
     }
@@ -1860,6 +1873,7 @@ function isFolderExcludedByCutoff(parentId, file, cutoffs) {
     if (isNaN(cutoffDate.getTime())) return false;
     return createdDate.getTime() >= cutoffDate.getTime();
   } catch (_e) {
+    Logger.log('[WARN] isFolderExcludedByCutoff failed for folder ' + parentId + ': ' + formatError(_e));
     return false;
   }
 }
@@ -2288,11 +2302,20 @@ function logEvalRecord(ss, config, file, classification, actionType) {
 }
 
 /**
+ * Formats an error with its stack trace (when available) so Cloud logs retain line numbers.
+ */
+function formatError(err) {
+  const msg = err ? err.toString() : '';
+  const stack = (err && err.stack) ? String(err.stack) : '';
+  return stack && stack.indexOf(msg) !== -1 ? stack : (msg + (stack ? '\n' + stack : ''));
+}
+
+/**
  * Error handler creating or updating urgent Google Tasks and logging errors.
  * Delegates to SparkCore.upsertAlertTask to deduplicate open alert tasks by provenance marker.
  */
 function handleScriptError(ss, config, contextMessage, error) {
-  Logger.log('CRITICAL: ' + contextMessage + ' | ' + error.toString());
+  Logger.log('CRITICAL: ' + contextMessage + ' | ' + formatError(error));
   try {
     const alertCategory = contextMessage.includes('Quota')
       ? 'QUOTA_EXHAUSTED'
@@ -2342,7 +2365,7 @@ function handleScriptError(ss, config, contextMessage, error) {
     Tasks.Tasks.insert(task, '@default');
     scriptProps.setProperty(alertKey, today);
   } catch (e) {
-    Logger.log('Failed to dispatch alert Google Task: ' + e.toString());
+    Logger.log('Failed to dispatch alert Google Task: ' + formatError(e));
   }
 }
 
@@ -2374,7 +2397,7 @@ function testDryRun() {
     Tasks.Tasklists.list();
     Logger.log('[PASS] Google Tasks API integration verified.');
   } catch (e) {
-    Logger.log('[FAIL] Dry run error: ' + e.toString());
+    Logger.log('[FAIL] Dry run error: ' + formatError(e));
   }
   probeReadOnlyServiceAccess(DEFAULT_CONFIG.SPREADSHEET_ID);
   Logger.log('--- DRY RUN COMPLETE ---');
@@ -2661,6 +2684,7 @@ function isAiTaggedInDescription(file) {
       (Array.isArray(meta.tags) && meta.tags.indexOf('AI-Generated') !== -1)
     );
   } catch (_e) {
+    Logger.log('[WARN] isAiTaggedInDescription failed for ' + ((file && typeof file.getId === 'function') ? file.getId() : 'unknown') + ': ' + formatError(_e));
     return false;
   }
 }
