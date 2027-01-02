@@ -454,8 +454,8 @@ function extractReceiptMetadata(msg) {
     // AllPaid emails often use a columnar layout where TOTAL AMOUNT appears after
     // PAYMENT AMOUNT and SERVICE FEE, so prefer explicit inline Total Amount or the
     // largest dollar figure bounded within the payment summary block.
-    const totalInlineMatch = body.match(/TOTAL AMOUNT[: \t]*\$?[ \t]*([0-9,]+\.[0-9]{2})/i);
-    const totalIdx = body.search(/TOTAL AMOUNT/i);
+    const totalInlineMatch = body.match(/\bTOTAL AMOUNT[: \t]*\$?[ \t]*([0-9,]+\.[0-9]{2})/i);
+    const totalIdx = body.search(/\bTOTAL AMOUNT/i);
     if (totalInlineMatch) {
       amount = parseDollar(totalInlineMatch[1]);
     } else if (totalIdx >= 0) {

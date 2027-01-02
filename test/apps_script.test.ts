@@ -382,6 +382,15 @@ describe("1. Financial Receipts Ingestion (Code.js)", () => {
       getDate: () => new Date("2026-12-30T09:04:14Z"),
     });
     expect(apQuotedRes.amount).toBe(52.5);
+
+    // SUBTOTAL AMOUNT before TOTAL AMOUNT must not match via substring (\b word boundary)
+    const apSubtotalRes = context.extractReceiptMetadata({
+      getFrom: () => "no-reply@allpaid.com",
+      getSubject: () => "Payment Confirmation",
+      getPlainBody: () => "SUBTOTAL AMOUNT: $50.00\nSERVICE FEE: $2.50\nTOTAL AMOUNT: $52.50",
+      getDate: () => new Date("2026-12-30T09:04:14Z"),
+    });
+    expect(apSubtotalRes.amount).toBe(52.5);
   });
 
   test("hasSenderDomain_ blocks spoofed, malformed, and multi-address headers for GitHub and AllPaid", () => {
