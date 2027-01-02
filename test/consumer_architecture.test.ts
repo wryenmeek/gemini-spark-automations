@@ -355,4 +355,47 @@ describe("Consumer Pipeline Architecture Guardrails", () => {
       expect(sheetKitIdx, `${relPath} must check SparkCore.SheetKit.batchAppendRows before SparkCore.batchAppendRows`).toBeLessThan(fallbackIdx);
     }
   });
+
+  test("15. Sender-Domain Anchoring Ratchet: receipts-ingestion does not add new unanchored from.includes() checks", () => {
+    const code = fs.readFileSync(path.join(repoRoot, "projects", "receipts-ingestion", "Code.js"), "utf8");
+    const matches = code.match(/\bfrom\.includes\s*\(/g) || [];
+    // Grandfathered baseline is 26 occurrences across 24 lines; lower this cap as legacy vendor checks migrate to hasSenderDomain_.
+    expect(matches.length).toBeLessThanOrEqual(26);
+  });
+
+  test("16. Receipts SOP Section 5 Vendor Parity Guard: every vendor rule in Code.js is documented in SOP Section 5", () => {
+    const sop = fs.readFileSync(path.join(repoRoot, "docs", "Financial_Receipts_Label_Refinement_Procedure.md"), "utf8");
+    const sec5Idx = sop.indexOf("## 5. Active Filter Master Registry");
+    expect(sec5Idx).toBeGreaterThan(-1);
+    const sec5 = sop.slice(sec5Idx).toLowerCase();
+
+    const expectedVendors = [
+      "amazon.com",
+      "prismahealth.org",
+      "patient-message.com",
+      "labcorp",
+      "banfield.com",
+      "paypal.com",
+      "google.com",
+      "homedepot.com",
+      "tractorsupply.com",
+      "nabucasa.com",
+      "todoist.com",
+      "intuit.com",
+      "greenvillecounty.org",
+      "priceline.com",
+      "wingstop.com",
+      "panerabread.com",
+      "lego.com",
+      "playstation.com",
+      "papajohns.com",
+      "audible.com",
+      "elevenlabs.io",
+      "walmart.com",
+      "github.com",
+      "allpaid.com",
+    ];
+    const missing = expectedVendors.filter((v) => !sec5.includes(v));
+    expect(missing).toEqual([]);
+  });
 });

@@ -109,3 +109,10 @@ Verify that the daily 9:00 AM scheduled query references the permanent Master In
 | **Dining (Wingstop & Panera)** | `from:(noreply@online.wingstop.com OR panera@m2.panerabread.com) subject:("Your order confirmation" OR "We've received your")` | Add `Label_106` |
 | **Annual Software & Property Tax** | `from:(support@nabucasa.com OR no-reply@todoist.com OR payments@greenvillecounty.org) subject:("Receipt" OR "Invoice" OR "Payment Confirmation" OR "Subscription renewed")` | Add `Label_106` |
 | **LEGO Shop Invoices** | `from:no-reply-billing03@lego.com subject:"Receipt"` | Add `Label_106` |
+| **PlayStation Store** | `from:reply@txn-email.playstation.com subject:("Thank You For Your Purchase" OR "Receipt")` | Add `Label_106` |
+| **Papa John's** | `from:service@email.papajohns.com subject:("Papa John" "order")` | Add `Label_106` |
+| **Audible, Inc. (Amazon)** | `from:donotreply@audible.com subject:("Audible purchase" OR "Order")` | Add `Label_106` |
+| **ElevenLabs (via Stripe)** | `from:(elevenlabs.io OR stripe.com) subject:"Eleven Labs"` | Add `Label_106` |
+| **Walmart.com** | `from:walmart.com subject:("delivery order" OR "order confirmation")` | Add `Label_106` |
+| **GitHub, Inc.** | `from:github.com subject:("receipt" OR "invoice")` | Add `Label_106` |
+| **AllPaid / Greenville County Probate Court** | `from:no-reply@allpaid.com subject:"Payment Confirmation"` | Add `Label_106` |

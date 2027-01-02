@@ -414,15 +414,26 @@ function extractReceiptMetadata(msg) {
     category = 'Merchandise / General';
     const wmMatch = body.match(/Order\s*(?:number|#)[:\s]*\[?#?([0-9-]{7,})/i);
     orderId = wmMatch ? 'Order #' + wmMatch[1] : '';
-  } else if (/(?:^|[\s<])[^@\s]+@(?:[\w-]+\.)*github\.com>?$/i.test(from.trim())) {
+  }
+
+  const hasSenderDomain_ = (addr, domain) => {
+    const trimmed = String(addr || '').trim();
+    const angleMatch = trimmed.match(/<([^<>]+)>$/);
+    const email = angleMatch ? angleMatch[1].trim() : trimmed;
+    if (/[<>]/.test(email)) return false;
+    const escaped = domain.replace(/\./g, '\\.');
+    return new RegExp('^[^@\\s]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)*' + escaped + '$', 'i').test(email);
+  };
+
+  if (hasSenderDomain_(from, 'github.com')) {
     merchant = 'GitHub, Inc.';
     category = 'Professional / Developer Tools & Subscriptions';
     const ghMatch =
       body.match(/\b(ch_[A-Za-z0-9]+)\b/) ||
-      body.match(/(?:Receipt|Invoice|Order)\s*(?:(?:#|Number|ID)\s*[:#]?\s*|:\s*)(?=[A-Z0-9-]*\d)([A-Z0-9-]+)/i);
-    orderId = ghMatch ? ghMatch[1] : '';
+      body.match(/(?:Receipt|Invoice|Order)\s*(?:(?:#|Number|ID)[:#\s]*|:\s*#?\s*)(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]*)(?![^\s])/i);
+    orderId = ghMatch && !/^-/.test(ghMatch[1]) ? ghMatch[1] : '';
     description = subject || 'GitHub subscription receipt';
-  } else if (/(?:^|[\s<])[^@\s]+@(?:[\w-]+\.)*allpaid\.com>?$/i.test(from.trim())) {
+  } else if (hasSenderDomain_(from, 'allpaid.com')) {
     const parseDollar = s => parseFloat(s.replace(/,/g, ''));
     merchant = body.toLowerCase().includes('greenville county probate court')
       ? 'AllPaid / Greenville County Probate Court'
@@ -440,9 +451,10 @@ function extractReceiptMetadata(msg) {
       amount = parseDollar(totalInlineMatch[1]);
     } else if (/TOTAL AMOUNT/i.test(body)) {
       const paymentIdx = body.search(/PAYMENT INFORMATION/i);
-      const afterPayment = paymentIdx >= 0 ? body.slice(paymentIdx) : body;
-      const endIdx = afterPayment.search(/ATTENTION CARDHOLDER|Thank you for using AllPaid/i);
-      const paymentSection = endIdx >= 0 ? afterPayment.slice(0, endIdx) : afterPayment;
+      const totalIdx = body.search(/TOTAL AMOUNT/i);
+      const afterStart = paymentIdx >= 0 ? body.slice(paymentIdx) : body.slice(totalIdx);
+      const endIdx = afterStart.search(/ATTENTION CARDHOLDER|Thank you for using AllPaid/i);
+      const paymentSection = endIdx >= 0 ? afterStart.slice(0, endIdx) : afterStart;
       const dollarMatches = [...paymentSection.matchAll(/\$([0-9,]+\.[0-9]{2})/g)];
       if (dollarMatches.length > 0) {
         amount = Math.max(...dollarMatches.map(m => parseDollar(m[1])));

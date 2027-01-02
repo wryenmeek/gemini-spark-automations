@@ -320,6 +320,127 @@ describe("1. Financial Receipts Ingestion (Code.js)", () => {
       getDate: () => new Date("2026-12-30T09:04:14Z"),
     });
     expect(spoofAp.merchant).toBe("Unknown Merchant");
+
+    const spoofDisplay = context.extractReceiptMetadata({
+      getFrom: () => '"noreply@github.com" <evil@attacker.com>',
+      getSubject: () => "Fake receipt",
+      getPlainBody: () => "Total: $10.00",
+      getDate: () => new Date("2026-12-30T09:04:14Z"),
+    });
+    expect(spoofDisplay.merchant).toBe("Unknown Merchant");
+
+    const spoofBracket = context.extractReceiptMetadata({
+      getFrom: () => "evil<foo@github.com",
+      getSubject: () => "Fake receipt",
+      getPlainBody: () => "Total: $10.00",
+      getDate: () => new Date("2026-12-30T09:04:14Z"),
+    });
+    expect(spoofBracket.merchant).toBe("Unknown Merchant");
+
+    // 7d. ghMatch edge cases: colon-hash separator & leading hyphen
+    expect(
+      context.extractReceiptMetadata({
+        getFrom: () => "billing@github.com",
+        getSubject: () => "GitHub order",
+        getPlainBody: () => "Order: #12345\nTotal: $9.00 USD",
+        getDate: () => new Date("2026-12-28T18:22:36Z"),
+      }).orderId
+    ).toBe("12345");
+    expect(
+      context.extractReceiptMetadata({
+        getFrom: () => "billing@github.com",
+        getSubject: () => "GitHub order",
+        getPlainBody: () => "Receipt Number: -2026\nTotal: $9.00 USD",
+        getDate: () => new Date("2026-12-28T18:22:36Z"),
+      }).orderId
+    ).toBe("");
+
+    // 7e. AllPaid columnar fallback without PAYMENT INFORMATION or footer markers ignores earlier amounts
+    expect(
+      context.extractReceiptMetadata({
+        getFrom: () => "no-reply@allpaid.com",
+        getSubject: () => "Court Fee Confirmation",
+        getPlainBody: () => "Max fine is $500.00.\nTOTAL AMOUNT:\n$50.00\n$2.50\n$52.50",
+        getDate: () => new Date("2026-12-30T09:04:14Z"),
+      }).amount
+    ).toBe(52.5);
+  });
+
+  test("archiveReceiptInDrive and buildReceiptRow produce canonical names and rows for GitHub and AllPaid", () => {
+    const createdNames: string[] = [];
+    const { context } = loadGasContext("receipts-ingestion", {
+      DriveApp: {
+        getFolderById: () => ({
+          createFile: (blob: any) => {
+            createdNames.push(blob._name);
+            return { getId: () => "id_pdf", getName: () => blob._name, setDescription: () => {} };
+          },
+        }),
+        getFileById: () => ({ getId: () => "id_doc", setDescription: () => {}, moveTo: () => {} }),
+      },
+      DocumentApp: {
+        ParagraphHeading: { HEADING2: "HEADING2" },
+        create: (title: string) => {
+          createdNames.push(title);
+          return {
+            getId: () => "id_doc",
+            getBody: () => ({
+              appendParagraph: () => ({ setHeading: () => {}, setBold: () => {} }),
+              appendHorizontalRule: () => {},
+            }),
+            saveAndClose: () => {},
+          };
+        },
+      },
+    });
+
+    const ghData = {
+      year: 2026,
+      merchant: "GitHub, Inc.",
+      date: "2026-12-28",
+      amount: 18.54,
+      paymentMethod: "Card ending in 9224",
+      category: "Professional / Developer Tools & Subscriptions",
+      orderId: "ch_3UriYyJFr6CCHwIi0U5i8kUi",
+      description: "Your GitHub receipt",
+    };
+    context.archiveReceiptInDrive(
+      {
+        getAttachments: () => [{ getContentType: () => "application/pdf", getName: () => "gh.pdf", copyBlob: () => ({ setName: (n: string) => ({ _name: n }) }) }],
+        getThread: () => ({ getId: () => "t_gh" }),
+        getPlainBody: () => "",
+      },
+      ghData,
+      "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX"
+    );
+    expect(createdNames[0]).toBe("GitHub_Inc__Receipt_2026-12-28_ch3UriYyJFr6CCHwIi0U5i8kUi.pdf");
+    const ghRow = context.buildReceiptRow("194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI", createdNames[0]!, ghData);
+    expect(ghRow[3]).toBe(18.54);
+    expect(ghRow[6]).toBe("ch_3UriYyJFr6CCHwIi0U5i8kUi");
+
+    const apData = {
+      year: 2026,
+      merchant: "AllPaid / Greenville County Probate Court",
+      date: "2026-12-30",
+      amount: 52.5,
+      paymentMethod: "Card ending in 5763",
+      category: "Taxes & Government Fees / Marriage License",
+      orderId: "Ref #53122790",
+      description: "MARRIAGE LICENSE Payment Confirmation",
+    };
+    context.archiveReceiptInDrive(
+      {
+        getAttachments: () => [],
+        getThread: () => ({ getId: () => "t_ap" }),
+        getPlainBody: () => "TOTAL AMOUNT: $52.50",
+      },
+      apData,
+      "1tAcCCcSOrv4Yprrm6IrjWKB00fJc9-wX"
+    );
+    expect(createdNames[1]).toBe("AllPaid_Greenville_County_Probate_Court_Receipt_2026-12-30_Ref53122790");
+    const apRow = context.buildReceiptRow("194nQzKDYo0Bt8tfO1P1UBAD-dtDgSb7CWDatv61-ADI", createdNames[1]!, apData);
+    expect(apRow[3]).toBe(52.5);
+    expect(apRow[6]).toBe("Ref #53122790");
   });
 
   test("extractReceiptMetadata accepts 1-decimal and whole-dollar totals without matching Subtotal as TOTAL", () => {
