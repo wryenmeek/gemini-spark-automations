@@ -116,6 +116,10 @@ function runDailyReceiptIngestion_() {
         Logger.log('Skipping non-qualifying message: ' + msg.getSubject());
         return;
       }
+      if (parsedData.merchant === 'Unknown Merchant') {
+        Logger.log('Routing Unknown Merchant message to review_needed: ' + msg.getSubject());
+        return;
+      }
 
       // Deduplicate multiple messages for the same purchase within a single thread
       const dedupKey = parsedData.orderId
@@ -264,9 +268,13 @@ function extractReceiptMetadata(msg) {
     'pre-visit estimate',
     'echeck-in',
     'statement is ready',
-    'payment scheduled'
+    'payment scheduled',
+    'scheduled with autopay'
   ];
-  if (disqualifiedSubjects.some(term => subjectLower.includes(term))) {
+  if (
+    disqualifiedSubjects.some(term => subjectLower.includes(term)) ||
+    /\bupcoming\s+autopay\s+payment\s+has\s+been\s+scheduled\b/i.test(body)
+  ) {
     return { disqualified: true };
   }
 
@@ -431,6 +439,12 @@ function extractReceiptMetadata(msg) {
     category = 'Merchandise / General';
     const wmMatch = body.match(/Order\s*(?:number|#)[:\s]*\[?#?([0-9-]{7,})/i);
     orderId = wmMatch ? 'Order #' + wmMatch[1] : '';
+  } else if (hasSenderDomain_(from, 'adapthealth.com') || body.toLowerCase().includes('ogles oxygen llc')) {
+    merchant = 'Ogles Oxygen LLC (AdaptHealth)';
+    category = 'Healthcare / Medical';
+    const refMatch = body.match(/Reference\s*#\s*([A-Z0-9-]+)/i);
+    orderId = refMatch ? 'Ref #' + refMatch[1] : '';
+    description = subject || 'Ogles Oxygen LLC medical equipment payment';
   }
 
   if (hasSenderDomain_(from, 'github.com')) {
@@ -475,6 +489,7 @@ function extractReceiptMetadata(msg) {
   const cardMatch =
     body.match(/(?:Visa|MasterCard|Amex|Discover|Card)\s*[0-9]{4}[*xX•.]{4,}([0-9]{4})/i) ||
     body.match(/(?:Visa|MasterCard|Amex|Discover|Card)\s*#?[:\s]*(?:[0-9xX*•]{4}[-\s]+){3}([0-9]{4})\b/i) ||
+    body.match(/(?:Visa|MasterCard|Amex|Discover|Card)\s*#?[:\s]*[*xX•.]{4,}([0-9]{4})\b/i) ||
     body.match(/(?:Visa|MasterCard|Amex|Discover|Card|ending in)\s*(?:ending in|\.{2,4}|\*+)?\s*([0-9]{4})\b(?!\s+[*xX•]{4})/i) ||
     body.match(/\bwith\s*[-•*]+\s*([0-9]{4})\b/i);
   if (cardMatch) {

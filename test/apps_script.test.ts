@@ -434,6 +434,43 @@ describe("1. Financial Receipts Ingestion (Code.js)", () => {
     expect(badPan.paymentMethod).toBe("Card on file");
   });
 
+  test("extractReceiptMetadata disqualifies Brightree scheduled AutoPAY notices and parses Ogles Oxygen / AdaptHealth paid receipts", () => {
+    const { context } = loadGasContext("receipts-ingestion");
+
+    const scheduledMsg = {
+      getFrom: () => "Brightree Patient Collections <noreply@brightree.com>",
+      getSubject: () => "Your invoice from Ogles Oxygen LLC is scheduled with AutoPAY",
+      getPlainBody: () =>
+        "An upcoming AutoPAY payment has been scheduled for January 7, 2027. Your Visa Credit ending xxx5763 will be charged $51.91.",
+      getDate: () => new Date("2026-12-29T12:00:00Z"),
+    };
+    expect(context.extractReceiptMetadata(scheduledMsg).disqualified).toBe(true);
+
+    const bodyOnlyScheduledMsg = {
+      getFrom: () => "billing@example.com",
+      getSubject: () => "Account notification",
+      getPlainBody: () =>
+        "An upcoming AutoPAY payment has been scheduled for February 1, 2027. Your Visa Credit ending xxx5763 will be charged $42.00.",
+      getDate: () => new Date("2026-12-29T12:00:00Z"),
+    };
+    expect(context.extractReceiptMetadata(bodyOnlyScheduledMsg).disqualified).toBe(true);
+
+    const paidMsg = {
+      getFrom: () => "AdaptHealth <noreply@adapthealth.com>",
+      getSubject: () => "Payment confirmation",
+      getPlainBody: () =>
+        "Thank you for your payment to Ogles Oxygen LLC. Total Amount: $282.51. Card #: ************5763. Reference #AD202511261503166312",
+      getDate: () => new Date("2025-11-26T12:00:00Z"),
+    };
+    const paidRes = context.extractReceiptMetadata(paidMsg);
+    expect(paidRes.disqualified).toBe(false);
+    expect(paidRes.merchant).toBe("Ogles Oxygen LLC (AdaptHealth)");
+    expect(paidRes.category).toBe("Healthcare / Medical");
+    expect(paidRes.amount).toBe(282.51);
+    expect(paidRes.orderId).toBe("Ref #AD202511261503166312");
+    expect(paidRes.paymentMethod).toBe("Card ending in 5763");
+  });
+
   test("archiveReceiptInDrive and buildReceiptRow produce canonical names and full rows from extracted GitHub and AllPaid metadata", () => {
     const createdNames: string[] = [];
     const movedIds: string[] = [];
@@ -963,6 +1000,74 @@ describe("1. Financial Receipts Ingestion (Code.js)", () => {
     expect(thread3.added).toContain("receipts/review_needed");
     expect(thread4.added).toEqual([]);
     expect(logs.some((l: string) => l.includes("[BUDGET_EXPIRED]"))).toBe(true);
+  });
+
+  test("runDailyReceiptIngestion routes Unknown Merchant messages to receipts/review_needed without archiving", () => {
+    const createdFiles: string[] = [];
+    const appendedRows: any[][] = [];
+    const labelsMap: Record<string, { name: string }> = {
+      "financial receipts": { name: "financial receipts" },
+      "receipts/indexed": { name: "receipts/indexed" },
+      "receipts/review_needed": { name: "receipts/review_needed" },
+    };
+    const added: string[] = [];
+    const removed: string[] = [];
+    const unknownThread = {
+      getMessages: () => [
+        {
+          isInTrash: () => false,
+          isDraft: () => false,
+          getFrom: () => "Mystery Vendor <billing@unknown-vendor.example>",
+          getSubject: () => "Payment confirmation",
+          getPlainBody: () => "Total Paid: $99.00",
+          getDate: () => new Date("2026-12-20T12:00:00Z"),
+          getAttachments: () => [],
+          getThread: () => ({ getId: () => "t_unknown" }),
+        },
+      ],
+      addLabel: (l: any) => added.push(l.name),
+      removeLabel: (l: any) => removed.push(l.name),
+    };
+
+    const { context, logs } = loadGasContext("receipts-ingestion", {
+      GmailApp: {
+        getUserLabelByName: (name: string) => labelsMap[name] || null,
+        createLabel: (name: string) => {
+          labelsMap[name] = { name };
+          return labelsMap[name];
+        },
+        search: () => [unknownThread],
+        getMessagesForThreads: (ts: any[]) => ts.map((t: any) => t.getMessages()),
+      },
+      SpreadsheetApp: {
+        openById: () => ({
+          getSheetByName: () => ({
+            getLastRow: () => 1,
+            getMaxRows: () => 100,
+            getMaxColumns: () => 20,
+            getRange: () => ({ getValues: () => [], setNumberFormat: () => {}, setValues: (rows: any[][]) => appendedRows.push(...rows) }),
+            appendRow: (row: any[]) => appendedRows.push(row),
+          }),
+          getSheets: () => [],
+        }),
+      },
+      DriveApp: {
+        getFolderById: () => ({
+          createFile: (blob: any) => {
+            createdFiles.push(blob._name);
+            return { getId: () => "id_u", getName: () => blob._name, setDescription: () => {} };
+          },
+        }),
+      },
+    });
+
+    context.runDailyReceiptIngestion();
+
+    expect(createdFiles).toEqual([]);
+    expect(appendedRows).toEqual([]);
+    expect(added).toEqual(["receipts/review_needed"]);
+    expect(removed).toEqual([]);
+    expect(logs.some((l: string) => l.includes("Unknown Merchant"))).toBe(true);
   });
 
   test("setupDailyTrigger delegates to SparkCore.installDailyTrigger for 8:30 AM", () => {
