@@ -31,6 +31,22 @@ function projectDirs(root: string): string[] {
     .sort();
 }
 
+// Every job that runs `gas_deploy_ci.sh gates`, with the check names it ignores.
+function gateJobs(): { file: string; name: string; ignored: string[] }[] {
+  const dir = path.join(repoRoot, ".github", "workflows");
+  return fs
+    .readdirSync(dir)
+    .filter((f) => /\.ya?ml$/.test(f))
+    .sort()
+    .flatMap((file) =>
+      Object.entries((loadYaml(path.join(dir, file)) as Workflow).jobs).flatMap(([key, job]) => {
+        const gate = (job.steps ?? []).find((s) => s.run?.includes("gas_deploy_ci.sh gates"));
+        if (!gate) return [];
+        return [{ file, name: job.name ?? key, ignored: String(gate.env?.GATES_IGNORE_CHECK ?? "").split("\n") }];
+      })
+    );
+}
+
 describe("deploy-gas.yml workflow safety properties", () => {
   const wf = loadYaml(workflowPath) as Workflow;
   const ci = loadYaml(ciPath) as Workflow;
@@ -82,9 +98,11 @@ describe("deploy-gas.yml workflow safety properties", () => {
     const gate = job.steps[idx]!;
     expect(gate.if).toBeUndefined();
     expect(gate.run).toBe('bash scripts/gas_deploy_ci.sh gates "$HEAD_SHA"');
-    // The deploy job's own run, then the housekeeping jobs that also run on main.
+    // The deploy job's own run, the Drive projection job (it waits on the same gates), then the
+    // housekeeping jobs that also run on main.
+    const projection = loadYaml(path.join(repoRoot, ".github/workflows/project-drive.yml")) as Workflow;
     const ignored = String(gate.env!.GATES_IGNORE_CHECK).split("\n");
-    expect(ignored).toEqual([job.name!, "update", "triage"]);
+    expect(ignored).toEqual([job.name!, projection.jobs.project!.name!, "update", "triage"]);
     const jobKeys = (file: string) => Object.keys((loadYaml(path.join(repoRoot, ".github/workflows", file)) as Workflow).jobs);
     expect(jobKeys("update-pr-branches.yml")).toContain("update");
     expect(jobKeys("issue-triage.yml")).toContain("triage");
@@ -92,6 +110,16 @@ describe("deploy-gas.yml workflow safety properties", () => {
     const firstBun = job.steps.findIndex((s) => s.uses?.startsWith("oven-sh/setup-bun@"));
     expect(idx).toBeLessThan(firstSecretOrPush);
     expect(idx).toBeLessThan(firstBun);
+  });
+
+  test("jobs that wait on the quality gates never wait for each other", () => {
+    const jobs = gateJobs();
+    expect(jobs.map((j) => j.file)).toEqual(["deploy-gas.yml", "project-drive.yml"]);
+    for (const j of jobs) {
+      for (const other of jobs) {
+        expect(j.ignored, `${j.file} must ignore the check "${other.name}"`).toContain(other.name);
+      }
+    }
   });
 
   test("never runs two deploys at once and never cancels a running deploy", () => {
@@ -439,6 +467,16 @@ describe("scripts/gas_deploy_ci.sh", () => {
       const other = gates([[...ciPass, run("update tests", "completed", "failure")]], [], list);
       expect(other.code).toBe(1);
       expect(other.err).toContain("update tests");
+    });
+
+    test("each workflow's ignore list passes while every other gate job on the commit still runs", () => {
+      const jobs = gateJobs();
+      const running = jobs.map((j) => run(j.name, "in_progress", null));
+      for (const j of jobs) {
+        const r = gates([[...ciPass, ...running]], [], { GATES_IGNORE_CHECK: j.ignored.join("\n"), GATES_TIMEOUT: "0" });
+        expect(r.err).toContain(`All ${ciPass.length} quality gate(s)`);
+        expect(r.code).toBe(0);
+      }
     });
 
     test("asks for the latest attempt of each check on the exact commit", () => {

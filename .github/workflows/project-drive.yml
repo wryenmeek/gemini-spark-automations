@@ -91,8 +91,11 @@ jobs:
       - name: Require every quality gate on this commit to pass
         env:
           GH_TOKEN: ${{ github.token }}
+          # The projection job itself, the deploy job (deploy-gas.yml), which waits on these same
+          # gates, then housekeeping jobs that also run on main. They are not quality gates.
           GATES_IGNORE_CHECK: |-
             Project docs and Pipeline_Registry
+            clasp push (core first, then changed projects)
             update
             triage
         run: bash scripts/gas_deploy_ci.sh gates "$HEAD_SHA"
