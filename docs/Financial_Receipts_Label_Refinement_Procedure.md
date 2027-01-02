@@ -39,6 +39,7 @@ To prevent archive bloat, double-counting, and tax compliance errors, messages m
 - **Post-Fulfillment Surveys & Delivery Tracking:** Shipping status updates lacking invoice links, pure delivery notifications, or post-pickup customer satisfaction surveys (e.g., Home Depot *"Pickup complete, enjoy your order!"* survey prompts, Amazon *"Delivered 1 item"* alerts).
 - **Zero-Cash Credit Downloads:** Subscription title redemptions where no cash or card is charged (e.g., Audible 1-credit member audiobook downloads, Kindle free promotions).
 - **Preliminary Insurance Order Acknowledgment:** Resupply orders in process prior to final delivery or billing (e.g., AeroCare CPAP supply requests).
+- **Scheduled AutoPAY / Upcoming Charge Notices:** Future-dated payment reminders before a card is actually charged (e.g., Brightree Patient Collections *"scheduled with AutoPAY"* notices).
 - **Inter-Account Transfers & Credit Card Payments:** Bank-to-card balance payments, checking-to-savings transfers, or peer-to-peer friend transfers (e.g., Citi card balance payments, Venmo/PayPal friend transfers).
 
 ---
@@ -116,3 +117,4 @@ Verify that the daily 9:00 AM scheduled query references the permanent Master In
 | **Walmart.com** | `from:walmart.com subject:("delivery order" OR "order confirmation")` | Add `Label_106` |
 | **GitHub, Inc.** | `from:github.com subject:("receipt" OR "invoice")` | Add `Label_106` |
 | **AllPaid / Greenville County Probate Court** | `from:no-reply@allpaid.com subject:("Payment Confirmation" OR "Court Fee Confirmation")` | Add `Label_106` |
+| **Ogles Oxygen LLC (AdaptHealth)** | `from:adapthealth.com "Ogles Oxygen LLC" -subject:"scheduled with AutoPAY"` | Add `Label_106` |
