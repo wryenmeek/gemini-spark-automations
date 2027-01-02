@@ -200,6 +200,23 @@ function getExistingSheetKeys(sheetId) {
 }
 
 /**
+ * Checks that a From header contains a single sender address matching domain or one of its subdomains.
+ */
+function hasSenderDomain_(addr, domain) {
+  const trimmed = String(addr || '').trim();
+  // Strip quoted display names before checking for multi-address commas or extra angle brackets.
+  const unquoted = trimmed.replace(/"(?:\\.|[^"])*"/g, '');
+  if (unquoted.includes(',')) return false;
+  const angleMatches = unquoted.match(/[<>]/g) || [];
+  if (angleMatches.length !== 0 && angleMatches.length !== 2) return false;
+  const angleMatch = trimmed.match(/<([^<>]+)>$/);
+  const email = angleMatch ? angleMatch[1].trim() : trimmed;
+  if (/[<>]/.test(email)) return false;
+  const escaped = domain.replace(/\./g, '\\.');
+  return new RegExp('^[^@\\s]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)*' + escaped + '$', 'i').test(email);
+}
+
+/**
  * Extracts metadata, vendor, amounts, and tax category from message per SOP Section 2 & 5
  */
 function extractReceiptMetadata(msg) {
@@ -388,10 +405,49 @@ function extractReceiptMetadata(msg) {
     orderId = wmMatch ? 'Order #' + wmMatch[1] : '';
   }
 
-  // Extract Card Last 4 Digits (prefer masked PAN format like 'Visa 4147********5763' before generic last-4)
+  if (hasSenderDomain_(from, 'github.com')) {
+    merchant = 'GitHub, Inc.';
+    category = 'Professional / Developer Tools & Subscriptions';
+    const ghMatch =
+      body.match(/\b(ch_[A-Za-z0-9]+)\b/) ||
+      body.match(/(?:Receipt|Invoice|Order)\s*(?:(?:#|Number|ID)[:#\s]*|:\s*#?\s*)(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]*)(?=\s|$|[.,;:)])/i);
+    orderId = ghMatch ? ghMatch[1] : '';
+    description = subject || 'GitHub subscription receipt';
+  } else if (hasSenderDomain_(from, 'allpaid.com')) {
+    const parseDollar = s => parseFloat(s.replace(/,/g, ''));
+    merchant = body.toLowerCase().includes('greenville county probate court')
+      ? 'AllPaid / Greenville County Probate Court'
+      : 'AllPaid';
+    category = subjectLower.includes('marriage license')
+      ? 'Taxes & Government Fees / Marriage License'
+      : 'Taxes & Government Fees';
+    const refMatch = body.match(/TRANSACTION REFERENCE\s*(?:NUMBER\b|NO(?:\.|\b)|ID\b)?\s*#?[:\s]*(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]*)/i);
+    orderId = refMatch ? 'Ref #' + refMatch[1] : '';
+    // AllPaid emails often use a columnar layout where TOTAL AMOUNT appears after
+    // PAYMENT AMOUNT and SERVICE FEE, so prefer explicit inline Total Amount or the
+    // largest dollar figure bounded within the payment summary block.
+    const totalInlineMatch = body.match(/TOTAL AMOUNT[: \t]*\$?[ \t]*([0-9,]+\.[0-9]{2})/i);
+    const totalIdx = body.search(/TOTAL AMOUNT/i);
+    if (totalInlineMatch) {
+      amount = parseDollar(totalInlineMatch[1]);
+    } else if (totalIdx >= 0) {
+      const paymentIdx = body.search(/PAYMENT INFORMATION/i);
+      const afterStart = paymentIdx >= 0 && paymentIdx < totalIdx ? body.slice(paymentIdx) : body.slice(totalIdx);
+      const endIdx = afterStart.search(/ATTENTION CARDHOLDER|Thank you for using AllPaid/i);
+      const paymentSection = endIdx >= 0 ? afterStart.slice(0, endIdx) : afterStart;
+      const dollarMatches = [...paymentSection.matchAll(/\$([0-9,]+\.[0-9]{2})/g)];
+      if (dollarMatches.length > 0) {
+        amount = Math.max(...dollarMatches.map(m => parseDollar(m[1])));
+      }
+    }
+    description = subject || 'AllPaid government fee payment';
+  }
+
+  // Extract Card Last 4 Digits (prefer masked PAN format like 'Visa 4147********5763', 'Visa 4*** **** **** 9224', or 'CARD #: xxxx-xxxx-xxxx-5763' before generic last-4)
   const cardMatch =
     body.match(/(?:Visa|MasterCard|Amex|Discover|Card)\s*[0-9]{4}[*xX•.]{4,}([0-9]{4})/i) ||
-    body.match(/(?:Visa|MasterCard|Amex|Discover|Card|ending in)\s*(?:ending in|\.{2,4}|\*+)?\s*([0-9]{4})/i) ||
+    body.match(/(?:Visa|MasterCard|Amex|Discover|Card)\s*#?[:\s]*(?:[0-9xX*•]{4}[-\s]+){3}([0-9]{4})\b/i) ||
+    body.match(/(?:Visa|MasterCard|Amex|Discover|Card|ending in)\s*(?:ending in|\.{2,4}|\*+)?\s*([0-9]{4})\b(?!\s+[*xX•]{4})/i) ||
     body.match(/\bwith\s*[-•*]+\s*([0-9]{4})\b/i);
   if (cardMatch) {
     paymentMethod = 'Card ending in ' + cardMatch[1];
